@@ -28,6 +28,8 @@
     "build:windows:app": "powershell -NoProfile -ExecutionPolicy Bypass -File shells/windows/build-app.ps1",
     "desktop:windows": "powershell -NoProfile -ExecutionPolicy Bypass -File shells/windows/build-app.ps1 -Launch",
     "package:windows:zip": "powershell -NoProfile -ExecutionPolicy Bypass -File shells/windows/build-zip.ps1",
+    "build:linux:app": "bash shells/linux/build-app.sh",
+    "desktop:linux": "bash shells/linux/build-app.sh && dist/linux/Tedcub",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
