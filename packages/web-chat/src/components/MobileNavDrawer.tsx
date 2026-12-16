@@ -1,7 +1,9 @@
 import React from "react";
-import { AlarmClock, Gauge, MessageCircle, Settings, Users } from "lucide-react";
+import { AlarmClock, Gauge, MessageCircle, Settings, Users, Wallet } from "lucide-react";
 import type { HealthInfo } from "../api";
 import { useAppPreferences } from "../preferences";
+import { useQuotaStore } from "../utils/quota-store";
+import { quotaAlertLevel } from "../utils/quota-view";
 import type { ScheduleIndicatorState } from "../plugins/scheduler";
 import type { RailSectionId } from "../workspace-state";
 
@@ -41,7 +43,9 @@ export function MobileNavDrawer({
   children,
 }: MobileNavDrawerProps) {
   const { t } = useAppPreferences();
+  const quotaState = useQuotaStore(open);
   if (!open) return null;
+  const quotaAlert = quotaState.snapshot ? quotaAlertLevel(quotaState.snapshot.items) : null;
 
   const isLive = Boolean(health?.llm.mode && health.llm.mode !== "demo");
   const scheduleDotTone = scheduleIndicator?.dotTone ?? null;
@@ -126,6 +130,30 @@ export function MobileNavDrawer({
             <Gauge className="h-[18px] w-[18px]" />
             <span>{t("rail.tokenOpt.short")}</span>
           </button>
+
+          {!quotaState.unavailable && (
+            <button
+              type="button"
+              onClick={() => {
+                onSelectRail("quotas");
+                onClose();
+              }}
+              aria-label={t("rail.quotas")}
+              className={tabBtnCls(activeRail === "quotas" && !schedulerActive)}
+            >
+              <span className="relative">
+                <Wallet className="h-[18px] w-[18px]" />
+                {quotaAlert && (
+                  <span
+                    className={`absolute -right-1 -top-0.5 h-2 w-2 rounded-full ring-2 ring-white ${
+                      quotaAlert === "exhausted" ? "bg-rose-500" : "bg-amber-500"
+                    }`}
+                  />
+                )}
+              </span>
+              <span>{t("rail.quotas.short")}</span>
+            </button>
+          )}
 
           <button
             type="button"

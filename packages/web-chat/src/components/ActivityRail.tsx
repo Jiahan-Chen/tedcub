@@ -1,7 +1,9 @@
 import React from "react";
-import { AlarmClock, Gauge, MessageCircle, RefreshCw, Settings, Users } from "lucide-react";
+import { AlarmClock, Gauge, MessageCircle, RefreshCw, Settings, Users, Wallet } from "lucide-react";
 import type { HealthInfo } from "../api";
 import { useAppPreferences } from "../preferences";
+import { useQuotaStore } from "../utils/quota-store";
+import { quotaAlertLevel } from "../utils/quota-view";
 import type { ScheduleIndicatorState } from "../plugins/scheduler";
 import {
   handleFramelessTopbarMouseDown,
@@ -104,6 +106,12 @@ export const ActivityRail = React.memo(function ActivityRail({
           : `${t("rail.schedules")}（今日 ${todayScheduleCount} 项待触发）`
         : t("rail.schedules");
 
+  const quotaState = useQuotaStore(true);
+  const quotaAlert = quotaState.snapshot ? quotaAlertLevel(quotaState.snapshot.items) : null;
+  const quotasTooltip = quotaAlert
+    ? `${t("rail.quotas")} · ${t(quotaAlert === "exhausted" ? "rail.quotas.exhausted" : "rail.quotas.low")}`
+    : t("rail.quotas");
+
   const navBtnCls = (active: boolean) =>
     `tedcub-rail-btn relative flex h-9 w-9 items-center justify-center rounded-[10px] transition outline-none focus:outline-none ${
       active ? "tedcub-rail-btn--active" : ""
@@ -193,6 +201,29 @@ export const ActivityRail = React.memo(function ActivityRail({
         >
           <Gauge className="h-[19px] w-[19px]" />
         </button>
+
+        {/* 5. Quotas & Balances (subscription limits + API balances overview) */}
+        {!quotaState.unavailable && (
+          <button
+            type="button"
+            onClick={() => onSelectRail("quotas")}
+            title={quotasTooltip}
+            aria-label={quotasTooltip}
+            aria-pressed={activeRail === "quotas" && !schedulerActive}
+            className={navBtnCls(activeRail === "quotas" && !schedulerActive)}
+          >
+            <Wallet className="h-[19px] w-[19px]" />
+            {quotaAlert && (
+              <span
+                data-quota-dot={quotaAlert}
+                className={`absolute right-1.5 top-1.5 h-2 w-2 rounded-full ring-2 ring-white/80 ${
+                  quotaAlert === "exhausted" ? "bg-rose-500" : "bg-amber-500"
+                }`}
+                aria-hidden="true"
+              />
+            )}
+          </button>
+        )}
       </div>
 
       {/* Bottom: Dev Reload (dev source mode only) + Settings Gear */}

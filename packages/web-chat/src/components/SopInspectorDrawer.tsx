@@ -299,7 +299,7 @@ export function SopInspectorDrawer({
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11px] text-slate-500">
                     <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10.5px]">
                       <span className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-600">
-                        {room.segments.length} 段
+                        {room.segmentCount ?? room.segments.length} 段
                       </span>
                       {activeSegment?.cliSessionId && (
                         <span className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-600">

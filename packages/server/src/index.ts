@@ -12,6 +12,9 @@ import { streamSSE } from "hono/streaming";
 import {
   aggregateTokenOptimizationSummary,
   buildModelTokenKey,
+  isThinkingEffort,
+  splitAgyModel,
+  type ThinkingEffort,
   computeGeneralizedEoqPrediction,
   normalizeAppLocale,
   resolveEffectiveSoftTokenLimit,
@@ -50,6 +53,9 @@ import {
   type EngineMode,
 } from "@chat-sop/harness-pi";
 import { isExternalCliMode, type ProviderModuleConfig } from "@chat-sop/provider-plugins";
+import { LlmCatalog } from "./llm-catalog.js";
+import { QuotaMonitor } from "./quota-monitor.js";
+import { buildContextTelemetry } from "./context-telemetry.js";
 import { ActiveTurnHub, type ActiveTurnRun } from "./active-turns.js";
 import {
   createInflightTurnHooks,
@@ -71,6 +77,8 @@ import {
   normalizeCustomRemoteUrl,
 } from "./lan-access.js";
 import { StaticCompressionCache } from "./static-compression.js";
+import { apiCompression } from "./api-compression.js";
+import { listRoomsResponse, serializeRoomEvent } from "./room-list.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const prototypeRoot = path.resolve(__dirname, "../../..");
@@ -204,6 +212,7 @@ interface PersistedLlmConfig {
   baseUrl?: string;
   apiKey?: string;
   model?: string;
+  effort?: ThinkingEffort;
   modules?: Partial<Record<EngineMode, ProviderModuleConfig>>;
   fallbackModule?: EngineMode | null;
   lastWorking?: { mode: EngineMode; model: string; updatedAt: string } | null;
@@ -270,7 +279,75 @@ const engine = new ChatSopEngine(kernel, {
   baseUrl: initialLlmBaseUrl,
   apiKey: initialLlmApiKey,
   model: initialLlmModel,
+  effort: isThinkingEffort(persistedLlm?.effort) ? persistedLlm.effort : undefined,
 });
+
+const llmCatalog = new LlmCatalog();
+const quotaMonitor = new QuotaMonitor(path.join(defaultDataDir, "quota-snapshot.json"));
+engine.setModelCapabilityResolver(({ mode, model, baseUrl }) => {
+  const capability = llmCatalog.peek(mode, model, mode === "openai-compatible" ? baseUrl : undefined);
+  return capability ? {
+    contextWindow: capability.contextWindow,
+    supportsMaxEffort: capability.effortLevels.includes("max"),
+  } : undefined;
+});
+engine.setOnCompletedTurn(({ mode, model }) => {
+  if (mode === "gemini-cli") quotaMonitor.schedule("agy");
+  if (mode === "claude-cli" || mode === "codex-cli" || (mode === "openai-compatible" && /^(deepseek|xiaomi)\//.test(model))) {
+    quotaMonitor.schedule("magpie");
+  }
+});
+
+function publicLlmSelection<T extends { mode: string; model: string; effort?: ThinkingEffort }>(selection: T): T {
+  if (selection.mode !== "gemini-cli") return selection;
+  const legacy = splitAgyModel(selection.model);
+  return { ...selection, model: legacy.model, effort: selection.effort ?? legacy.effort };
+}
+
+function effortSupported(mode: EngineMode, model: string, effort: ThinkingEffort, baseUrl?: string): boolean {
+  if (mode === "claude-cli" && !["low", "medium", "high", "xhigh", "max"].includes(effort)) return false;
+  if (mode === "gemini-cli" && !["low", "medium", "high", "xhigh"].includes(effort)) return false;
+  if (!["gemini-cli", "claude-cli", "codex-cli", "openai-compatible"].includes(mode)) return false;
+  const advertised = llmCatalog.peek(mode, model, baseUrl, true);
+  return !advertised || advertised.effortLevels.includes(effort);
+}
+
+function publicRoom(room: VirtualRoom) {
+  const segment = room.segments.find((item) => item.segmentId === room.activeSegmentId);
+  const preference = room.preferredLlm && publicLlmSelection(room.preferredLlm);
+  const llm = preference || engine.getLlmSelection();
+  const mode = segment?.contextUsage?.provider ?? llm.mode;
+  const model = segment?.contextUsage?.model ?? llm.model;
+  const ctx = kernel.getContextConfig();
+  const resolved = resolveEffectiveSoftTokenLimit({
+    mode: ctx.rolloverSoftTokenMode === "manual" ? "manual" : "auto",
+    configuredLimit: ctx.rolloverSoftTokenLimit,
+    provider: mode, model,
+    modelTokenOverrides: ctx.modelTokenOverrides,
+  });
+  const softTokenLimit = resolved.activeOverride || ctx.rolloverSoftTokenLimit >= 10_000
+    ? resolved.effectiveLimit : ctx.rolloverSoftTokenLimit;
+  const contextWindow = segment?.contextUsage?.contextWindow ?? llmCatalog.peek(mode, model)?.contextWindow
+    ?? (resolved.profile.contextTier === "large-200k+" ? 200_000
+      : resolved.profile.contextTier === "local-compact" ? 16_000 : 128_000);
+  return {
+    ...room,
+    preferredLlm: preference,
+    contextTelemetry: segment ? buildContextTelemetry(segment, contextWindow, softTokenLimit) : null,
+  };
+}
+
+function publicTurnEvent<T>(event: T): T {
+  const ev = event as { type?: string; room?: VirtualRoom; result?: { room?: VirtualRoom } };
+  const room = ev.result?.room ?? ev.room;
+  if (!room) return event;
+  const updated = publicRoom(room);
+  return {
+    ...event,
+    ...(ev.result?.room ? { result: { ...ev.result, room: updated, contextTelemetry: updated.contextTelemetry } } : { room: updated }),
+    contextTelemetry: updated.contextTelemetry,
+  };
+}
 
 engine.setOnLastWorkingChanged((route) => {
   savePersistedLlmConfig({ lastWorking: route });
@@ -283,6 +360,7 @@ engine.setOnActiveLlmChanged(() => {
     mode: cfg.mode,
     ...(cfg.baseUrl ? { baseUrl: cfg.baseUrl } : {}),
     model: cfg.model,
+    effort: cfg.effort,
     modules: engine.getPersistedModulesSnapshot(),
     fallbackModule: fbCfg.fallbackModule,
     lastWorking: fbCfg.lastWorking,
@@ -309,6 +387,7 @@ engine
         mode: cfg.mode,
         baseUrl: cfg.baseUrl || persistedLlm?.baseUrl,
         model: cfg.model,
+        effort: cfg.effort,
         modules: engine.getPersistedModulesSnapshot(),
         fallbackModule: fbCfg.fallbackModule,
         lastWorking: fbCfg.lastWorking,
@@ -346,7 +425,7 @@ function emitListenerSet<T>(listeners: Set<(payload: T) => void>, payload: T): v
 const roomUpdateListeners = new Set<(room: VirtualRoom) => void>();
 function emitRoomUpdated(room: VirtualRoom): void {
   activeTurnHub.syncRoom(room);
-  emitListenerSet(roomUpdateListeners, room);
+  emitListenerSet(roomUpdateListeners, publicRoom(room));
 }
 
 const roomDeleteListeners = new Set<(roomId: string) => void>();
@@ -356,7 +435,7 @@ function emitRoomDeleted(roomId: string): void {
 
 const roomMessagesUpdateListeners = new Set<(ev: { roomId: string; room?: VirtualRoom }) => void>();
 function emitRoomMessagesUpdated(roomId: string, room?: VirtualRoom): void {
-  emitListenerSet(roomMessagesUpdateListeners, { roomId, room });
+  emitListenerSet(roomMessagesUpdateListeners, { roomId, room: room ? publicRoom(room) : undefined });
 }
 
 const workflowRunner = new WorkflowRunner({
@@ -495,6 +574,7 @@ setImmediate(() => {
     });
 });
 const mcpAuthToken = crypto.randomBytes(20).toString("hex");
+app.use("/api/*", apiCompression);
 app.use(
   "/api/*",
   cors({
@@ -807,7 +887,7 @@ function streamAttachedRunResponse(
             enqueue(() =>
               stream.writeSSE({
                 event: term.type,
-                data: JSON.stringify(term),
+                data: JSON.stringify(publicTurnEvent(term)),
               }),
             );
           }
@@ -817,7 +897,7 @@ function streamAttachedRunResponse(
             enqueue(() =>
               stream.writeSSE({
                 event: ev.type,
-                data: JSON.stringify(ev),
+                data: JSON.stringify(publicTurnEvent(ev)),
               }),
             );
             if (
@@ -1995,10 +2075,7 @@ app.get("/api/dataset/query", (c) => {
 
 // ==================== Chats (Direct Persona Chats & Groups) ====================
 
-app.get("/api/rooms", (c) => {
-  c.header("Cache-Control", "no-store");
-  return c.json({ rooms: kernel.listRooms(), personas: kernel.listPersonas() });
-});
+app.get("/api/rooms", (c) => listRoomsResponse(c, kernel, publicRoom));
 
 app.post("/api/rooms", async (c) => {
   const body = await c.req.json();
@@ -2158,7 +2235,7 @@ app.get("/api/rooms/turn-events", (c) => {
           enqueue(() =>
             stream.writeSSE({
               event: "turn_status",
-              data: JSON.stringify(ev),
+              data: serializeRoomEvent(publicTurnEvent(ev)),
             }),
           );
         });
@@ -2190,7 +2267,7 @@ app.get("/api/rooms/turn-events", (c) => {
           enqueue(() =>
             stream.writeSSE({
               event: "room_updated",
-              data: JSON.stringify({ type: "room_updated", room }),
+              data: serializeRoomEvent({ type: "room_updated", room }),
             }),
           );
         };
@@ -2214,7 +2291,7 @@ app.get("/api/rooms/turn-events", (c) => {
           enqueue(() =>
             stream.writeSSE({
               event: "room_messages_updated",
-              data: JSON.stringify({ type: "room_messages_updated", roomId: ev.roomId, room: ev.room }),
+              data: serializeRoomEvent({ type: "room_messages_updated", ...ev }),
             }),
           );
         };
@@ -2370,7 +2447,7 @@ app.get("/api/squads/events", (c) => {
           enqueue(() =>
             stream.writeSSE({
               event: ev.type,
-              data: JSON.stringify(ev),
+              data: JSON.stringify(publicTurnEvent(ev)),
             }),
           );
         });
@@ -2715,12 +2792,35 @@ app.get("/api/workflows/events", (c) => {
 app.get("/api/rooms/:id", (c) => {
   const room = kernel.getRoom(c.req.param("id"));
   if (!room) return c.json({ error: "Room not found" }, 404);
-  return c.json({ room });
+  return c.json({ room: publicRoom(room) });
 });
 
 app.patch("/api/rooms/:id", async (c) => {
   const roomId = c.req.param("id");
-  const body = await c.req.json();
+  const body = await c.req.json().catch(() => null);
+  if (!body || typeof body !== "object" || Array.isArray(body)) return c.json({ error: "Invalid JSON object" }, 400);
+  const existing = kernel.getRoom(roomId);
+  if (!existing) return c.json({ error: "Room not found" }, 404);
+  const selection = body.preferredLlm;
+  let preferredLlm: VirtualRoom["preferredLlm"] | null;
+  if (selection === null) preferredLlm = null;
+  else if (selection !== undefined) {
+    const mode = normalizeEngineMode(selection?.mode);
+    const model = typeof selection?.model === "string" ? selection.model.trim() : "";
+    if (mode !== selection?.mode || !model || model.length > 200) {
+      return c.json({ error: "Invalid preferredLlm.mode or preferredLlm.model" }, 400);
+    }
+    const effort = selection.effort;
+    if (effort !== undefined && effort !== null && (!isThinkingEffort(effort) || !effortSupported(mode, model, effort))) {
+      return c.json({ error: "Invalid preferredLlm.effort" }, 400);
+    }
+    const previous = existing.preferredLlm && publicLlmSelection(existing.preferredLlm);
+    preferredLlm = publicLlmSelection({ mode, model, effort: effort ?? undefined });
+    if (effort === null) preferredLlm.effort = undefined;
+    if (effort === undefined && preferredLlm.effort === undefined && previous?.mode === mode && previous.model === preferredLlm.model) {
+      preferredLlm.effort = previous.effort;
+    }
+  }
   try {
     const room = kernel.updateRoom(roomId, {
       name: typeof body.name === "string" ? body.name : undefined,
@@ -2741,15 +2841,7 @@ app.patch("/api/rooms/:id", async (c) => {
           : body.squadState && typeof body.squadState === "object"
             ? body.squadState
             : undefined,
-      preferredLlm:
-        body.preferredLlm === null
-          ? null
-          : body.preferredLlm && typeof body.preferredLlm === "object"
-            ? {
-                mode: String(body.preferredLlm.mode || ""),
-                model: String(body.preferredLlm.model || ""),
-              }
-            : undefined,
+      preferredLlm,
     });
     if (body.archived === true) {
       terminateRoomBackgroundWork(roomId, "room_archived", { force: true });
@@ -2766,7 +2858,7 @@ app.patch("/api/rooms/:id", async (c) => {
         : undefined,
     );
     emitRoomUpdated(room);
-    return c.json({ room, rooms: kernel.listRooms(), personas: kernel.listPersonas() });
+    return c.json({ room: publicRoom(room), rooms: kernel.listRooms().map(publicRoom), personas: kernel.listPersonas() });
   } catch (err) {
     return c.json({ error: (err as Error).message }, 404);
   }
@@ -3359,7 +3451,7 @@ app.post("/api/rooms/:id/rewind", async (c) => {
     return c.json({
       rewind,
       segment,
-      rooms: kernel.listRooms(),
+      rooms: kernel.listRooms().map(publicRoom),
     });
   } catch (err) {
     return c.json({ error: (err as Error).message }, 400);
@@ -3386,7 +3478,7 @@ app.post("/api/rooms/:id/rewind/undo", async (c) => {
     return c.json({
       undo,
       segment,
-      rooms: kernel.listRooms(),
+      rooms: kernel.listRooms().map(publicRoom),
     });
   } catch (err) {
     return c.json({ error: (err as Error).message }, 400);
@@ -3482,7 +3574,7 @@ app.post("/api/rooms/:id/rollover", async (c) => {
     const rollover = await engine.attachRolloverBatonIfEnabled(roomId, rawRollover);
     const room = kernel.getRoom(roomId);
     const segment = kernel.getSegmentMessages(roomId);
-    return c.json({ rollover, room, segment });
+    return c.json({ rollover, room: room && publicRoom(room), segment });
   } catch (err) {
     return c.json({ error: (err as Error).message }, 404);
   }
@@ -4078,10 +4170,42 @@ app.post("/api/trails", async (c) => {
   return c.json({ entry, trails: kernel.smellTrails() }, 201);
 });
 
+app.get("/api/llm/catalog", async (c) => {
+  const config = engine.getPersistedModulesSnapshot();
+  const enabled = engine.getModulesPublicState().filter((module) => module.enabled);
+  const modules = await Promise.all(enabled.map(async (module) => ({
+    mode: module.id,
+    defaultModel: module.id === "gemini-cli" ? splitAgyModel(module.defaultModel).model : module.defaultModel,
+    ...await llmCatalog.get(module, config[module.id], c.req.query("refresh") === "1"),
+  })));
+  c.header("Cache-Control", "no-store");
+  return c.json({ modules });
+});
+
+app.get("/api/quotas", (c) => {
+  c.header("Cache-Control", "no-store");
+  return c.json(quotaMonitor.snapshot());
+});
+
+app.post("/api/quotas/refresh", async (c) => {
+  const raw = await c.req.text();
+  let body: unknown;
+  try { body = raw ? JSON.parse(raw) : {}; } catch { return c.json({ error: "Invalid JSON object" }, 400); }
+  if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).some((key) => key !== "source")) {
+    return c.json({ error: "Invalid refresh payload" }, 400);
+  }
+  const source = (body as { source?: unknown }).source;
+  if (source !== undefined && source !== "agy" && source !== "magpie") {
+    return c.json({ error: "Invalid source" }, 400);
+  }
+  c.header("Cache-Control", "no-store");
+  return c.json(await quotaMonitor.refresh(source));
+});
+
 app.get("/api/config/llm", async (c) => {
   await engine.refreshOllamaStateIfStale(5_000);
   return c.json({
-    llm: engine.getLlmPublicConfig(),
+    llm: publicLlmSelection(engine.getLlmPublicConfig()),
     modules: engine.getModulesPublicState(),
     providers: engine.listProviderPlugins(),
   });
@@ -4117,6 +4241,7 @@ app.patch("/api/config/llm/modules/:id", async (c) => {
     mode: effective.mode,
     baseUrl: effective.baseUrl || undefined,
     model: effective.model,
+    effort: effective.effort,
     modules: engine.getPersistedModulesSnapshot(),
     fallbackModule: fbCfg.fallbackModule,
   });
@@ -4147,6 +4272,7 @@ app.put("/api/config/llm/fallback", async (c) => {
       mode: effective.mode,
       baseUrl: effective.baseUrl || undefined,
       model: effective.model,
+      effort: effective.effort,
       modules: engine.getPersistedModulesSnapshot(),
       fallbackModule: fbCfg.fallbackModule,
     });
@@ -4282,6 +4408,7 @@ app.post("/api/ollama/pull", async (c) => {
         mode: result.llm.mode,
         baseUrl: result.llm.baseUrl || undefined,
         model: result.llm.model,
+        effort: result.llm.effort,
         modules: engine.getPersistedModulesSnapshot(),
         fallbackModule: fbCfg.fallbackModule,
       });
@@ -4355,6 +4482,7 @@ app.post("/api/setup/auto-bootstrap", async (c) => {
           mode: effective.mode,
           baseUrl: effective.baseUrl || undefined,
           model: effective.model,
+          effort: effective.effort,
           modules: engine.getPersistedModulesSnapshot(),
           fallbackModule: fbCfg.fallbackModule,
           lastWorking: fbCfg.lastWorking,
@@ -4381,19 +4509,30 @@ app.post("/api/setup/auto-bootstrap", async (c) => {
 });
 
 app.post("/api/config/llm", async (c) => {
-  const body = await c.req.json();
+  const body = await c.req.json().catch(() => null);
+  if (!body || typeof body !== "object" || Array.isArray(body)) return c.json({ error: "Invalid JSON object" }, 400);
   const mode = normalizeEngineMode(body.mode);
   const baseUrl = typeof body.baseUrl === "string" ? body.baseUrl.trim() : undefined;
   const apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : undefined;
-  const model = typeof body.model === "string" ? body.model.trim() : undefined;
+  const rawModel = typeof body.model === "string" ? body.model.trim() : undefined;
+  const legacy = mode === "gemini-cli" && rawModel ? splitAgyModel(rawModel) : undefined;
+  const model = legacy?.model ?? rawModel;
+  const effort = body.effort === null ? undefined : body.effort ?? legacy?.effort;
+  const current = engine.getLlmPublicConfig();
+  const modelForValidation = model ?? current.model;
+  if (body.effort != null && (!isThinkingEffort(effort)
+    || !effortSupported(mode, modelForValidation, effort, mode === "openai-compatible" ? baseUrl : undefined))) {
+    return c.json({ error: "Invalid effort" }, 400);
+  }
   const roomId = typeof body.roomId === "string" ? body.roomId.trim() : "";
   const result = await engine.updateLlmConfig({
     mode,
     baseUrl,
     apiKey,
     model,
+    ...(body.effort !== undefined || legacy?.effort ? { effort } : {}),
   });
-  const effective = engine.getLlmPublicConfig();
+  const effective = publicLlmSelection(engine.getLlmPublicConfig());
   let updatedRoom = null;
   if (result.applied) {
     savePersistedLlmConfig({
@@ -4401,11 +4540,12 @@ app.post("/api/config/llm", async (c) => {
       baseUrl: effective.baseUrl || baseUrl,
       ...(apiKey ? { apiKey } : {}),
       model: effective.model,
+      effort: effective.effort,
       modules: engine.getPersistedModulesSnapshot(),
     });
     if (roomId && kernel.getRoom(roomId)) {
       updatedRoom = kernel.updateRoom(roomId, {
-        preferredLlm: { mode: effective.mode, model: effective.model },
+        preferredLlm: { mode: effective.mode, model: effective.model, effort: effective.effort },
       });
     }
   }
@@ -4420,7 +4560,7 @@ app.post("/api/config/llm", async (c) => {
     modules: engine.getModulesPublicState(),
     providers: engine.listProviderPlugins(),
     detectedClis: detectInstalledExternalClis(),
-    ...(updatedRoom ? { room: updatedRoom } : {}),
+    ...(updatedRoom ? { room: publicRoom(updatedRoom) } : {}),
   });
 });
 
@@ -5140,6 +5280,7 @@ app.get("*", (c) => {
 });
 
 const httpServer = serve({ fetch: app.fetch, port, hostname: bindHost }, (info) => {
+  quotaMonitor.start();
   engine.setLocalMcpEndpoint({
     url: `http://127.0.0.1:${info.port}/api/mcp`,
     authToken: mcpAuthToken,
@@ -5176,6 +5317,7 @@ let shutdownStarted = false;
 function handleGracefulShutdown(signal: string, exitCode = 0): void {
   if (shutdownStarted) return;
   shutdownStarted = true;
+  quotaMonitor.close();
   stopPeriodicWhitelistReaper();
   schedulerRunner.stop();
   lanListenerManager.dispose();

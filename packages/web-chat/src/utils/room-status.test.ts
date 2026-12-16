@@ -397,3 +397,80 @@ test("mergeFreshRoomSnapshot and mergeFreshRoomList protect mid-turn pin against
   assert.equal(reconciled[1].pinned, true);
   assert.ok(reconciled[1].pinnedAt);
 });
+
+test("mergeFreshRoomSnapshot preserves full segment history against projected 1-segment snapshots", () => {
+  type RichSeg = {
+    segmentId: string;
+    index: number;
+    estimatedTokens: number;
+    hotContextSnapshot?: string;
+    topicSummary?: string;
+  };
+  type RichRoom = {
+    id: string;
+    updatedAt: string;
+    activeSegmentId: string;
+    segmentCount?: number;
+    segments: RichSeg[];
+  };
+
+  const fullSegments: RichSeg[] = Array.from({ length: 13 }, (_, i) => ({
+    segmentId: `seg_${String(i + 1).padStart(3, "0")}`,
+    index: i + 1,
+    estimatedTokens: 1000 + i * 100,
+    hotContextSnapshot: `heavy-snapshot-${i + 1}`,
+  }));
+
+  const fullRoom: RichRoom = {
+    id: "room_long",
+    updatedAt: "2026-12-16T14:00:00.000Z",
+    activeSegmentId: "seg_013",
+    segments: fullSegments,
+  };
+
+  // Same-timestamp slim list/SSE payload (1 segment + segmentCount=13) must NOT wipe 13 segments
+  const sameTsProjected: RichRoom = {
+    id: "room_long",
+    updatedAt: "2026-12-16T14:00:00.000Z",
+    activeSegmentId: "seg_013",
+    segmentCount: 13,
+    segments: [{ segmentId: "seg_013", index: 13, estimatedTokens: 2200 }],
+  };
+  const mergedSameTs = mergeFreshRoomSnapshot(fullRoom, sameTsProjected);
+  assert.equal(mergedSameTs.segments.length, 13);
+  assert.equal(mergedSameTs.segmentCount, 13);
+  assert.equal(mergedSameTs.segments[12].hotContextSnapshot, "heavy-snapshot-13");
+
+  // Newer-timestamp slim SSE payload updates active segment tokens & appends rollover segment without dropping history
+  const newerRolloverProjected: RichRoom = {
+    id: "room_long",
+    updatedAt: "2026-12-16T14:05:00.000Z",
+    activeSegmentId: "seg_014",
+    segmentCount: 14,
+    segments: [{ segmentId: "seg_014", index: 14, estimatedTokens: 320, topicSummary: "new seg" }],
+  };
+  const mergedRollover = mergeFreshRoomSnapshot(fullRoom, newerRolloverProjected);
+  assert.equal(mergedRollover.segments.length, 14);
+  assert.equal(mergedRollover.segmentCount, 14);
+  assert.equal(mergedRollover.activeSegmentId, "seg_014");
+  assert.equal(mergedRollover.segments[13].topicSummary, "new seg");
+  assert.equal(mergedRollover.segments[0].hotContextSnapshot, "heavy-snapshot-1");
+
+  // Upgrading a 1-segment projected cache with a full GET /api/rooms/:id response (even same updatedAt) replaces with all 13 segments
+  const upgraded = mergeFreshRoomSnapshot(sameTsProjected, fullRoom);
+  assert.equal(upgraded.segments.length, 13);
+  assert.equal(upgraded.segments[12].hotContextSnapshot, "heavy-snapshot-13");
+
+  // Genuine server reset/shrink (segmentCount drops to 1 and matches segments.length) does not resurrect old history
+  const resetRoom: RichRoom = {
+    id: "room_long",
+    updatedAt: "2026-12-16T14:10:00.000Z",
+    activeSegmentId: "seg_001_fresh",
+    segmentCount: 1,
+    segments: [{ segmentId: "seg_001_fresh", index: 1, estimatedTokens: 0 }],
+  };
+  const mergedReset = mergeFreshRoomSnapshot(fullRoom, resetRoom);
+  assert.equal(mergedReset.segments.length, 1);
+  assert.equal(mergedReset.segmentCount, 1);
+  assert.equal(mergedReset.segments[0].segmentId, "seg_001_fresh");
+});

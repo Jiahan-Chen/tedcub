@@ -3,10 +3,10 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { ExecutionStep, RoomAuthPreset, ThinkingEffort } from "@chat-sop/sop-kernel";
+import type { ExecutionStep, RoomAuthPreset, StepTokenUsage, ThinkingEffort } from "@chat-sop/sop-kernel";
 import type { ExternalCliPluginId } from "@chat-sop/provider-plugins";
 import { runClaudeAgentSdkTurn } from "./claude-agent-sdk-client.js";
-import { runCodexAppServerTurn } from "./codex-app-server-client.js";
+import { codexWireEffort, listCodexAppServerModels, runCodexAppServerTurn } from "./codex-app-server-client.js";
 import {
   resolveTurnTimeouts,
   type AcpMcpServerConfig,
@@ -269,6 +269,11 @@ export function findExecutableInPath(binName: string, extraDirs: string[] = []):
   return null;
 }
 
+export async function listCodexModels(): Promise<unknown[]> {
+  const binary = resolveExternalCliBinary("codex-cli");
+  return binary ? listCodexAppServerModels(binary) : [];
+}
+
 export function resolveExternalCliBinary(
   provider: ExternalCliPluginId | "ninerouter" | "zengate" | "ollama",
 ): string | null {
@@ -409,6 +414,7 @@ export interface CliInvocationOptions {
   prompt: string;
   rawSessionId?: string;
   effort?: ThinkingEffort;
+  supportsMaxEffort?: boolean;
   authPreset?: RoomAuthPreset;
   mcpConfigPath?: string;
   mcpServers?: AcpMcpServerConfig[];
@@ -499,10 +505,8 @@ export function buildCliInvocation(
     if (useModel) {
       args.push("--model", useModel);
     }
-    if (opts.effort) {
-      const codexEffort = opts.effort === "max" ? "xhigh" : opts.effort;
-      args.push("-c", `model_reasoning_effort=${formatTomlString(codexEffort)}`);
-    }
+    const codexEffort = codexWireEffort(opts.model, opts.effort, opts.supportsMaxEffort);
+    if (codexEffort) args.push("-c", `model_reasoning_effort=${formatTomlString(codexEffort)}`);
     if (opts.authPreset === "readonly") {
       if (isResume) {
         args.push("-c", 'sandbox_mode="read-only"');
@@ -654,6 +658,7 @@ export async function runExternalCliTurn(
     prompt: opts.prompt,
     rawSessionId,
     effort: opts.effort,
+    supportsMaxEffort: opts.supportsMaxEffort,
     authPreset: opts.authPreset,
     mcpConfigPath: tempMcpConfigPath,
     mcpServers: opts.mcpServers,
@@ -705,6 +710,8 @@ export async function runExternalCliTurn(
   let finalText = "";
   let capturedSessionId = rawSessionId || "";
   let ttftMs: number | null = null;
+  let lastStepUsage: StepTokenUsage | undefined;
+  let turnUsage: StepTokenUsage | undefined;
   let inputTokens = 0;
   let outputTokens = 0;
   let cacheReadTokens = 0;
@@ -791,6 +798,14 @@ export async function runExternalCliTurn(
 
       if (obj.type === "assistant" && obj.message && typeof obj.message === "object") {
         const msg = obj.message as Record<string, unknown>;
+        const usage = msg.usage as Record<string, unknown> | undefined;
+        if (usage && typeof usage.input_tokens === "number") {
+          lastStepUsage = {
+            freshInputTokens: usage.input_tokens + (Number(usage.cache_creation_input_tokens) || 0),
+            cacheReadTokens: Number(usage.cache_read_input_tokens) || 0,
+            outputTokens: Number(usage.output_tokens) || 0,
+          };
+        }
         const content = Array.isArray(msg.content) ? msg.content : [];
         const text = extractTextFromContentBlocks(content);
         if (text) emitFullTextDiff(text);
@@ -852,6 +867,13 @@ export async function runExternalCliTurn(
           inputTokens = Number(usage.input_tokens || 0) || inputTokens;
           outputTokens = Number(usage.output_tokens || 0) || outputTokens;
           cacheReadTokens = Number(usage.cache_read_input_tokens || 0) || cacheReadTokens;
+          if (typeof usage.input_tokens === "number") {
+            turnUsage = {
+              freshInputTokens: usage.input_tokens + (Number(usage.cache_creation_input_tokens) || 0),
+              cacheReadTokens: Number(usage.cache_read_input_tokens) || 0,
+              outputTokens: Number(usage.output_tokens) || 0,
+            };
+          }
         }
         return;
       }
@@ -934,6 +956,10 @@ export async function runExternalCliTurn(
         inputTokens = Number(usage.input_tokens || 0) || inputTokens;
         outputTokens = Number(usage.output_tokens || 0) || outputTokens;
         cacheReadTokens = Number(usage.cached_input_tokens || 0) || cacheReadTokens;
+        if (typeof usage.input_tokens === "number") {
+          const cached = Math.min(inputTokens, cacheReadTokens);
+          turnUsage = { freshInputTokens: inputTokens - cached, cacheReadTokens: cached, outputTokens };
+        }
       }
       return;
     }
@@ -983,6 +1009,15 @@ export async function runExternalCliTurn(
       outputTokens += Number(tokens.output || 0) || 0;
       const cache = tokens.cache as Record<string, unknown> | undefined;
       if (cache) cacheReadTokens += Number(cache.read || 0) || 0;
+      lastStepUsage = {
+        freshInputTokens: (Number(tokens.input) || 0) + (Number(cache?.write) || 0),
+        cacheReadTokens: Number(cache?.read) || 0,
+        outputTokens: Number(tokens.output) || 0,
+      };
+      turnUsage = {
+        freshInputTokens: (turnUsage?.freshInputTokens ?? 0) + lastStepUsage.freshInputTokens,
+        cacheReadTokens, outputTokens,
+      };
     }
   };
 
@@ -1103,6 +1138,8 @@ export async function runExternalCliTurn(
         inputTokens,
         outputTokens,
         cacheReadTokens,
+        lastStepUsage,
+        turnUsage,
         steps,
         ...(rawToolCalls.length > 0 ? { rawToolCalls } : {}),
         error: ok

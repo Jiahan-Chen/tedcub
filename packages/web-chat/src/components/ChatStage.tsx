@@ -98,6 +98,7 @@ import {
   shouldShowWithinDayTimePill,
 } from "../utils/chat-time";
 import { useFramePacedText } from "../utils/streaming-motion";
+import { readRoomContextTelemetry } from "../utils/context-telemetry";
 import {
   HEAD_ANCHOR_TOP_GAP_PX,
   computeCappedChaseTarget,
@@ -200,8 +201,15 @@ interface ChatStageProps {
     selectedRemovals?: SquadRemoveSpec[],
   ) => Promise<void>;
   onOpenArtifact?: (path: string, label?: string) => void;
-  onSelectModel?: (modelId: string, mode?: LlmProviderMode) => Promise<void> | void;
+  onSelectModel?: (
+    modelId: string,
+    mode?: LlmProviderMode,
+    effort?: string | null,
+  ) => Promise<void> | void;
   onOpenModelSettings?: () => void;
+  onForceRollover?: () => Promise<void> | void;
+  onOpenTokenOptimization?: () => void;
+  onOpenQuotaMonitor?: () => void;
   onSelectAuthPreset?: (preset: PermissionProfilePreset) => Promise<void> | void;
   onOpenAuthSettings?: () => void;
   onTogglePreventSleep?: (roomId: string, nextValue: boolean) => Promise<void> | void;
@@ -1145,6 +1153,9 @@ export function ChatStage({
   onOpenArtifact,
   onSelectModel,
   onOpenModelSettings,
+  onForceRollover,
+  onOpenTokenOptimization,
+  onOpenQuotaMonitor,
   onSelectAuthPreset,
   onOpenAuthSettings,
   onTogglePreventSleep,
@@ -1159,6 +1170,8 @@ export function ChatStage({
 }: ChatStageProps) {
   const isGroup = room.kind === "group" || room.personas.length > 1;
   const preventSleepEnabled = Boolean(room.preventSleep);
+  const roomContextTelemetry = useMemo(() => readRoomContextTelemetry(room), [room]);
+
   const isRoomProcessRunning = useMemo(() => {
     if (sending || reviewRunning) return true;
     if (runningRoomIds.includes(room.id)) return true;
@@ -3157,6 +3170,10 @@ export function ChatStage({
               onRequestStopByEsc={onRequestStopByEsc}
               onSelectModel={onSelectModel}
               onOpenModelSettings={onOpenModelSettings}
+              contextTelemetry={roomContextTelemetry}
+              onForceRollover={onForceRollover}
+              onOpenTokenOptimization={onOpenTokenOptimization}
+              onOpenQuotaMonitor={onOpenQuotaMonitor}
               onSelectAuthPreset={onSelectAuthPreset}
               onOpenAuthSettings={onOpenAuthSettings}
               onOpenArtifact={onOpenArtifact}

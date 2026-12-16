@@ -332,14 +332,167 @@ export function computeScrollIntoContainerTop(params: {
   return null;
 }
 
+type SegmentSnapshotLike = {
+  segmentId: string;
+};
+
+type RoomSnapshotLike = {
+  id: string;
+  updatedAt: string;
+  pinned?: boolean;
+  pinnedAt?: string;
+  activeSegmentId?: string;
+  segments?: ReadonlyArray<SegmentSnapshotLike>;
+  segmentCount?: number;
+};
+
+function mergeSegmentFields<S extends SegmentSnapshotLike>(older: S, newer: S): S {
+  const merged: Record<string, unknown> = { ...(older as Record<string, unknown>) };
+  for (const [key, value] of Object.entries(newer as Record<string, unknown>)) {
+    if (value !== undefined) {
+      merged[key] = value;
+    }
+  }
+  return merged as S;
+}
+
+function isProjectedRoomSnapshot(
+  existing: RoomSnapshotLike,
+  incoming: RoomSnapshotLike,
+  sameTimestamp: boolean,
+): boolean {
+  const existingSegs = existing.segments;
+  const incomingSegs = incoming.segments;
+  if (!Array.isArray(existingSegs) || !Array.isArray(incomingSegs)) return false;
+
+  if (typeof incoming.segmentCount === "number" && incomingSegs.length < incoming.segmentCount) {
+    return true;
+  }
+
+  if (
+    sameTimestamp &&
+    existingSegs.length > incomingSegs.length &&
+    (incoming.segmentCount === undefined || incoming.segmentCount >= existingSegs.length)
+  ) {
+    return true;
+  }
+
+  if (
+    incomingSegs.length <= 1 &&
+    existingSegs.length > incomingSegs.length &&
+    (incoming.segmentCount === undefined || incoming.segmentCount >= existingSegs.length)
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+function mergeRoomSegments<T extends RoomSnapshotLike>(
+  existing: T,
+  incoming: T,
+  base: T,
+  sameTimestamp: boolean,
+): T {
+  const existingSegs = existing.segments;
+  const incomingSegs = incoming.segments;
+  if (!Array.isArray(existingSegs) || !Array.isArray(incomingSegs)) {
+    return base;
+  }
+
+  // When existing wins (older incoming timestamp), only preserve existing segments and ensure
+  // segmentCount never shrinks below the known count.
+  if (base === existing) {
+    const knownCount = Math.max(
+      existing.segmentCount ?? 0,
+      existingSegs.length,
+    );
+    if (existing.segmentCount !== undefined && existing.segmentCount >= knownCount) {
+      return base;
+    }
+    return existing.segmentCount !== undefined
+      ? { ...base, segmentCount: knownCount }
+      : base;
+  }
+
+  // Incoming is newer or same-timestamp. Check whether incoming is a slim projected list/SSE
+  // snapshot that only carries the active segment summary.
+  if (isProjectedRoomSnapshot(existing, incoming, sameTimestamp)) {
+    // If server explicitly reports fewer total segments than we cached (e.g. room reset/rewind),
+    // do not resurrect dropped history segments.
+    const serverShrankCount =
+      typeof incoming.segmentCount === "number" &&
+      incoming.segmentCount < existingSegs.length &&
+      incoming.segmentCount <= incomingSegs.length;
+
+    if (!serverShrankCount) {
+      const incomingById = new Map<string, SegmentSnapshotLike>();
+      for (const seg of incomingSegs) {
+        incomingById.set(seg.segmentId, seg);
+      }
+
+      const seen = new Set<string>();
+      const mergedSegments: SegmentSnapshotLike[] = existingSegs.map((prevSeg) => {
+        seen.add(prevSeg.segmentId);
+        const nextSeg = incomingById.get(prevSeg.segmentId);
+        return nextSeg ? mergeSegmentFields(prevSeg, nextSeg) : prevSeg;
+      });
+      for (const nextSeg of incomingSegs) {
+        if (!seen.has(nextSeg.segmentId)) {
+          mergedSegments.push(nextSeg);
+        }
+      }
+
+      const nextCount = Math.max(
+        incoming.segmentCount ?? 0,
+        existing.segmentCount ?? 0,
+        mergedSegments.length,
+      );
+      return {
+        ...base,
+        segments: mergedSegments,
+        segmentCount: nextCount,
+      };
+    }
+  }
+
+  // Even for single-segment rooms, merge matching segment fields so a projected summary never
+  // strips already-fetched heavy detail fields (e.g. hotContextSnapshot) from the active segment.
+  if (incomingSegs.length > 0 && existingSegs.length > 0) {
+    const existingById = new Map<string, SegmentSnapshotLike>();
+    for (const seg of existingSegs) {
+      existingById.set(seg.segmentId, seg);
+    }
+    let enriched = false;
+    const mergedSegments = incomingSegs.map((nextSeg) => {
+      const prevSeg = existingById.get(nextSeg.segmentId);
+      if (!prevSeg) return nextSeg;
+      const combined = mergeSegmentFields(prevSeg, nextSeg);
+      if (Object.keys(combined).length > Object.keys(nextSeg).length) {
+        enriched = true;
+      }
+      return combined;
+    });
+    if (enriched) {
+      return {
+        ...base,
+        segments: mergedSegments,
+        ...(incoming.segmentCount !== undefined
+          ? { segmentCount: Math.max(incoming.segmentCount, mergedSegments.length) }
+          : {}),
+      };
+    }
+  }
+
+  return base;
+}
+
 /**
  * Merges an incoming room snapshot without allowing stale in-flight turn/SSE frames
- * (older `updatedAt` or outdated `pinned` flags while a pin toggle is in flight)
- * to revert newer user mutations such as pinning a newly created chat.
+ * (older `updatedAt`, outdated `pinned` flags while a pin toggle is in flight, or slim
+ * list/SSE segment summaries) to revert newer user mutations or overwrite fuller segment history.
  */
-export function mergeFreshRoomSnapshot<
-  T extends { id: string; updatedAt: string; pinned?: boolean; pinnedAt?: string },
->(
+export function mergeFreshRoomSnapshot<T extends RoomSnapshotLike>(
   existing: T | undefined,
   incoming: T,
   options?: { pendingPin?: boolean },
@@ -361,16 +514,15 @@ export function mergeFreshRoomSnapshot<
   const existingMs = parseIsoMs(existing.updatedAt);
   const incomingMs = parseIsoMs(incoming.updatedAt);
   const base = existingMs > incomingMs ? existing : incoming;
-  return applyPendingPin(base, existing.pinnedAt);
+  const withSegments = mergeRoomSegments(existing, incoming, base, existingMs === incomingMs);
+  return applyPendingPin(withSegments, existing.pinnedAt);
 }
 
 /**
  * Reconciles a fresh server room list against current client state while preserving any
- * newer local timestamps or in-flight optimistic pin toggles.
+ * newer local timestamps, fuller segment histories, or in-flight optimistic pin toggles.
  */
-export function mergeFreshRoomList<
-  T extends { id: string; updatedAt: string; pinned?: boolean; pinnedAt?: string },
->(
+export function mergeFreshRoomList<T extends RoomSnapshotLike>(
   incomingList: T[],
   prevList: T[],
   pendingPins?: Record<string, { pinned: boolean }>,

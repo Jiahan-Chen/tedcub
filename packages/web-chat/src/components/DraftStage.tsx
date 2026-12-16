@@ -34,6 +34,7 @@ export function DraftStage({
   onRequestStopByEsc,
   onSelectModel,
   onOpenModelSettings,
+  onOpenQuotaMonitor,
   draftAuthPreset = null,
   onSelectAuthPreset,
   onOpenAuthSettings,
@@ -65,8 +66,13 @@ export function DraftStage({
   onSend: (overrideText?: string) => void;
   onStop?: () => void;
   onRequestStopByEsc?: () => void;
-  onSelectModel?: (modelId: string, mode?: LlmProviderMode) => Promise<void> | void;
+  onSelectModel?: (
+    modelId: string,
+    mode?: LlmProviderMode,
+    effort?: string | null,
+  ) => Promise<void> | void;
   onOpenModelSettings?: () => void;
+  onOpenQuotaMonitor?: () => void;
   draftAuthPreset?: PermissionProfilePreset | null;
   onSelectAuthPreset?: (preset: PermissionProfilePreset) => Promise<void> | void;
   onOpenAuthSettings?: () => void;
@@ -286,6 +292,7 @@ export function DraftStage({
             onRequestStopByEsc={onRequestStopByEsc}
             onSelectModel={onSelectModel}
             onOpenModelSettings={onOpenModelSettings}
+            onOpenQuotaMonitor={onOpenQuotaMonitor}
             draftAuthPreset={draftAuthPreset}
             onSelectAuthPreset={onSelectAuthPreset}
             onOpenAuthSettings={onOpenAuthSettings}

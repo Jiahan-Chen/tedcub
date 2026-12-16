@@ -2,7 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { ExecutionStep } from "@chat-sop/sop-kernel";
+import type { ExecutionStep, StepTokenUsage, ThinkingEffort } from "@chat-sop/sop-kernel";
 import type {
   AcpMcpServerConfig,
   AgyCliRunOptions,
@@ -28,6 +28,26 @@ interface ActiveTurnHandlers {
     params: Record<string, unknown>,
   ) => Promise<unknown>;
   onProcessClosed: (err: Error) => void;
+}
+
+function readTokenUsage(raw: unknown): StepTokenUsage | undefined {
+  const value = raw as { inputTokens?: number; cachedInputTokens?: number; outputTokens?: number } | undefined;
+  const input = value?.inputTokens;
+  if (typeof input !== "number" || !Number.isSafeInteger(input) || input < 0) return undefined;
+  const cache = value?.cachedInputTokens ?? 0;
+  const output = value?.outputTokens ?? 0;
+  if (!Number.isSafeInteger(cache) || cache < 0 || cache > input || !Number.isSafeInteger(output) || output < 0) {
+    return undefined;
+  }
+  return { freshInputTokens: input - cache, cacheReadTokens: cache, outputTokens: output };
+}
+
+function subtractUsage(total: StepTokenUsage, baseline: StepTokenUsage): StepTokenUsage | undefined {
+  const freshInputTokens = total.freshInputTokens - baseline.freshInputTokens;
+  const cacheReadTokens = total.cacheReadTokens - baseline.cacheReadTokens;
+  const outputTokens = total.outputTokens - baseline.outputTokens;
+  if (freshInputTokens < 0 || cacheReadTokens < 0 || outputTokens < 0) return undefined;
+  return { freshInputTokens, cacheReadTokens, outputTokens };
 }
 
 export function mapAuthPresetToCodexAppServer(authPreset?: "readonly" | "workspace" | "full-auto"): {
@@ -104,12 +124,18 @@ export function buildCodexAppServerThreadParams(input: {
   };
 }
 
+/** Older GPT-5 entries used "max" as Tedcub's alias for the Codex "xhigh" setting. */
+export function codexWireEffort(model?: string, effort?: ThinkingEffort, supportsMaxEffort?: boolean): ThinkingEffort | undefined {
+  return effort === "max" && !supportsMaxEffort && /^gpt-5(?:[.-]|$)/.test(model ?? "") ? "xhigh" : effort;
+}
+
 export function buildCodexAppServerTurnParams(input: {
   threadId: string;
   prompt: string;
   cwd: string;
   model?: string;
-  effort?: "low" | "medium" | "high" | "xhigh" | "max";
+  effort?: ThinkingEffort;
+  supportsMaxEffort?: boolean;
   authPreset?: "readonly" | "workspace" | "full-auto";
 }): Record<string, unknown> {
   const cleanModel = (input.model || "").trim();
@@ -121,7 +147,7 @@ export function buildCodexAppServerTurnParams(input: {
       ? cleanModel
       : undefined;
   const { approvalPolicy } = mapAuthPresetToCodexAppServer(input.authPreset);
-  const effort = input.effort === "max" ? "xhigh" : input.effort;
+  const effort = codexWireEffort(input.model, input.effort, input.supportsMaxEffort);
   return {
     threadId: input.threadId,
     input: [{ type: "text", text: input.prompt, text_elements: [] }],
@@ -146,6 +172,7 @@ export class CodexAppServerDaemon {
   private stdoutBuf = "";
   private readonly pending = new Map<JsonRpcId, PendingRpc>();
   private readonly turnsByThread = new Map<string, ActiveTurnHandlers>();
+  private readonly usageByThread = new Map<string, StepTokenUsage>();
   private idleTimer: NodeJS.Timeout | null = null;
 
   constructor(private readonly binary: string) {}
@@ -218,6 +245,16 @@ export class CodexAppServerDaemon {
     this.initialized = true;
   }
 
+  async listModels(): Promise<unknown[]> {
+    try {
+      await this.ensureReady();
+      const { data } = await this.request<{ data?: unknown[] }>("model/list", { limit: 100 }, 4_000);
+      return Array.isArray(data) ? data : [];
+    } finally {
+      if (!this.turnsByThread.size) this.scheduleIdleShutdown();
+    }
+  }
+
   private failAll(err: Error): void {
     for (const [, p] of this.pending) {
       clearTimeout(p.timer);
@@ -270,6 +307,10 @@ export class CodexAppServerDaemon {
   registerTurn(threadId: string, handlers: ActiveTurnHandlers): void {
     this.clearIdleTimer();
     this.turnsByThread.set(threadId, handlers);
+  }
+
+  getThreadUsage(threadId: string): StepTokenUsage | undefined {
+    return this.usageByThread.get(threadId);
   }
 
   unregisterTurn(threadId: string): void {
@@ -367,11 +408,17 @@ export class CodexAppServerDaemon {
     if (method && threadId) {
       const handler = this.turnsByThread.get(threadId);
       handler?.onNotification(method, params);
+      if (method === "thread/tokenUsage/updated") {
+        const total = readTokenUsage((params.tokenUsage as { total?: unknown } | undefined)?.total);
+        const previous = this.usageByThread.get(threadId);
+        if (total && (!previous || subtractUsage(total, previous))) this.usageByThread.set(threadId, total);
+      }
     }
   }
 
   dispose(): void {
     this.clearIdleTimer();
+    this.usageByThread.clear();
     const proc = this.proc;
     this.proc = null;
     this.initialized = false;
@@ -394,6 +441,10 @@ function getOrCreateDaemon(binary: string): CodexAppServerDaemon {
     daemonPoolByBinary.set(binary, daemon);
   }
   return daemon;
+}
+
+export function listCodexAppServerModels(binary: string): Promise<unknown[]> {
+  return getOrCreateDaemon(binary).listModels();
 }
 
 export function disposeAllCodexAppServerDaemons(): void {
@@ -480,6 +531,12 @@ export async function runCodexAppServerTurn(input: {
   let streamedText = "";
   let ttftMs: number | null = null;
   let activeTurnId: string | null = null;
+  let lastStepUsage: StepTokenUsage | undefined;
+  let baselineUsage = daemon.getThreadUsage(threadId);
+  let latestUsage = baselineUsage;
+  let turnUsage: StepTokenUsage | undefined;
+  const pendingUsage: Record<string, unknown>[] = [];
+  let contextWindow: number | undefined;
   let aborted = false;
 
   const emitDelta = (delta: string) => {
@@ -487,6 +544,38 @@ export async function runCodexAppServerTurn(input: {
     if (ttftMs === null) ttftMs = Date.now() - startedAt;
     streamedText += delta;
     opts.onDelta?.(delta);
+  };
+
+  const updateTurnUsage = (params: Record<string, unknown>) => {
+    if (!activeTurnId) {
+      pendingUsage.push(params);
+      return;
+    }
+    if (params.turnId !== activeTurnId) return;
+    const usage = params.tokenUsage as { last?: unknown; total?: unknown; modelContextWindow?: number } | undefined;
+    const last = readTokenUsage(usage?.last);
+    const total = readTokenUsage(usage?.total);
+    const delta = total && latestUsage && subtractUsage(total, latestUsage);
+    if (total && latestUsage && !delta) return;
+    if (typeof usage?.modelContextWindow === "number" && Number.isFinite(usage.modelContextWindow) && usage.modelContextWindow > 0) {
+      contextWindow = usage.modelContextWindow;
+    }
+    if (total) {
+      if (delta && !delta.freshInputTokens && !delta.cacheReadTokens && !delta.outputTokens) return;
+      // With no observed thread baseline, subtract the first verified step from its total.
+      // This excludes prior history even if a resumed thread doesn't replay its usage.
+      baselineUsage ??= (last && subtractUsage(total, last)) ?? total;
+      latestUsage = total;
+      turnUsage = subtractUsage(total, baselineUsage);
+    }
+    if (last && last.freshInputTokens + last.cacheReadTokens > 0) lastStepUsage = last;
+  };
+
+  const setActiveTurnId = (id: unknown) => {
+    if (activeTurnId || typeof id !== "string" || !id) return;
+    activeTurnId = id;
+    for (const event of pendingUsage) updateTurnUsage(event);
+    pendingUsage.length = 0;
   };
 
   return await new Promise<AgyCliRunResult>((resolve) => {
@@ -535,7 +624,11 @@ export async function runCodexAppServerTurn(input: {
       threadId,
       turnId: null,
       onNotification: (method, params) => {
-        if (method === "item/agentMessage/delta") {
+        if (method === "thread/tokenUsage/updated") {
+          updateTurnUsage(params);
+        } else if (method === "turn/started") {
+          setActiveTurnId((params.turn as { id?: unknown } | undefined)?.id);
+        } else if (method === "item/agentMessage/delta") {
           if (typeof params.delta === "string") emitDelta(params.delta);
         } else if (method === "item/started" || method === "item/completed") {
           const item = (params.item && typeof params.item === "object"
@@ -581,6 +674,8 @@ export async function runCodexAppServerTurn(input: {
           const turn = (params.turn && typeof params.turn === "object"
             ? params.turn
             : null) as Record<string, unknown> | null;
+          if (activeTurnId && typeof turn?.id === "string" && turn.id !== activeTurnId) return;
+          setActiveTurnId(turn?.id);
           const status = typeof turn?.status === "string" ? turn.status : "completed";
           const errObj = turn?.error as { message?: string } | null | undefined;
           const failed = status === "failed" || status === "interrupted";
@@ -597,6 +692,9 @@ export async function runCodexAppServerTurn(input: {
             cacheReadTokens: 0,
             steps,
             rawToolCalls,
+            lastStepUsage,
+            turnUsage,
+            contextWindow,
             ...(failed ? { error: errObj?.message || `Codex turn ${status}` } : {}),
           });
         }
@@ -662,11 +760,12 @@ export async function runCodexAppServerTurn(input: {
           cwd,
           model: opts.model,
           effort: opts.effort,
+          supportsMaxEffort: opts.supportsMaxEffort,
           authPreset: opts.authPreset,
         }),
       )
       .then((res) => {
-        activeTurnId = res?.turn?.id || null;
+        setActiveTurnId(res?.turn?.id);
       })
       .catch((err) => {
         finish({

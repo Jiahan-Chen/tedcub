@@ -13,3 +13,4 @@ export * from "./file-rewind.js";
 export * from "./scheduler.js";
 export * from "./fallback-workspace.js";
 export * from "./kernel.js";
+export * from "./llm-effort.js";

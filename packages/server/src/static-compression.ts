@@ -15,7 +15,7 @@ const COMPRESSIBLE_EXTENSIONS = new Set([
   ".map",
 ]);
 
-const MIN_COMPRESS_BYTES = 1024;
+export const MIN_COMPRESS_BYTES = 1024;
 const MAX_CACHE_ENTRIES = 64;
 
 export function isCompressibleStaticExt(ext: string): boolean {
@@ -30,26 +30,22 @@ export function selectStaticEncoding(
   acceptEncodingHeader: string | undefined | null,
 ): SupportedCompressionEncoding | null {
   if (!acceptEncodingHeader) return null;
-  let brAllowed = false;
-  let gzipAllowed = false;
+  const quality = new Map<string, number>();
   for (const rawPart of acceptEncodingHeader.toLowerCase().split(",")) {
     const part = rawPart.trim();
     if (!part) continue;
     const [tokenRaw, ...params] = part.split(";").map((s) => s.trim());
-    let q = 1;
-    for (const param of params) {
-      if (param.startsWith("q=")) {
-        const parsed = Number.parseFloat(param.slice(2));
-        if (Number.isFinite(parsed)) q = parsed;
-      }
-    }
-    if (q <= 0) continue;
-    if (tokenRaw === "br") brAllowed = true;
-    else if (tokenRaw === "gzip") gzipAllowed = true;
+    if (!["br", "gzip", "*", "identity"].includes(tokenRaw)) continue;
+    const weight = params.find((param) => /^q\s*=/.test(param));
+    const q = weight === undefined ? 1 : Number(weight.slice(weight.indexOf("=") + 1));
+    quality.set(tokenRaw, q >= 0 && q <= 1 ? q : 0);
   }
-  if (brAllowed) return "br";
-  if (gzipAllowed) return "gzip";
-  return null;
+  const wildcard = quality.get("*") ?? 0;
+  const br = quality.get("br") ?? wildcard;
+  const gzip = quality.get("gzip") ?? wildcard;
+  const best = Math.max(br, gzip);
+  if (best === 0 || best < (quality.get("identity") ?? 0)) return null;
+  return br >= gzip ? "br" : "gzip";
 }
 
 export class StaticCompressionCache {

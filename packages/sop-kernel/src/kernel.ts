@@ -102,6 +102,7 @@ import {
   type SquadDispatchRunRecord,
   type TaskPlanStep,
   type ThinkingEffort,
+  type SegmentContextUsage,
   type ToolGuardDecision,
   type TrailEntry,
   type TrailSign,
@@ -4088,6 +4089,7 @@ export class SopKernel {
       cacheReadTokens?: number;
       /** Provider usage semantics: "per-step" (Model API) vs "turn-cumulative" (external black-box CLI). */
       usageSemantics?: UsageSemantics;
+      contextUsage?: SegmentContextUsage;
       /** Number of tool calls executed inside this turn (used to normalize cumulative black-box traffic). */
       toolCount?: number;
       /** Raw absolute paths / scripts touched during this turn for Post-Turn Action Harvester */
@@ -4148,6 +4150,14 @@ export class SopKernel {
     const activeSeg = this.requireActiveSegment(room);
     activeSeg.messageCount += 1;
     activeSeg.estimatedTokens += tokens;
+    if (options?.contextUsage) {
+      const previous = activeSeg.contextUsage;
+      activeSeg.contextUsage = {
+        ...options.contextUsage,
+        segmentInputTokens: (previous?.segmentInputTokens ?? 0) + options.contextUsage.segmentInputTokens,
+        segmentCacheReadTokens: (previous?.segmentCacheReadTokens ?? 0) + options.contextUsage.segmentCacheReadTokens,
+      };
+    }
 
     // Universal black-box context watermark calibration:
     // Normalizes cumulative multi-tool traffic ("turn-cumulative" for external CLIs) into an
@@ -4619,6 +4629,7 @@ export class SopKernel {
 
     for (const seg of room.segments) {
       const segMsgs = bySeg.get(seg.segmentId) || [];
+      if (seg.messageCount !== segMsgs.length) seg.contextUsage = undefined;
       seg.messageCount = segMsgs.length;
       seg.estimatedTokens = segMsgs.reduce((acc, m) => acc + (m.estimatedTokens || 0), 0);
       if (seg.segmentId === room.activeSegmentId) {

@@ -286,7 +286,23 @@ export interface ChatMessage {
   };
 }
 
+export interface StepTokenUsage {
+  freshInputTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+}
+
+export interface SegmentContextUsage {
+  model: string;
+  provider: string;
+  lastStep?: StepTokenUsage;
+  segmentInputTokens: number;
+  segmentCacheReadTokens: number;
+  contextWindow?: number;
+}
+
 export interface SegmentMeta {
+  contextUsage?: SegmentContextUsage;
   segmentId: string;
   index: number;
   messageCount: number;
@@ -746,7 +762,7 @@ export interface UndoRewindResult {
 export const SQUAD_DELEGATE_MARKER = "<!-- tedcub:squad-delegate -->";
 export const WORKFLOW_STAGE_MARKER = "<!-- tedcub:workflow-stage -->";
 
-export type ThinkingEffort = "low" | "medium" | "high" | "xhigh" | "max";
+export type ThinkingEffort = typeof import("./llm-effort.js").THINKING_EFFORTS[number];
 
 export type SubRoomOrigin = "squad" | "workflow";
 

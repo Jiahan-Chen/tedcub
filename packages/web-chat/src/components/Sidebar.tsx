@@ -2,6 +2,7 @@ import { isManagerRoom, requestToggleManager } from "../utils/manager-registry";
 import { createPortal } from "react-dom";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   Calendar,
   Check,
   CheckSquare,
@@ -14,6 +15,7 @@ import {
   Pin,
   PinOff,
   Plus,
+  RefreshCw,
   Search,
   Settings,
   Trash2,
@@ -66,6 +68,11 @@ interface SidebarProps {
   hideRightBorder?: boolean;
   /** True only in mobile overlay drawer when the desktop ActivityRail is hidden */
   showBrandAndSettings?: boolean;
+  roomsLoading?: boolean;
+  slowLoading?: boolean;
+  roomsLoadError?: string | null;
+  retryingRooms?: boolean;
+  onRetryLoadRooms?: () => void;
   onStartDraft: () => void;
   onSelectRoom: (roomId: string) => void;
   onSelectMessageHit?: (roomId: string, segmentId: string, messageId: string) => void;
@@ -424,6 +431,11 @@ export const Sidebar = React.memo(function Sidebar({
   width,
   hideRightBorder = false,
   showBrandAndSettings = false,
+  roomsLoading = false,
+  slowLoading = false,
+  roomsLoadError = null,
+  retryingRooms = false,
+  onRetryLoadRooms,
   onStartDraft,
   onSelectRoom,
   onSelectMessageHit,
@@ -1032,11 +1044,55 @@ export const Sidebar = React.memo(function Sidebar({
                   {t("sidebar.showMore")} (+{Math.min(SIDEBAR_PAGE_SIZE, remainingRoomsCount)})
                 </button>
               )}
-              {visibleRooms.length === 0 && (
-                <div className="px-3 py-10 text-center text-xs text-slate-400">
-                  {t("sidebar.emptyHint")}
-                </div>
-              )}
+              {visibleRooms.length === 0 &&
+                (roomsLoading ? (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className="flex flex-col items-center justify-center gap-2 px-4 py-10 text-center text-xs text-slate-500"
+                  >
+                    <Loader2 className="h-4 w-4 animate-spin text-slate-400" aria-hidden="true" />
+                    <span>{t("sidebar.loadingRooms")}</span>
+                    {slowLoading && (
+                      <span className="text-[11px] leading-relaxed text-amber-600">
+                        {t("sidebar.slowNetworkHint")}
+                      </span>
+                    )}
+                  </div>
+                ) : roomsLoadError ? (
+                  <div
+                    role="alert"
+                    className="mx-2 my-6 flex flex-col items-center gap-2 rounded-xl border border-rose-200/80 bg-rose-50/60 px-3.5 py-4 text-center"
+                  >
+                    <AlertTriangle className="h-4 w-4 text-rose-500" aria-hidden="true" />
+                    <div className="text-xs font-medium text-slate-800">
+                      {t("sidebar.loadFailedTitle")}
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-slate-500">
+                      {t("sidebar.loadFailedHint")}
+                    </p>
+                    {onRetryLoadRooms && (
+                      <button
+                        type="button"
+                        disabled={retryingRooms}
+                        onClick={onRetryLoadRooms}
+                        className="mt-1 inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-[11.5px] font-medium text-white transition hover:bg-slate-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        <RefreshCw
+                          className={`h-3 w-3 ${retryingRooms ? "animate-spin" : ""}`}
+                          aria-hidden="true"
+                        />
+                        <span>
+                          {retryingRooms ? t("sidebar.retryingLoad") : t("sidebar.retryLoad")}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <div className="px-3 py-10 text-center text-xs text-slate-400">
+                    {t("sidebar.emptyHint")}
+                  </div>
+                ))}
             </div>
           </div>
         ) : (

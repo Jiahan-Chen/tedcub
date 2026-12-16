@@ -7,6 +7,8 @@ import type {
   ExecutionStep,
   InteractivePromptPayload,
   TaskPlanStep,
+  ThinkingEffort,
+  StepTokenUsage,
 } from "@chat-sop/sop-kernel";
 import type {
   AuthorizationResult,
@@ -87,7 +89,8 @@ export interface AgyCliRunOptions {
   cwd?: string;
   /** Optional HTTP MCP servers appended into ACP session/new and session/resume (merges with host MCPs). */
   mcpServers?: AcpMcpServerConfig[];
-  effort?: "low" | "medium" | "high" | "xhigh" | "max";
+  effort?: ThinkingEffort;
+  supportsMaxEffort?: boolean;
   /** Optional room auth preset mapped to external CLI non-interactive permission/sandbox flags. */
   authPreset?: "readonly" | "workspace" | "full-auto";
   transport?: "acp" | "stream-json";
@@ -134,6 +137,9 @@ export interface AgyCliRunResult {
   resumed: boolean;
   ttftMs: number | null;
   durationMs: number;
+  lastStepUsage?: StepTokenUsage;
+  turnUsage?: StepTokenUsage;
+  contextWindow?: number;
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
@@ -280,6 +286,7 @@ function triggerBackgroundAgyModelsRefresh(): void {
       launch.args,
       {
         timeout: 12_000,
+        maxBuffer: 512 * 1024,
         shell: launch.shell,
         windowsHide: true,
         env: { ...process.env, NO_COLOR: "1" },
@@ -302,6 +309,11 @@ function triggerBackgroundAgyModelsRefresh(): void {
  * Non-blocking model list for Antigravity CLI (`agy`): immediately returns full preset list
  * merged with any live models discovered asynchronously via `agy models`.
  */
+export function getDiscoveredAgyModels(): string[] {
+  triggerBackgroundAgyModelsRefresh();
+  return [...cachedDiscoveredAgyModels];
+}
+
 export function getAgyCliModels(): string[] {
   triggerBackgroundAgyModelsRefresh();
   if (cachedDiscoveredAgyModels.length === 0) {

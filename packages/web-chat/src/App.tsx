@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
-import { AlertTriangle, EyeOff, FolderOpen, RotateCcw, Users } from "lucide-react";
+import { AlertTriangle, EyeOff, FolderOpen, Loader2, Menu, RefreshCw, RotateCcw, Users } from "lucide-react";
 import { Toaster, toast } from "sonner";
 import {
   api,
@@ -58,6 +58,11 @@ import {
 import { Sidebar } from "./components/Sidebar";
 import { shellBridge, type AppUpdateState } from "./shell-bridge";
 import { triggerDevReload } from "./utils/dev-reload";
+import {
+  DEFAULT_ROOMS_RETRY_DELAYS_MS,
+  isAbortError,
+  loadBootstrapCriticalAndSecondary,
+} from "./utils/bootstrap";
 import {
   findLastPersistedMessageId,
   loadRoomLastSeenMap,
@@ -155,6 +160,8 @@ import {
   useAppPreferences,
 } from "./preferences";
 import { TokenOptimizationStage } from "./components/TokenOptimizationStage";
+import { QuotaMonitorStage } from "./components/QuotaMonitorStage";
+import { notifyQuotaTurnFinished } from "./utils/quota-store";
 import {
   findDirectRoomForPersona,
   isManagerRoom,
@@ -320,6 +327,11 @@ export default function App() {
   const initialWorkspace = initialWorkspaceRef.current;
 
   const [booting, setBooting] = useState<boolean>(true);
+  const [roomsLoadStatus, setRoomsLoadStatus] = useState<"loading" | "loaded" | "error">("loading");
+  const [roomsLoadError, setRoomsLoadError] = useState<string | null>(null);
+  const [slowBoot, setSlowBoot] = useState<boolean>(false);
+  const [retryingRooms, setRetryingRooms] = useState<boolean>(false);
+  const bootAbortRef = useRef<AbortController | null>(null);
   const isLocalHostOrigin =
     typeof window !== "undefined" &&
     (window.location.hostname === "127.0.0.1" ||
@@ -1258,23 +1270,46 @@ export default function App() {
     );
   }, []);
 
-  const refreshAll = useCallback(async () => {
-    const [h, r, t, hubRes, trRes] = await Promise.all([
-      api.health(),
-      api.listRooms(),
-      api.listTrails(),
-      api.getHub(),
-      api.listTraces(),
-    ]);
-    setHealth(h);
-    setLiveTrafficLight(h.trafficLight);
-    setHub(hubRes.hub);
-    reconcileFreshRoomList(r.rooms);
-    setPersonas(r.personas);
-    setTrails(t.trails);
-    setTraces(trRes.traces);
-    return { rooms: r.rooms, personas: r.personas };
-  }, []);
+  const refreshAll = useCallback(
+    async (options?: { retryDelaysMs?: readonly number[]; signal?: AbortSignal }) => {
+      const r = await loadBootstrapCriticalAndSecondary(
+        {
+          listRooms: (signal) => api.listRooms(signal),
+          health: (signal) => api.health(signal),
+          listTrails: (signal) => api.listTrails(signal),
+          getHub: (signal) => api.getHub(signal),
+          listTraces: (signal) => api.listTraces(signal),
+        },
+        {
+          onHealth: (h) => {
+            setHealth(h);
+            setLiveTrafficLight(h.trafficLight);
+          },
+          onTrails: (tr) => {
+            setTrails(tr.trails);
+          },
+          onHub: (hubRes) => {
+            setHub(hubRes.hub);
+          },
+          onTraces: (trRes) => {
+            setTraces(trRes.traces);
+          },
+          onRooms: (roomsRes) => {
+            reconcileFreshRoomList(roomsRes.rooms);
+            setPersonas(roomsRes.personas);
+            setRoomsLoadStatus("loaded");
+            setRoomsLoadError(null);
+          },
+        },
+        {
+          retryDelaysMs: options?.retryDelaysMs ?? [],
+          signal: options?.signal,
+        },
+      );
+      return { rooms: r.rooms, personas: r.personas };
+    },
+    [reconcileFreshRoomList],
+  );
 
   const refreshSopStatus = useCallback(async () => {
     try {
@@ -1366,7 +1401,7 @@ export default function App() {
         setRooms((prev) =>
           prev.map((r) =>
             r.id === ev.roomId
-              ? { ...r, preferredLlm: { mode: ev.mode, model: ev.model } }
+              ? { ...r, preferredLlm: { ...r.preferredLlm, mode: ev.mode, model: ev.model } }
               : r,
           ),
         );
@@ -1414,7 +1449,7 @@ export default function App() {
   }, [upsertFreshRoom]);
 
   const handleQuickSelectModel = useCallback(
-    async (modelId: string, mode?: LlmProviderMode) => {
+    async (modelId: string, mode?: LlmProviderMode, effort?: string | null) => {
       if (!health) return;
       const targetRoomId = !draftMode && activeRoomId ? activeRoomId : undefined;
       const activeRoom = targetRoomId ? rooms.find((r) => r.id === targetRoomId) : undefined;
@@ -1427,6 +1462,7 @@ export default function App() {
           mode: targetMode,
           model: modelId,
           roomId: targetRoomId,
+          ...(effort !== undefined ? { effort } : {}),
         });
         if (res.warning) {
           appendSystemNotice(`切换模型提示：${res.warning}`);
@@ -1832,36 +1868,87 @@ export default function App() {
   );
 
   useEffect(() => {
-    if (!lanReady) return;
-    Promise.all([
-      refreshAll(),
-      api
-        .listActiveTurns()
-        .catch(() => ({ runningRoomIds: [], recentlyFinishedRoomIds: [], statuses: [] })),
-    ])
-      .then(([{ rooms: loadedRooms, personas: loadedPersonas }, activeTurns]) => {
-        if (!globalTurnSseSnapshotReceivedRef.current) {
-          setBackgroundRunningRoomIds(activeTurns.runningRoomIds);
-          if (activeTurns.statuses && activeTurns.statuses.length > 0) {
-            const initialLive: Record<string, LiveRoomTurnStatus> = {};
-            const initialStartedAt: Record<string, number> = {};
-            for (const item of activeTurns.statuses) {
-              initialLive[item.roomId] =
-                item.status === "waiting_approval" ? "waiting_approval" : "typing";
-              if (typeof item.startedAt === "number" && Number.isFinite(item.startedAt)) {
-                initialStartedAt[item.roomId] = item.startedAt;
-              }
-              if (item.runId) {
-                liveRoomRunIdsRef.current[item.roomId] = item.runId;
-              }
+    if (!lanReady || (!booting && roomsLoadStatus !== "loading")) {
+      setSlowBoot(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setSlowBoot(true), 3000);
+    return () => window.clearTimeout(timer);
+  }, [lanReady, booting, roomsLoadStatus]);
+
+  const runBootstrap = useCallback(
+    async (options?: { isRetry?: boolean }) => {
+      bootAbortRef.current?.abort();
+      const controller = new AbortController();
+      bootAbortRef.current = controller;
+      const { signal } = controller;
+
+      setRoomsLoadStatus("loading");
+      setRoomsLoadError(null);
+      if (options?.isRetry) {
+        setRetryingRooms(true);
+      }
+
+      type ActiveTurnsPayload = {
+        runningRoomIds: string[];
+        recentlyFinishedRoomIds?: string[];
+        statuses?: Array<{ roomId: string; status: string; startedAt?: number; runId?: string }>;
+      };
+      const emptyTurns: ActiveTurnsPayload = {
+        runningRoomIds: [],
+        recentlyFinishedRoomIds: [],
+        statuses: [],
+      };
+
+      const applyActiveTurns = (activeTurns: ActiveTurnsPayload) => {
+        if (signal.aborted || globalTurnSseSnapshotReceivedRef.current) return;
+        setBackgroundRunningRoomIds(activeTurns.runningRoomIds);
+        if (activeTurns.statuses && activeTurns.statuses.length > 0) {
+          const initialLive: Record<string, LiveRoomTurnStatus> = {};
+          const initialStartedAt: Record<string, number> = {};
+          for (const item of activeTurns.statuses) {
+            initialLive[item.roomId] =
+              item.status === "waiting_approval" ? "waiting_approval" : "typing";
+            if (typeof item.startedAt === "number" && Number.isFinite(item.startedAt)) {
+              initialStartedAt[item.roomId] = item.startedAt;
             }
-            liveRoomTurnStatusesRef.current = initialLive;
-            setLiveRoomTurnStatuses(initialLive);
-            if (Object.keys(initialStartedAt).length > 0) {
-              setLiveRoomStartedAt(initialStartedAt);
+            if (item.runId) {
+              liveRoomRunIdsRef.current[item.roomId] = item.runId;
             }
           }
+          liveRoomTurnStatusesRef.current = initialLive;
+          setLiveRoomTurnStatuses(initialLive);
+          if (Object.keys(initialStartedAt).length > 0) {
+            setLiveRoomStartedAt(initialStartedAt);
+          }
         }
+      };
+
+      const activeTurnsPromise = api
+        .listActiveTurns()
+        .then((res) => {
+          applyActiveTurns(res);
+          return res;
+        })
+        .catch(() => emptyTurns);
+
+      try {
+        const { rooms: loadedRooms, personas: loadedPersonas } = await refreshAll({
+          retryDelaysMs: DEFAULT_ROOMS_RETRY_DELAYS_MS,
+          signal,
+        });
+        if (signal.aborted) return;
+
+        // Wait briefly for activeTurns if already nearly ready, without ever blocking slow networks.
+        const activeTurns = await Promise.race([
+          activeTurnsPromise,
+          new Promise<typeof emptyTurns>((resolve) =>
+            window.setTimeout(() => resolve(emptyTurns), 1500),
+          ),
+        ]);
+        if (signal.aborted) return;
+
+        applyActiveTurns(activeTurns);
         const persisted = initialWorkspaceRef.current;
 
         // Restore persona profile modal if it was open before refresh
@@ -1933,6 +2020,7 @@ export default function App() {
 
         workspaceHydratedRef.current = true;
         setBooting(false);
+        setRetryingRooms(false);
 
         const currentActiveRoomId = !draftModeRef.current ? activeRoomIdRef.current : "";
         const finishedDuringBoot = new Set<string>(activeTurns.recentlyFinishedRoomIds || []);
@@ -1954,13 +2042,30 @@ export default function App() {
           invalidateRoomMessagesCache(currentActiveRoomId);
           void loadRoomMessages(currentActiveRoomId).catch(() => {});
         }
-      })
-      .catch((err) => {
+      } catch (err) {
+        if (signal.aborted || isAbortError(err)) return;
         console.error(err);
+        setRoomsLoadStatus("error");
+        setRoomsLoadError(err instanceof Error ? err.message : String(err));
         workspaceHydratedRef.current = true;
         setBooting(false);
-      });
-  }, [lanReady, refreshAll, pickFirstVisibleRoom]);
+        setRetryingRooms(false);
+      }
+    },
+    [refreshAll, pickFirstVisibleRoom],
+  );
+
+  const handleRetryLoadRooms = useCallback(() => {
+    void runBootstrap({ isRetry: true });
+  }, [runBootstrap]);
+
+  useEffect(() => {
+    if (!lanReady) return;
+    void runBootstrap();
+    return () => {
+      bootAbortRef.current?.abort();
+    };
+  }, [lanReady, runBootstrap]);
 
   // Keep schedule indicator (today / expired-unread / none) & live room wait states in sync
   useEffect(() => {
@@ -2134,6 +2239,17 @@ export default function App() {
         setLiveTrafficLight(snapshot);
       },
       onStatus: (ev) => {
+        if (ev.status === "completed" || ev.status === "error" || ev.status === "aborted") {
+          notifyQuotaTurnFinished();
+        }
+        if (!ev.room && ev.contextTelemetry && typeof ev.contextTelemetry === "object") {
+          const telemetry = ev.contextTelemetry;
+          setRooms((prev) =>
+            prev.map((r) =>
+              r.id === ev.roomId ? ({ ...r, contextTelemetry: telemetry } as VirtualRoom) : r,
+            ),
+          );
+        }
         if (ev.room) {
           const updatedRoom = ev.room;
           upsertFreshRoom(updatedRoom);
@@ -7380,6 +7496,11 @@ export default function App() {
               width={mobileDrawerWidth}
               hideRightBorder
               showBrandAndSettings={false}
+              roomsLoading={booting || roomsLoadStatus === "loading"}
+              slowLoading={slowBoot}
+              roomsLoadError={roomsLoadError}
+              retryingRooms={retryingRooms}
+              onRetryLoadRooms={handleRetryLoadRooms}
               onStartDraft={() => handleStartDraft()}
               onSelectRoom={handleSelectRoom}
               onSelectMessageHit={(roomId, segmentId, messageId) =>
@@ -7414,6 +7535,11 @@ export default function App() {
                   onOpenModelSettings={() => openSettingsWindow("model")}
                   onStartCalibration={handleStartTokenCalibration}
                 />
+              </div>
+            )}
+            {activeRail === "quotas" && (
+              <div className="absolute inset-0 z-30 flex flex-col overflow-hidden bg-white">
+                <QuotaMonitorStage onToggleMobileSidebar={() => setMobileSidebarOpen(true)} />
               </div>
             )}
             {/* Layer 1: Left Column (pure GPU translate3d, 0 internal reflow) */}
@@ -7455,6 +7581,11 @@ export default function App() {
                       health={health}
                       width={effectiveLeftWidth}
                       hideRightBorder
+                      roomsLoading={booting || roomsLoadStatus === "loading"}
+                      slowLoading={slowBoot}
+                      roomsLoadError={roomsLoadError}
+                      retryingRooms={retryingRooms}
+                      onRetryLoadRooms={handleRetryLoadRooms}
                       onStartDraft={handleStartDraftStable}
                       onSelectRoom={handleSelectRoomStable}
                       onSelectMessageHit={handleSelectMessageHitStable}
@@ -7517,8 +7648,69 @@ export default function App() {
                     : "hidden"
                 }
               >
-                {!draftMode && !selectedRoom && booting ? (
-                  <div className="flex h-full flex-1 items-center justify-center bg-white" />
+                {!draftMode && !selectedRoom && (booting || roomsLoadStatus === "loading") ? (
+                  <div className="relative flex h-full flex-1 flex-col items-center justify-center bg-white px-6 text-center">
+                    <button
+                      type="button"
+                      onClick={() => setMobileSidebarOpen(true)}
+                      aria-label={t("chat.openMobileSidebar")}
+                      className="absolute top-3 left-3 inline-flex h-9 w-9 items-center justify-center rounded-lg text-slate-600 transition hover:bg-slate-100 md:hidden"
+                    >
+                      <Menu className="h-5 w-5" aria-hidden="true" />
+                    </button>
+                    <div
+                      role="status"
+                      aria-live="polite"
+                      className="flex max-w-sm flex-col items-center gap-3"
+                    >
+                      <Loader2 className="h-6 w-6 animate-spin text-slate-400" aria-hidden="true" />
+                      <div className="text-sm font-medium text-slate-700">
+                        {t("boot.connectingTitle")}
+                      </div>
+                      {slowBoot && (
+                        <p className="text-xs leading-relaxed text-amber-600">
+                          {t("boot.slowNetworkHint")}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                ) : !draftMode && !selectedRoom && roomsLoadStatus === "error" ? (
+                  <div className="relative flex h-full flex-1 flex-col items-center justify-center bg-white px-6 text-center">
+                    <button
+                      type="button"
+                      onClick={() => setMobileSidebarOpen(true)}
+                      aria-label={t("chat.openMobileSidebar")}
+                      className="absolute top-3 left-3 inline-flex h-9 w-9 items-center justify-center rounded-lg text-slate-600 transition hover:bg-slate-100 md:hidden"
+                    >
+                      <Menu className="h-5 w-5" aria-hidden="true" />
+                    </button>
+                    <div
+                      role="alert"
+                      className="flex w-full max-w-md flex-col items-center gap-3 rounded-2xl border border-rose-200/80 bg-rose-50/50 px-6 py-7"
+                    >
+                      <div className="flex h-10 w-10 items-center justify-center rounded-full bg-rose-100 text-rose-600">
+                        <AlertTriangle className="h-5 w-5" aria-hidden="true" />
+                      </div>
+                      <div className="text-sm font-semibold text-slate-900">
+                        {t("boot.loadFailedTitle")}
+                      </div>
+                      <p className="text-xs leading-relaxed text-slate-600">
+                        {t("boot.loadFailedHint")}
+                      </p>
+                      <button
+                        type="button"
+                        disabled={retryingRooms}
+                        onClick={handleRetryLoadRooms}
+                        className="mt-1 inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-medium text-white transition hover:bg-slate-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        <RefreshCw
+                          className={`h-3.5 w-3.5 ${retryingRooms ? "animate-spin" : ""}`}
+                          aria-hidden="true"
+                        />
+                        <span>{retryingRooms ? t("boot.retrying") : t("boot.retry")}</span>
+                      </button>
+                    </div>
+                  </div>
                 ) : draftMode || !selectedRoom ? (
                   <DraftStage
                     inputText={inputText}
@@ -7542,6 +7734,7 @@ export default function App() {
                     onRequestStopByEsc={handleRequestStopWithConfirm}
                     onSelectModel={handleQuickSelectModel}
                     onOpenModelSettings={() => openSettingsWindow("model")}
+                    onOpenQuotaMonitor={() => handleSelectRailStable("quotas")}
                     draftAuthPreset={draftAuthPreset}
                     onSelectAuthPreset={handleQuickSelectAuthPreset}
                     onOpenAuthSettings={() => openSettingsWindow("permissions")}
@@ -7644,6 +7837,9 @@ export default function App() {
                     onOpenArtifact={handleOpenArtifact}
                     onSelectModel={handleQuickSelectModel}
                     onOpenModelSettings={() => openSettingsWindow("model")}
+                    onForceRollover={handleForceRollover}
+                    onOpenTokenOptimization={() => handleSelectRailStable("token-opt")}
+                    onOpenQuotaMonitor={() => handleSelectRailStable("quotas")}
                     onSelectAuthPreset={handleQuickSelectAuthPreset}
                     onOpenAuthSettings={() => setShowRoomAuthModal(true)}
                     onTogglePreventSleep={handleTogglePreventSleep}
@@ -7796,7 +7992,7 @@ export default function App() {
                             liveStageByKey={workflowLiveStageByKey}
                             onOpenStageSubRoom={(subRoomId) => handleSelectRoom(subRoomId)}
                             onRefreshRuns={refreshWorkflowRuns}
-                            onRoomsUpdated={(nextRooms) => setRooms(nextRooms)}
+                            onRoomsUpdated={(nextRooms) => reconcileFreshRoomList(nextRooms)}
                             onNotice={(msg) => appendSystemNotice(msg, selectedRoom?.id)}
                           />
                         );
@@ -7806,6 +8002,8 @@ export default function App() {
                           <SchedulerTab
                             activeRoom={selectedRoom}
                             allRooms={rooms}
+                            roomsLoading={booting || roomsLoadStatus === "loading"}
+                            roomsLoadFailed={roomsLoadStatus === "error"}
                             refreshSignal={scheduleRefreshSeq}
                             preferredMode={schedulerPreferredMode}
                             preferredModeSeq={schedulerPreferredModeSeq}

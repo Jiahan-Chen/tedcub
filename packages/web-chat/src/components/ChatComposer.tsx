@@ -40,6 +40,21 @@ import {
 import { useAppPreferences } from "../preferences";
 import { shellBridge, type NativePickedLocalPathItem } from "../shell-bridge";
 import { computeScrollIntoContainerTop } from "../utils/room-status";
+import type { ContextTelemetryView } from "../utils/context-telemetry";
+import { useLlmCatalog } from "../utils/llm-catalog-store";
+import {
+  buildSubmitModelId,
+  deriveFallbackModels,
+  findCatalogModel,
+  pickFallbackEffort,
+  resolveComposerSelection,
+  resolveStoredComposerEffort,
+  type CatalogModel,
+  type LlmCatalog,
+} from "../utils/llm-effort";
+import { ComposerContextMeter } from "./ComposerContextMeter";
+import { ComposerEffortPicker } from "./ComposerEffortPicker";
+import { ComposerQuotaIndicator } from "./ComposerQuotaIndicator";
 import { PersonaAvatar } from "./PersonaAvatar";
 
 const MAX_TEXTAREA_HEIGHT_PX = 180;
@@ -143,6 +158,25 @@ function getAvailableModelsForMode(
   return Array.from(unique);
 }
 
+/**
+ * Model entries (with effort levels) for a mode: the backend catalog when it lists models for the
+ * mode, otherwise the health lists with agy `-low/-high` variants merged locally. The active model
+ * is always resolvable so an unknown stored value still renders.
+ */
+function getCatalogModelsForMode(
+  mode: LlmProviderMode,
+  health: HealthInfo | null | undefined,
+  catalog: LlmCatalog | null,
+  activeModelForMode?: string,
+): CatalogModel[] {
+  const fromCatalog = catalog?.providers.find((p) => p.mode === mode)?.models || [];
+  if (fromCatalog.length > 0) {
+    if (!activeModelForMode || findCatalogModel(fromCatalog, activeModelForMode).entry) return fromCatalog;
+    return [...fromCatalog, ...deriveFallbackModels(mode, [activeModelForMode])];
+  }
+  return deriveFallbackModels(mode, getAvailableModelsForMode(mode, health, activeModelForMode));
+}
+
 const AUTH_PRESET_OPTIONS: Array<{
   id: PermissionProfilePreset;
   shortZh: string;
@@ -226,6 +260,10 @@ export function ChatComposer({
   onOpenArtifact,
   onNotice,
   inputRefExternal,
+  contextTelemetry = null,
+  onForceRollover,
+  onOpenTokenOptimization,
+  onOpenQuotaMonitor,
 }: {
   value: string;
   attachments: ChatAttachment[];
@@ -241,7 +279,7 @@ export function ChatComposer({
   runningRoomIds?: string[];
   hub?: SopHubSnapshot | null;
   health?: HealthInfo | null;
-  roomPreferredLlm?: { mode: string; model: string } | null;
+  roomPreferredLlm?: { mode: string; model: string; effort?: string | null } | null;
   roomAuthState?: RoomAuthState | null;
   draftAuthPreset?: PermissionProfilePreset | null;
   pluginRegistry?: ComposerPluginRegistry;
@@ -256,13 +294,22 @@ export function ChatComposer({
   onSubmit: () => void;
   onStop?: () => void;
   onRequestStopByEsc?: () => void;
-  onSelectModel?: (modelId: string, mode?: LlmProviderMode) => Promise<void> | void;
+  onSelectModel?: (
+    modelId: string,
+    mode?: LlmProviderMode,
+    effort?: string | null,
+  ) => Promise<void> | void;
   onOpenModelSettings?: () => void;
   onSelectAuthPreset?: (preset: PermissionProfilePreset) => Promise<void> | void;
   onOpenAuthSettings?: () => void;
   onOpenArtifact?: (path: string, label?: string) => void;
   onNotice?: (message: string) => void;
   inputRefExternal?: React.RefObject<HTMLTextAreaElement | null>;
+  /** Current room's context occupancy / cache telemetry (rooms only; drafts pass null). */
+  contextTelemetry?: ContextTelemetryView | null;
+  onForceRollover?: () => Promise<void> | void;
+  onOpenTokenOptimization?: () => void;
+  onOpenQuotaMonitor?: () => void;
 }) {
   const { language, fontScale } = useAppPreferences();
   const internalRef = useRef<HTMLTextAreaElement | null>(null);
@@ -284,6 +331,7 @@ export function ChatComposer({
   );
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [switchingModel, setSwitchingModel] = useState(false);
+  const [switchingEffort, setSwitchingEffort] = useState(false);
   const [authPickerOpen, setAuthPickerOpen] = useState(false);
   const [switchingAuth, setSwitchingAuth] = useState(false);
   const [pickerModuleId, setPickerModuleId] = useState<LlmProviderMode | null>(null);
@@ -392,15 +440,36 @@ export function ChatComposer({
     }
   }, [modelPickerOpen, effectiveMode, enabledModules]);
 
+  const { catalog } = useLlmCatalog(Boolean(health));
+
+  const storedEffort = useMemo<string | null>(
+    () =>
+      resolveStoredComposerEffort({
+        effectiveMode,
+        activeModelId,
+        roomPreferredLlm,
+        globalLlm: health?.llm,
+      }),
+    [effectiveMode, activeModelId, roomPreferredLlm, health?.llm.mode, health?.llm.model, health?.llm.effort],
+  );
+
+  const effectiveModels = useMemo(
+    () => getCatalogModelsForMode(effectiveMode, health, catalog, activeModelId),
+    [effectiveMode, health, catalog, activeModelId],
+  );
+  const selection = useMemo(
+    () => resolveComposerSelection(effectiveModels, activeModelId, storedEffort),
+    [effectiveModels, activeModelId, storedEffort],
+  );
+  const displayModelId = selection.displayModel || activeModelId;
+
   const viewingModuleId: LlmProviderMode = pickerModuleId || effectiveMode;
   const viewingModuleModels = useMemo(
     () =>
-      getAvailableModelsForMode(
-        viewingModuleId,
-        health,
-        viewingModuleId === effectiveMode ? activeModelId : undefined,
-      ),
-    [viewingModuleId, health, effectiveMode, activeModelId],
+      viewingModuleId === effectiveMode
+        ? effectiveModels
+        : getCatalogModelsForMode(viewingModuleId, health, catalog),
+    [viewingModuleId, effectiveMode, effectiveModels, health, catalog],
   );
   const viewingModuleShortLabel = useMemo(
     () => getProviderShortLabelForMode(viewingModuleId, health, isZh),
@@ -600,14 +669,36 @@ export function ChatComposer({
     }
   };
 
-  const handlePickModel = async (nextModel: string, nextMode: LlmProviderMode) => {
+  const handlePickModel = async (entry: CatalogModel, nextMode: LlmProviderMode) => {
     setModelPickerOpen(false);
-    if (!onSelectModel || (nextModel === activeModelId && nextMode === effectiveMode)) return;
+    if (!onSelectModel) return;
+    // Keep the current effort when the new model supports it; otherwise fall back to the model's
+    // defaultEffort / first level and persist that together with the model switch.
+    const nextEffort = pickFallbackEffort(entry, selection.effort);
+    const submitId = buildSubmitModelId(entry, nextEffort);
+    if (
+      nextMode === effectiveMode &&
+      entry.id === selection.entry?.id &&
+      nextEffort === selection.effort &&
+      !selection.effortFallback
+    ) {
+      return;
+    }
     setSwitchingModel(true);
     try {
-      await onSelectModel(nextModel, nextMode);
+      await onSelectModel(submitId, nextMode, nextEffort);
     } finally {
       setSwitchingModel(false);
+    }
+  };
+
+  const handlePickEffort = async (effort: string) => {
+    if (!onSelectModel || !selection.entry) return;
+    setSwitchingEffort(true);
+    try {
+      await onSelectModel(buildSubmitModelId(selection.entry, effort), effectiveMode, effort);
+    } finally {
+      setSwitchingEffort(false);
     }
   };
 
@@ -1137,7 +1228,7 @@ export function ChatComposer({
         </div>
 
         {/* ZONE 3 (Bottom): Action Bar — Left: `+` & Inline Model Picker | Right: Send / Stop */}
-        <div className="flex items-center justify-between gap-2 px-2.5 pb-2.5 pt-1">
+        <div className="@container flex items-center justify-between gap-2 px-2.5 pb-2.5 pt-1">
           <div className="flex min-w-0 flex-1 items-center gap-1">
             {/* `+` Add File / Folder Path Button */}
             <button
@@ -1181,10 +1272,10 @@ export function ChatComposer({
                     disabled={switchingModel}
                     title={
                       isZh
-                        ? `当前模块：${providerShortLabel} · 模型：${activeModelId} · 点击随时切换`
-                        : `Module: ${providerShortLabel} · Model: ${activeModelId} · Click to switch`
+                        ? `当前模块：${providerShortLabel} · 模型：${displayModelId} · 点击随时切换`
+                        : `Module: ${providerShortLabel} · Model: ${displayModelId} · Click to switch`
                     }
-                    className="inline-flex h-8 min-w-0 max-w-[230px] items-center gap-1 rounded-full px-2.5 text-[12px] font-medium text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
+                    className="inline-flex h-8 min-w-0 max-w-[210px] items-center gap-1 rounded-full px-2.5 text-[12px] font-medium text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
                   >
                     {switchingModel ? (
                       <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
@@ -1198,11 +1289,11 @@ export function ChatComposer({
                       />
                     )}
                     {hasMultipleModules && (
-                      <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600">
+                      <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 @max-[480px]:hidden">
                         {providerShortLabel}
                       </span>
                     )}
-                    <span className="truncate">{activeModelId}</span>
+                    <span className="truncate">{displayModelId}</span>
                     <ChevronDown className="h-3 w-3 shrink-0 opacity-65" />
                   </button>
                 </Popover.Trigger>
@@ -1361,15 +1452,23 @@ export function ChatComposer({
                       </div>
                     )}
                     <div className="max-h-60 space-y-0.5 overflow-y-auto">
-                      {viewingModuleModels.map((m) => {
-                        const selected = viewingModuleId === effectiveMode && m === activeModelId;
+                      {viewingModuleModels.map((entry) => {
+                        const m = entry.id;
+                        const selected = viewingModuleId === effectiveMode && m === displayModelId;
                         const isOllamaCloud =
                           viewingModuleId === "ollama" && m.toLowerCase().endsWith(":cloud");
                         return (
                           <button
                             key={`${viewingModuleId}:${m}`}
                             type="button"
-                            onClick={() => void handlePickModel(m, viewingModuleId)}
+                            title={
+                              entry.efforts.length > 0
+                                ? isZh
+                                  ? `可选思考强度：${entry.efforts.join(" / ")}`
+                                  : `Effort levels: ${entry.efforts.join(" / ")}`
+                                : undefined
+                            }
+                            onClick={() => void handlePickModel(entry, viewingModuleId)}
                             className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left transition ${
                               selected
                                 ? "bg-slate-100 font-medium text-slate-900"
@@ -1473,6 +1572,30 @@ export function ChatComposer({
               </Popover.Root>
             )}
 
+            {/* Thinking-effort pill (decoupled from the model pill; greyed when the model has no levels) */}
+            {health && (
+              <ComposerEffortPicker
+                efforts={selection.entry?.efforts ?? []}
+                value={selection.effort}
+                defaultEffort={selection.entry?.defaultEffort ?? null}
+                fallbackApplied={selection.effortFallback}
+                switching={switchingEffort || switchingModel}
+                modelLabel={displayModelId}
+                isZh={isZh}
+                onPick={handlePickEffort}
+              />
+            )}
+
+            {/* Inline subscription quota bar / API balance badge for the current model */}
+            {health && (
+              <ComposerQuotaIndicator
+                mode={effectiveMode}
+                model={displayModelId}
+                isZh={isZh}
+                onOpenQuotaMonitor={onOpenQuotaMonitor}
+              />
+            )}
+
             {/* Inline 3-Level Permission Preset Switcher */}
             {health?.auth && onSelectAuthPreset && (
               <Popover.Root open={authPickerOpen} onOpenChange={setAuthPickerOpen}>
@@ -1500,10 +1623,10 @@ export function ChatComposer({
                     ) : (
                       <Shield className="h-3.5 w-3.5 shrink-0 text-slate-400" />
                     )}
-                    <span className="whitespace-nowrap">
+                    <span className="whitespace-nowrap @max-[520px]:hidden">
                       {isZh ? currentAuthMeta.shortZh : currentAuthMeta.shortEn}
                     </span>
-                    <ChevronDown className="h-3 w-3 shrink-0 opacity-65" />
+                    <ChevronDown className="h-3 w-3 shrink-0 opacity-65 @max-[480px]:hidden" />
                   </button>
                 </Popover.Trigger>
 
@@ -1648,6 +1771,14 @@ export function ChatComposer({
 
           {/* Right: Send / Stop Button (morphs to Append-Send when typing mid-flight!) */}
           <div className="flex shrink-0 items-center gap-1.5">
+            {currentRoomId && (
+              <ComposerContextMeter
+                telemetry={contextTelemetry}
+                isZh={isZh}
+                onForceRollover={onForceRollover}
+                onOpenTokenOptimization={onOpenTokenOptimization}
+              />
+            )}
             {isMidFlightAppendReady ? (
               <button
                 type="button"

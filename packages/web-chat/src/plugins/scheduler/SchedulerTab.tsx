@@ -23,6 +23,7 @@ import {
 } from "../../api";
 import { PersonaAvatar } from "../../components/PersonaAvatar";
 import { useAppPreferences } from "../../preferences";
+import { isTaskRoomDeleted } from "../../utils/bootstrap";
 import {
   computeScheduleIndicator,
   filterVisibleScheduledTasks,
@@ -107,6 +108,8 @@ function formatScheduleError(
 export function SchedulerTab({
   activeRoom,
   allRooms,
+  roomsLoading = false,
+  roomsLoadFailed = false,
   runningRoomIds = [],
   refreshSignal = 0,
   preferredMode = null,
@@ -119,6 +122,8 @@ export function SchedulerTab({
 }: {
   activeRoom?: VirtualRoom | null;
   allRooms: VirtualRoom[];
+  roomsLoading?: boolean;
+  roomsLoadFailed?: boolean;
   runningRoomIds?: string[];
   refreshSignal?: number;
   preferredMode?: ScheduledTaskMode | null;
@@ -446,7 +451,7 @@ export function SchedulerTab({
       }
     };
     const taskRoom = roomsById.get(task.roomId);
-    const roomDeleted = !taskRoom;
+    const roomDeleted = isTaskRoomDeleted(taskRoom, { roomsLoading, roomsLoadFailed });
     const fallbackPersona =
       (task.personaId
         ? taskRoom?.personas.find((p) => p.id === task.personaId)
@@ -768,7 +773,7 @@ export function SchedulerTab({
           }`}
         >
           <div className="min-w-0 flex-1">
-            {!roomDeleted && onJumpToRoom ? (
+            {taskRoom && !roomDeleted && onJumpToRoom ? (
               <button
                 type="button"
                 onClick={() => {

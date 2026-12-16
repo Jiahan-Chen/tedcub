@@ -94,7 +94,7 @@ import type {
   TurnTrace,
   UndoRewindResult,
   UpstreamCoreStatus,
-  VirtualRoom,
+  VirtualRoom as SopVirtualRoom,
 } from "@chat-sop/sop-kernel";
 import type {
   ApprovalDecision,
@@ -212,8 +212,9 @@ export type {
   TurnTrace,
   UndoRewindResult,
   UpstreamCoreStatus,
-  VirtualRoom,
 };
+
+export type VirtualRoom = SopVirtualRoom & { readonly segmentCount?: number };
 
 export interface ZenGateModelInfo {
   id: string;
@@ -533,6 +534,8 @@ export interface HealthInfo {
     ollamaRunning?: boolean;
     availableModels: ZenGateModelInfo[];
     geminiCliModels?: string[];
+    /** Global default thinking effort (when the backend exposes it). */
+    effort?: string | null;
     fallback?: FallbackPolicyStatus;
     channelHealth?: Record<string, ChannelHealthStatus>;
   };
@@ -847,7 +850,18 @@ export interface RoomTurnStatusEvent {
   partialSaved?: boolean;
   hasInteractivePrompt?: boolean;
   error?: string;
+  /** Per-room context occupancy / cache telemetry (folded into `room` when both are present). */
+  contextTelemetry?: Record<string, unknown>;
   timestamp: number;
+}
+
+/**
+ * Fold a top-level `contextTelemetry` (SSE `done` result / `turn_status`) into the carried room so
+ * existing room upserts propagate it to the composer without extra wiring.
+ */
+function foldContextTelemetry<T extends { room?: VirtualRoom | null }>(target: T, telemetry: unknown): T {
+  if (!target || !target.room || !telemetry || typeof telemetry !== "object") return target;
+  return { ...target, room: { ...target.room, contextTelemetry: telemetry } as VirtualRoom };
 }
 
 export interface SchedulerTriggeredEvent {
@@ -1123,7 +1137,11 @@ async function consumeSseStream(
       else if (ev.type === "review_aborted") await handlers.onReviewAborted?.(ev as any);
       else if (ev.type === "review_done") await handlers.onReviewDone?.(ev as any);
       else if (ev.type === "aborted") await handlers.onAborted?.(ev as any);
-      else if (ev.type === "done") await handlers.onDone?.(ev.result);
+      else if (ev.type === "done") {
+        await handlers.onDone?.(
+          foldContextTelemetry(ev.result, ev.result?.contextTelemetry ?? ev.contextTelemetry),
+        );
+      }
       else if (ev.type === "error") await handlers.onError?.(ev.message || ev.error || "未知错误");
       else if (ev.error) await handlers.onError?.(ev.error);
     },
@@ -1244,7 +1262,7 @@ export interface ArtifactMeta {
 }
 
 export const api = {
-  health: () => jsonFetch<HealthInfo>("/api/health"),
+  health: (signal?: AbortSignal) => jsonFetch<HealthInfo>("/api/health", { signal }),
   devReloadCore: () =>
     jsonFetch<{
       ok: boolean;
@@ -1255,7 +1273,8 @@ export const api = {
     }>("/api/dev/reload-core", {
       method: "POST",
     }),
-  getHub: () => jsonFetch<{ hub: SopHubSnapshot; sopCore: UpstreamCoreStatus }>("/api/hub"),
+  getHub: (signal?: AbortSignal) =>
+    jsonFetch<{ hub: SopHubSnapshot; sopCore: UpstreamCoreStatus }>("/api/hub", { signal }),
   syncSopCore: (source: "local" | "upstream") =>
     jsonFetch<{ ok: boolean; status: UpstreamCoreStatus; message: string }>("/api/sop/sync", {
       method: "POST",
@@ -1301,7 +1320,8 @@ export const api = {
       body: JSON.stringify({ query }),
     }),
 
-  listRooms: () => jsonFetch<{ rooms: VirtualRoom[]; personas: Persona[] }>("/api/rooms"),
+  listRooms: (signal?: AbortSignal) =>
+    jsonFetch<{ rooms: VirtualRoom[]; personas: Persona[] }>("/api/rooms", { signal }),
   listPersonas: () => jsonFetch<{ personas: Persona[] }>("/api/personas"),
   createPersona: (payload: {
     name: string;
@@ -1721,7 +1741,7 @@ export const api = {
       try {
         const data = JSON.parse(e.data) as RoomTurnStatusEvent;
         if (data && data.roomId) {
-          handlers.onStatus?.(data);
+          handlers.onStatus?.(foldContextTelemetry(data, data.contextTelemetry));
         }
       } catch {
         // Ignore malformed frame
@@ -2076,8 +2096,11 @@ export const api = {
       },
     ),
 
-  listTraces: () =>
-    jsonFetch<{ traces: TurnTrace[]; toolErrors?: ToolErrorLogEntry[] }>("/api/diagnostics/traces"),
+  listTraces: (signal?: AbortSignal) =>
+    jsonFetch<{ traces: TurnTrace[]; toolErrors?: ToolErrorLogEntry[] }>(
+      "/api/diagnostics/traces",
+      { signal },
+    ),
   clearTraces: () => jsonFetch<{ ok: boolean }>("/api/diagnostics/traces", { method: "DELETE" }),
 
   forceRollover: (roomId: string) =>
@@ -2120,7 +2143,8 @@ export const api = {
     return jsonFetch<GlobalMessageSearchResult>(`/api/search/messages?${params.toString()}`);
   },
 
-  listTrails: () => jsonFetch<{ trails: TrailEntry[] }>("/api/trails"),
+  listTrails: (signal?: AbortSignal) =>
+    jsonFetch<{ trails: TrailEntry[] }>("/api/trails", { signal }),
   appendTrail: (payload: {
     sign: TrailSign;
     target: string;
@@ -2140,6 +2164,8 @@ export const api = {
     apiKey?: string;
     model?: string;
     roomId?: string;
+    /** Thinking effort level (none/minimal/low/medium/high/xhigh/max/ultra/...); `null` clears it. */
+    effort?: string | null;
   }) =>
     jsonFetch<{
       ok?: boolean;
@@ -2154,6 +2180,16 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+
+  /** Dynamic model / effort catalog (raw payload; parse with `parseLlmCatalog`). */
+  getLlmCatalog: (options?: { refresh?: boolean }) =>
+    jsonFetch<unknown>(`/api/llm/catalog${options?.refresh ? "?refresh=1" : ""}`),
+
+  /** Cached subscription quota & balance snapshot (raw payload; parse with `parseQuotaSnapshot`). */
+  getQuotas: () => jsonFetch<unknown>("/api/quotas"),
+
+  /** Trigger a read-only quota refresh; the server coalesces concurrent calls (single-flight). */
+  refreshQuotas: () => jsonFetch<unknown>("/api/quotas/refresh", { method: "POST", body: "{}" }),
 
   updateProviderModule: (
     id: LlmProviderMode,

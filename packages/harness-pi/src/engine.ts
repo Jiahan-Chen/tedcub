@@ -15,6 +15,9 @@ import {
   computeEmergencyWatermark,
   PersonaInitStreamFilter,
   resolveEffectiveSoftTokenLimit,
+  resolveAgyModel,
+  splitAgyModel,
+  type StepTokenUsage,
   resolveTurnLocale,
   type AppLocale,
   type ChatAttachment,
@@ -73,6 +76,7 @@ import {
   disposeAgyAcpDaemonForRoom,
   disposeAgyAcpDaemons,
   getAgyCliModels,
+  getDiscoveredAgyModels,
   resolveTurnTimeouts,
   runAgyCliTurn,
   type AcpMcpServerConfig,
@@ -163,6 +167,8 @@ export interface LlmRuntimeConfig {
   apiKey: string;
   model: string;
   effort?: ThinkingEffort;
+  contextWindow?: number;
+  supportsMaxEffort?: boolean;
   nineRouterRunning?: boolean;
   zenGateRunning?: boolean;
   ollamaRunning?: boolean;
@@ -370,7 +376,7 @@ function buildPiModel(config: LlmRuntimeConfig): Model<any> {
       reasoning: false,
       input: ["text"],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      contextWindow: 200000,
+      contextWindow: config.contextWindow ?? 200000,
       maxTokens: 4096,
     };
   }
@@ -380,10 +386,10 @@ function buildPiModel(config: LlmRuntimeConfig): Model<any> {
     api: "openai-completions",
     provider: "openai",
     baseUrl: config.baseUrl || "https://api.openai.com/v1",
-    reasoning: false,
+    reasoning: config.mode === "openai-compatible" && config.effort !== undefined,
     input: ["text"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 128000,
+    contextWindow: config.contextWindow ?? 128000,
     maxTokens: 4096,
   };
 }
@@ -495,6 +501,8 @@ export class ChatSopEngine {
   private lastWorkingRoute: { mode: EngineMode; model: string; updatedAt: string } | null = null;
   private onLastWorkingChanged?: (route: { mode: EngineMode; model: string; updatedAt: string }) => void;
   private onActiveLlmChanged?: () => void;
+  private onCompletedTurn?: (config: LlmRuntimeConfig) => void;
+  private resolveModelCapabilities?: (config: LlmRuntimeConfig) => Pick<LlmRuntimeConfig, "contextWindow" | "supportsMaxEffort"> | undefined;
   private nineRouterState: {
     running: boolean;
     managedByTedcub: boolean;
@@ -570,6 +578,7 @@ export class ChatSopEngine {
       baseUrl: normalizedBaseUrl,
       apiKey: resolvedApiKey,
       model: initialLlmConfig.model || "oc/muse-ember-1.1-free",
+      effort: initialLlmConfig.effort,
       nineRouterRunning: false,
       zenGateRunning: false,
       availableModels: [],
@@ -862,6 +871,14 @@ export class ChatSopEngine {
     cb?: (route: { mode: EngineMode; model: string; updatedAt: string }) => void,
   ): void {
     this.onLastWorkingChanged = cb;
+  }
+
+  setOnCompletedTurn(callback: (config: Pick<LlmRuntimeConfig, "mode" | "model">) => void): void {
+    this.onCompletedTurn = callback;
+  }
+
+  setModelCapabilityResolver(resolve: NonNullable<ChatSopEngine["resolveModelCapabilities"]>): void {
+    this.resolveModelCapabilities = resolve;
   }
 
   setOnActiveLlmChanged(cb?: () => void): void {
@@ -1256,7 +1273,10 @@ export class ChatSopEngine {
       this.llmConfig.model = "demo-local";
       return;
     }
-    this.llmConfig = cfg;
+    this.llmConfig = {
+      ...cfg,
+      effort: cfg.mode === this.llmConfig.mode && cfg.model === this.llmConfig.model ? this.llmConfig.effort : undefined,
+    };
   }
 
   resetChannelCooldown(mode: EngineMode): void {
@@ -2432,7 +2452,7 @@ export class ChatSopEngine {
     const roomPref = room?.preferredLlm;
     let targetMode: EngineMode = this.llmConfig.mode;
     let targetModel: string = this.llmConfig.model;
-    const targetEffort: ThinkingEffort | undefined = override?.effort ?? roomPref?.effort;
+    let targetEffort = override?.effort;
     const targetBaseUrl: string | undefined = override?.baseUrl?.trim() || undefined;
 
     if (override?.mode) {
@@ -2445,6 +2465,7 @@ export class ChatSopEngine {
       if (slot?.enabled || prefMode === this.llmConfig.mode) {
         targetMode = prefMode;
         targetModel = roomPref.model || slot?.defaultModel || this.getDefaultModelForMode(prefMode);
+        targetEffort ??= roomPref.effort;
       }
     } else if (override?.model) {
       targetModel = override.model.trim();
@@ -2459,12 +2480,12 @@ export class ChatSopEngine {
     }
 
     const built = this.buildRuntimeConfigForMode(targetMode, targetModel, targetBaseUrl);
-    if (built) return targetEffort ? { ...built, effort: targetEffort } : built;
-
-    // Graceful fallback to global default if the room's preferred gateway went offline
-    const globalBuilt = this.buildRuntimeConfigForMode(this.llmConfig.mode, this.llmConfig.model);
-    if (globalBuilt) return targetEffort ? { ...globalBuilt, effort: targetEffort } : globalBuilt;
-    return targetEffort ? { ...this.llmConfig, effort: targetEffort } : { ...this.llmConfig };
+    const globalBuilt = built ? undefined : this.buildRuntimeConfigForMode(this.llmConfig.mode, this.llmConfig.model);
+    const config = { ...(built ?? globalBuilt ?? this.llmConfig) };
+    if (config.mode === "gemini-cli") targetEffort ??= splitAgyModel(config.model).effort;
+    const matchesGlobal = config.mode === this.llmConfig.mode && config.model === this.llmConfig.model;
+    config.effort = (built ? targetEffort : undefined) ?? (matchesGlobal ? this.llmConfig.effort : undefined);
+    return { ...config, ...this.resolveModelCapabilities?.(config) };
   }
 
   setLocalMcpEndpoint(endpoint: { url: string; authToken?: string } | null): void {
@@ -2646,12 +2667,18 @@ export class ChatSopEngine {
     return await this.connectOllama(preferredModel);
   }
 
+  getLlmSelection() {
+    const { mode, model, effort } = this.llmConfig;
+    return { mode, model, effort };
+  }
+
   getLlmPublicConfig() {
     return {
       mode: this.llmConfig.mode,
       apiProtocol: this.llmConfig.apiProtocol,
       baseUrl: this.llmConfig.baseUrl,
       model: this.llmConfig.model,
+      effort: this.llmConfig.effort,
       hasApiKey: Boolean(this.llmConfig.apiKey),
       nineRouterRunning: Boolean(this.nineRouterState.running || this.llmConfig.nineRouterRunning),
       zenGateRunning: Boolean(this.zenGateState.running || this.llmConfig.zenGateRunning),
@@ -2667,6 +2694,11 @@ export class ChatSopEngine {
     patch: Partial<LlmRuntimeConfig>,
   ): Promise<{ applied: boolean; warning?: string }> {
     const isLoopbackUrl = (url?: string) => this.isLoopbackUrl(url);
+    const prior = { mode: this.llmConfig.mode, model: this.llmConfig.model, effort: this.llmConfig.effort };
+    const applyEffort = () => {
+      this.llmConfig.effort = "effort" in patch ? patch.effort
+        : prior.mode === this.llmConfig.mode && prior.model === this.llmConfig.model ? prior.effort : undefined;
+    };
     if (patch.mode && patch.mode !== "demo") {
       this.channelHealth.resetCooldown(patch.mode);
     }
@@ -2676,6 +2708,7 @@ export class ChatSopEngine {
         patch.model || this.moduleConfigs.ninerouter?.defaultModel || this.llmConfig.model,
       );
       if (ok) {
+        applyEffort();
         await this.maybeStopIdleManagedOllama();
         return { applied: true };
       }
@@ -2691,6 +2724,7 @@ export class ChatSopEngine {
         patch.model || this.moduleConfigs.zengate?.defaultModel || this.llmConfig.model,
       );
       if (ok) {
+        applyEffort();
         await this.maybeStopIdleManagedOllama();
         return { applied: true };
       }
@@ -2705,7 +2739,10 @@ export class ChatSopEngine {
       const ok = await this.connectOllama(
         patch.model || this.moduleConfigs.ollama?.defaultModel || this.llmConfig.model,
       );
-      if (ok) return { applied: true };
+      if (ok) {
+        applyEffort();
+        return { applied: true };
+      }
       return {
         applied: false,
         warning: this.ollamaState.running
@@ -2726,6 +2763,7 @@ export class ChatSopEngine {
         patch.model?.trim() || this.moduleConfigs["gemini-cli"]?.defaultModel || "gemini-4-hydrogen-high";
       this.llmConfig.mode = "gemini-cli";
       this.llmConfig.model = nextModel;
+      applyEffort();
       this.moduleConfigs["gemini-cli"] = {
         ...this.moduleConfigs["gemini-cli"],
         enabled: true,
@@ -2756,6 +2794,7 @@ export class ChatSopEngine {
         patch.model?.trim() || this.moduleConfigs[patch.mode]?.defaultModel || defaults[patch.mode];
       this.llmConfig.mode = patch.mode;
       this.llmConfig.model = nextModel;
+      applyEffort();
       this.moduleConfigs[patch.mode] = {
         ...this.moduleConfigs[patch.mode],
         enabled: true,
@@ -2810,6 +2849,7 @@ export class ChatSopEngine {
       baseUrl: nextBaseUrl,
       apiKey: nextApiKey,
     };
+    applyEffort();
     if (nextMode === "openai-compatible") {
       this.llmConfig.apiProtocol = "openai-completions";
       const mergedModels = Array.from(
@@ -3223,6 +3263,8 @@ export class ChatSopEngine {
         : isZhUi
           ? "新对话"
           : "New chat");
+    const selection = options?.signal?.aborted
+      ? this.llmConfig : await this.resolveTurnLlmConfig(undefined, options?.llmOverride);
     if (options?.signal?.aborted) {
       const nowIso = new Date().toISOString();
       const activeInfo = this.getActiveModelInfo();
@@ -3319,12 +3361,16 @@ export class ChatSopEngine {
         },
       },
     );
-    const activeInfo = this.getActiveModelInfo();
+    const { provider: mode, model } = this.resolveModelInfoFromConfig(selection);
+    const legacy = mode === "gemini-cli" ? splitAgyModel(model) : undefined;
+    const preferredLlm = {
+      mode,
+      model: legacy?.model ?? model,
+      effort: selection.effort ?? legacy?.effort,
+    };
     const room =
-      activeInfo.provider !== "demo"
-        ? this.kernel.updateRoom(createdRoom.id, {
-            preferredLlm: { mode: activeInfo.provider, model: activeInfo.model },
-          })
+      mode !== "demo"
+        ? this.kernel.updateRoom(createdRoom.id, { preferredLlm })
         : createdRoom;
     onEvent?.({ type: "room_created", room });
     return await this.sendMessage(room.id, effectiveSeed, onEvent, {
@@ -3332,6 +3378,7 @@ export class ChatSopEngine {
       signal: options?.signal,
       locale: options?.locale,
       disabledContextPlugins: options?.disabledContextPlugins,
+      llmOverride: { ...preferredLlm, baseUrl: selection.baseUrl },
     });
   }
 
@@ -3836,6 +3883,10 @@ export class ChatSopEngine {
     let inputTokens = 0;
     let outputTokens = 0;
     let cacheReadTokens = 0;
+    let lastStepUsage: StepTokenUsage | undefined;
+    let measuredContextWindow: number | undefined;
+    let measuredInputTokens = 0;
+    let measuredCacheReadTokens = 0;
     let watermarkInputTokens = 0;
     let watermarkCacheReadTokens = 0;
     let watermarkOutputTokens = 0;
@@ -3989,6 +4040,10 @@ export class ChatSopEngine {
         inputTokens = 0;
         outputTokens = 0;
         cacheReadTokens = 0;
+        lastStepUsage = undefined;
+        measuredContextWindow = undefined;
+        measuredInputTokens = 0;
+        measuredCacheReadTokens = 0;
         watermarkInputTokens = 0;
         watermarkCacheReadTokens = 0;
         watermarkOutputTokens = 0;
@@ -4408,6 +4463,13 @@ export class ChatSopEngine {
           ? resolvedCliSoftLimit
           : ctxCfgForCli.rolloverSoftTokenLimit,
       );
+      const configuredAgyModel = turnLlmConfig.model || "gemini-4-hydrogen-high";
+      const liveAgyModels = cliProviderMode === "gemini-cli"
+        ? getDiscoveredAgyModels().filter((id) => splitAgyModel(id).model === splitAgyModel(configuredAgyModel).model)
+        : [];
+      const agyModel = cliProviderMode === "gemini-cli"
+        ? resolveAgyModel(configuredAgyModel, turnLlmConfig.effort, liveAgyModels.length ? liveAgyModels : getAgyCliModels())
+        : "";
       const runSelectedCli = async (
         promptStr: string,
         sessionIdOverride?: string,
@@ -4418,13 +4480,13 @@ export class ChatSopEngine {
         try {
           return cliProviderMode === "gemini-cli"
             ? await runAgyCliTurn({
-                model: turnLlmConfig.model || "gemini-4-hydrogen-high",
+                model: agyModel,
                 prompt: promptStr,
                 roomId,
                 existingSessionId: sessionIdOverride,
                 cwd: resolvedTurnCwd,
                 mcpServers: acpMcpServers,
-                effort: turnLlmConfig.effort,
+                effort: splitAgyModel(agyModel).effort,
                 authPreset: context.room.authState?.preset,
                 locale: turnLocale,
                 signal: turnSignal,
@@ -4433,6 +4495,7 @@ export class ChatSopEngine {
               })
             : await runExternalCliTurn(cliProviderMode, {
                 model: turnLlmConfig.model || "",
+                supportsMaxEffort: turnLlmConfig.supportsMaxEffort,
                 prompt: promptStr,
                 roomId,
                 existingSessionId: sessionIdOverride,
@@ -4721,6 +4784,13 @@ export class ChatSopEngine {
       watermarkOutputTokens = cliRes.outputTokens;
       cacheReadTokens = cliRes.cacheReadTokens || 0;
       watermarkCacheReadTokens = cliRes.cacheReadTokens || 0;
+      lastStepUsage = cliRes.lastStepUsage;
+      measuredContextWindow = cliRes.contextWindow;
+      const cliUsage = cliRes.turnUsage ?? lastStepUsage;
+      if (cliUsage) {
+        measuredInputTokens = cliUsage.freshInputTokens + cliUsage.cacheReadTokens;
+        measuredCacheReadTokens = cliUsage.cacheReadTokens;
+      }
       rawToolCalls = cliRes.rawToolCalls;
 
       for (const s of cliRes.steps) {
@@ -4871,12 +4941,17 @@ export class ChatSopEngine {
       });
       const activePiLeases = new Map<string, () => void>();
 
+      const effort = useLive && turnLlmConfig.mode === "openai-compatible" ? turnLlmConfig.effort : undefined;
+      const thinkingLevel = effort === "minimal" || effort === "low" || effort === "medium"
+        || effort === "high" || effort === "xhigh" ? effort : effort && effort !== "none" ? "high" : "off";
       const agent = new Agent({
         sessionId: `${roomId}:${context.segmentId}`,
+        // Pi normalizes its internal thinking level. The gateway receives the explicitly selected effort.
+        onPayload: effort ? (payload) => ({ ...(payload as object), reasoning_effort: effort }) : undefined,
         initialState: {
           systemPrompt: piSystemPrompt,
           model,
-          thinkingLevel: "off",
+          thinkingLevel,
           tools: createNativeSopTools(this.kernel, roomId, {
             onPlanUpdate: emitPlan,
             onInteractivePrompt: emitInteractivePrompt,
@@ -5422,6 +5497,14 @@ export class ChatSopEngine {
         inputTokens += stepIn;
         outputTokens += stepOut;
         cacheReadTokens += stepCache;
+        if (useLive && am.stopReason !== "error" && am.stopReason !== "aborted") {
+          const fresh = stepIn + (am.usage?.cacheWrite || 0);
+          lastStepUsage = fresh + stepCache > 0
+            ? { freshInputTokens: fresh, cacheReadTokens: stepCache, outputTokens: stepOut }
+            : undefined;
+          measuredInputTokens += fresh + stepCache;
+          measuredCacheReadTokens += stepCache;
+        }
         // Branch B uses "per-step" watermark semantics: track the single-step peak window,
         // NOT the cumulative sum across all tool rounds (prevents 700k+ false rollover spikes).
         if (stepIn + stepCache >= watermarkInputTokens + watermarkCacheReadTokens) {
@@ -6240,10 +6323,16 @@ export class ChatSopEngine {
       outputTokens: usePerStepWatermark ? (watermarkOutputTokens || outputTokens) : outputTokens,
       cacheReadTokens: usePerStepWatermark ? (watermarkCacheReadTokens || cacheReadTokens) : cacheReadTokens,
       usageSemantics: providerUsageSemantics,
+      contextUsage: {
+        model: turnModelInfo.model, provider: turnModelInfo.provider, lastStep: lastStepUsage,
+        segmentInputTokens: measuredInputTokens, segmentCacheReadTokens: measuredCacheReadTokens,
+        contextWindow: measuredContextWindow ?? turnLlmConfig.contextWindow,
+      },
       toolCount: effectiveTurnToolCount,
       harvestedPaths: harvestedPaths.size > 0 ? Array.from(harvestedPaths) : undefined,
       rawToolCalls,
     });
+    this.onCompletedTurn?.(turnLlmConfig);
     const assistantMessage = postRes.assistantMessage;
     const rollover = await this.attachRolloverBatonIfEnabled(roomId, postRes.rollover, turnSignal);
     const room = this.kernel.getRoom(roomId) || postRes.room;

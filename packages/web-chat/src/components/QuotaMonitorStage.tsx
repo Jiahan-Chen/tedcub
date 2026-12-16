@@ -1,0 +1,431 @@
+import React, { useEffect, useMemo, useState } from "react";
+import { AlertTriangle, CreditCard, Loader2, Menu, RefreshCw, Timer, Wallet } from "lucide-react";
+import { useAppPreferences } from "../preferences";
+import { handleFramelessTopbarMouseDown } from "../shell-bridge";
+import { loadQuotas, refreshQuotas, useQuotaStore } from "../utils/quota-store";
+import {
+  QUOTA_TONE_BAR,
+  QUOTA_TONE_TEXT,
+  formatBalance,
+  formatQuotaReadError,
+  formatQuotaUsed,
+  formatRelativeAgo,
+  formatResetCountdown,
+  quotaTone,
+  quotaEmptyState,
+  type QuotaItemView,
+  type QuotaSourceView,
+} from "../utils/quota-view";
+
+interface QuotaMonitorStageProps {
+  onToggleMobileSidebar?: () => void;
+}
+
+const PROVIDER_LABELS: Record<string, string> = {
+  agy: "Antigravity",
+  claude: "Claude",
+  codex: "Codex",
+  deepseek: "DeepSeek",
+  xiaomi: "Xiaomi MiMo",
+};
+
+function providerLabel(id: string): string {
+  return PROVIDER_LABELS[id] || id;
+}
+
+function WindowCard({ item, now, isZh }: { item: QuotaItemView; now: number; isZh: boolean }) {
+  const tone = quotaTone(item);
+  const pct = item.remainingPercent;
+  const countdown = formatResetCountdown(item.resetsAt, now, isZh);
+  const itemAgo = formatRelativeAgo(item.fetchedAt, now, isZh);
+  return (
+    <div className="rounded-xl border border-slate-200/80 bg-white px-3.5 py-3">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          <span className="truncate text-[12.5px] font-medium text-slate-900">{item.label}</span>
+          {item.window && item.window !== "disabled" && (
+            <span className="shrink-0 rounded-md bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-500">
+              {item.window}
+            </span>
+          )}
+          {item.plan && (
+            <span className="shrink-0 rounded-md bg-sky-50 px-1.5 py-0.5 text-[10px] font-medium text-sky-700">
+              {item.plan}
+            </span>
+          )}
+          {item.account && (
+            <span className="shrink-0 font-mono text-[10px] text-slate-400">{item.account}</span>
+          )}
+        </div>
+        <span className={`shrink-0 text-[15px] font-semibold tabular-nums ${QUOTA_TONE_TEXT[tone]}`}>
+          {item.disabled ? (isZh ? "已停用" : "Disabled") : pct === null ? "--" : `${Math.round(pct)}%`}
+        </span>
+      </div>
+      <div
+        className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-100"
+        role="progressbar"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={pct === null ? undefined : Math.round(pct)}
+        aria-label={isZh ? `${item.label} 剩余` : `${item.label} remaining`}
+      >
+        <div
+          className={`h-full rounded-full transition-all duration-500 ${QUOTA_TONE_BAR[tone]}`}
+          style={{ width: `${pct === null ? 0 : Math.max(pct > 0 ? 2 : 0, pct)}%` }}
+        />
+      </div>
+      <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10.5px] text-slate-400">
+        <span>
+          {formatQuotaUsed(item, isZh) ?? (isZh ? "剩余比例" : "Remaining")}
+        </span>
+        {countdown && (
+          <span className="inline-flex items-center gap-1">
+            <Timer className="h-3 w-3" />
+            {countdown}
+          </span>
+        )}
+        {itemAgo && (
+          <span className="tabular-nums">{isZh ? `更新于 ${itemAgo}` : `updated ${itemAgo}`}</span>
+        )}
+        {item.disabled ? (
+          <span className="font-medium text-rose-600">{isZh ? "已停用" : "Disabled"}</span>
+        ) : (
+          tone === "exhausted" && <span className="font-medium text-rose-600">{isZh ? "已耗尽" : "Exhausted"}</span>
+        )}
+        {item.stale && (
+          <span className="inline-flex items-center gap-1 text-amber-600" title={item.readError || undefined}>
+            <AlertTriangle className="h-3 w-3" />
+            {isZh ? "数据可能过期" : "Possibly stale"}
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function BalanceCard({ item, now, isZh }: { item: QuotaItemView; now: number; isZh: boolean }) {
+  const tone = quotaTone(item);
+  const pct = item.remainingPercent;
+  const countdown = formatResetCountdown(item.resetsAt, now, isZh);
+  const itemAgo = formatRelativeAgo(item.fetchedAt, now, isZh);
+  const used = formatQuotaUsed(item, isZh);
+  return (
+    <div className="rounded-xl border border-slate-200/80 bg-white px-3.5 py-3">
+      <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-slate-600">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          <span className="truncate">{item.label}</span>
+          {item.plan && (
+            <span className="shrink-0 rounded-md bg-violet-50 px-1.5 py-0.5 text-[9.5px] font-medium text-violet-700">
+              {item.plan}
+            </span>
+          )}
+          {item.account && (
+            <span className="shrink-0 font-mono text-[10px] font-normal text-slate-400">{item.account}</span>
+          )}
+        </div>
+        {pct !== null && (
+          <span className={`shrink-0 tabular-nums ${QUOTA_TONE_TEXT[tone]}`}>{Math.round(pct)}%</span>
+        )}
+      </div>
+      <div className={`mt-1.5 text-[20px] font-semibold tracking-tight tabular-nums ${tone === "neutral" || tone === "ok" ? "text-slate-900" : QUOTA_TONE_TEXT[tone]}`}>
+        {formatBalance(item)}
+      </div>
+      {pct !== null && (
+        <div
+          className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-100"
+          role="progressbar"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={Math.round(pct)}
+          aria-label={isZh ? `${item.label} 剩余` : `${item.label} remaining`}
+        >
+          <div
+            className={`h-full rounded-full transition-all duration-500 ${QUOTA_TONE_BAR[tone]}`}
+            style={{ width: `${Math.max(pct > 0 ? 2 : 0, pct)}%` }}
+          />
+        </div>
+      )}
+      <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10.5px] text-slate-400">
+        {used && <span>{used}</span>}
+        {item.total !== null && (
+          <span className="tabular-nums">
+            {isZh ? "总额 " : "of "}
+            {formatBalance({ ...item, balance: item.total })}
+          </span>
+        )}
+        {countdown && (
+          <span className="inline-flex items-center gap-1">
+            <Timer className="h-3 w-3" />
+            {countdown}
+          </span>
+        )}
+        {itemAgo && (
+          <span className="tabular-nums">{isZh ? `更新于 ${itemAgo}` : `updated ${itemAgo}`}</span>
+        )}
+        {tone === "exhausted" && <span className="font-medium text-rose-600">{isZh ? "余额不足" : "Depleted"}</span>}
+        {item.stale && (
+          <span className="inline-flex items-center gap-1 text-amber-600" title={item.readError || undefined}>
+            <AlertTriangle className="h-3 w-3" />
+            {isZh ? "数据可能过期" : "Possibly stale"}
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function SourceStatusRow({ source, now, isZh }: { source: QuotaSourceView; now: number; isZh: boolean }) {
+  const ago = formatRelativeAgo(source.fetchedAt, now, isZh);
+  const failed = !source.ok || Boolean(source.readError);
+  const bad = failed || source.stale;
+  const hasSavedReadings = source.items.some((item) =>
+    item.remainingPercent !== null || item.balance !== null || item.disabled === true);
+  return (
+    <li className="flex items-center justify-between gap-3 py-1.5 text-[11px]">
+      <span className="flex min-w-0 items-center gap-1.5">
+        <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${bad ? "bg-amber-400" : "bg-emerald-500"}`} aria-hidden="true" />
+        <span className="truncate font-medium text-slate-700">{source.label}</span>
+        <span className="text-slate-400">
+          {failed
+            ? formatQuotaReadError(source.readError, isZh)
+            : source.stale
+              ? (isZh ? "等待新数据" : "Awaiting fresh data")
+              : (isZh ? "正常" : "OK")}
+          {failed && hasSavedReadings && (isZh ? " · 显示上次读数" : " · Showing last readings")}
+        </span>
+      </span>
+      <span className="shrink-0 tabular-nums text-slate-400">
+        {ago ? (isZh ? `更新于 ${ago}` : `updated ${ago}`) : "--"}
+      </span>
+    </li>
+  );
+}
+
+export const QuotaMonitorStage = React.memo(function QuotaMonitorStage({ onToggleMobileSidebar }: QuotaMonitorStageProps) {
+  const { t, language } = useAppPreferences();
+  const isZh = language !== "en";
+  const { snapshot, loading, refreshing, error, unavailable } = useQuotaStore(true);
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    void loadQuotas();
+    const timer = setInterval(() => setNow(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const grouped = useMemo(() => {
+    const windows = new Map<string, QuotaItemView[]>();
+    const balances: QuotaItemView[] = [];
+    for (const item of snapshot?.items ?? []) {
+      if (item.kind === "balance") {
+        balances.push(item);
+      } else {
+        const key = item.provider;
+        windows.set(key, [...(windows.get(key) || []), item]);
+      }
+    }
+    return { windows: Array.from(windows.entries()), balances };
+  }, [snapshot]);
+
+  const hasData = (snapshot?.items.length ?? 0) > 0;
+  const backgroundRefreshing = snapshot?.refreshing === true && !error;
+  const collecting = refreshing || backgroundRefreshing;
+  const emptyState = quotaEmptyState(snapshot, refreshing, error);
+  const sourceErrors = useMemo(
+    () => (snapshot?.sources ?? []).filter((s) => !s.ok || Boolean(s.readError)),
+    [snapshot],
+  );
+  const initialLoading = loading && !snapshot;
+  const updatedAgo = formatRelativeAgo(snapshot?.updatedAt ?? null, now, isZh);
+
+  useEffect(() => {
+    if (!backgroundRefreshing) return;
+    const timer = setInterval(() => void loadQuotas(), 2_000);
+    return () => clearInterval(timer);
+  }, [backgroundRefreshing]);
+
+  return (
+    <div className="flex h-full min-h-0 flex-1 flex-col bg-white">
+      <header
+        onMouseDown={handleFramelessTopbarMouseDown}
+        className="flex h-13 shrink-0 select-none items-center justify-between gap-2 border-b border-slate-200/70 px-5 max-md:px-3"
+      >
+        <div className="flex min-w-0 items-center gap-2.5">
+          {onToggleMobileSidebar && (
+            <button
+              type="button"
+              onClick={onToggleMobileSidebar}
+              aria-label={isZh ? "打开导航" : "Open navigation"}
+              className="hidden h-8 w-8 items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100 max-md:inline-flex"
+            >
+              <Menu className="h-[18px] w-[18px]" />
+            </button>
+          )}
+          <div className="inline-flex min-w-0 items-center gap-2">
+            <Wallet className="h-4 w-4 shrink-0 text-emerald-500" />
+            <h1 className="truncate text-[14px] font-semibold text-slate-900">{t("quotas.title")}</h1>
+          </div>
+          {updatedAgo && (
+            <span className="text-[11px] text-slate-400 max-md:hidden">
+              {isZh ? `更新于 ${updatedAgo}` : `Updated ${updatedAgo}`}
+            </span>
+          )}
+        </div>
+        <button
+          type="button"
+          onClick={() => void refreshQuotas()}
+          disabled={refreshing || unavailable}
+          aria-label={t("quotas.refresh")}
+          title={t("quotas.refresh")}
+          className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-slate-200/90 bg-white px-2 text-[11px] font-medium text-slate-600 transition hover:bg-slate-50 hover:text-slate-900 disabled:opacity-50"
+        >
+          <RefreshCw className={`h-3.5 w-3.5 ${collecting ? "animate-spin" : ""}`} />
+          <span className="max-md:hidden">{collecting ? t("quotas.refreshing") : t("quotas.refresh")}</span>
+        </button>
+      </header>
+
+      <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5 max-md:px-4 max-md:py-4" aria-busy={loading || collecting}>
+        <div className="mx-auto flex w-full max-w-[780px] flex-col gap-5">
+          {unavailable ? (
+            <div className="rounded-2xl border border-slate-200/80 bg-slate-50/60 px-5 py-6 text-center text-[12px] text-slate-500">
+              {t("quotas.unavailable")}
+            </div>
+          ) : initialLoading ? (
+            <div className="flex h-40 items-center justify-center gap-2 text-[12px] text-slate-400" role="status">
+              <Loader2 className="h-4 w-4 animate-spin" />
+              {isZh ? "正在读取额度快照…" : "Loading quota snapshot…"}
+            </div>
+          ) : !hasData ? (
+            <>
+              <div
+                role={emptyState === "failed" ? "alert" : undefined}
+                className={`flex flex-col items-center gap-3 rounded-2xl border px-5 py-8 text-center ${
+                  emptyState === "failed"
+                    ? "border-amber-200 bg-amber-50/60"
+                    : "border-slate-200/80 bg-slate-50/60"
+                }`}
+              >
+                {emptyState === "collecting" ? (
+                  <div role="status" className="inline-flex items-center gap-2 text-[12px] text-slate-500">
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    {t("quotas.refreshing")}
+                  </div>
+                ) : emptyState === "failed" ? (
+                  <>
+                    <div className="inline-flex items-center gap-1.5 text-[12.5px] font-medium text-amber-900">
+                      <AlertTriangle className="h-4 w-4 text-amber-600" />
+                      {t("quotas.loadFailed")}
+                    </div>
+                    <div className="max-w-[460px] text-[11.5px] text-amber-800">
+                      {sourceErrors
+                        .map((s) => `${s.label} · ${formatQuotaReadError(s.readError, isZh)}`)
+                        .join(" / ")}
+                    </div>
+                  </>
+                ) : (
+                  <div className="max-w-[420px] text-[12px] text-slate-500">{t("quotas.empty")}</div>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void (error ? loadQuotas() : refreshQuotas())}
+                  disabled={loading || refreshing}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-[11.5px] font-medium text-white transition hover:bg-slate-800 disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${loading || refreshing ? "animate-spin" : ""}`} />
+                  {emptyState === "failed" ? t("quotas.retry") : t("quotas.refresh")}
+                </button>
+              </div>
+              {snapshot && snapshot.sources.length > 0 && (
+                <section className="rounded-2xl border border-slate-200/80 bg-slate-50/50 px-5 py-3 max-md:px-3.5">
+                  <div className="text-[11.5px] font-semibold text-slate-700">{isZh ? "数据来源" : "Sources"}</div>
+                  <ul className="mt-1 divide-y divide-slate-100">
+                    {snapshot.sources.map((s) => (
+                      <SourceStatusRow key={s.id} source={s} now={now} isZh={isZh} />
+                    ))}
+                  </ul>
+                </section>
+              )}
+            </>
+          ) : (
+            <>
+              {error && (
+                <div role="alert" className="flex items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2 text-[11.5px] text-amber-800">
+                  <span>
+                    {isZh ? "最近一次读取失败，下面是上次成功的数据。" : "The last read failed; showing the last good snapshot."}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void loadQuotas()}
+                    disabled={loading}
+                    className="shrink-0 rounded-md border border-amber-300 bg-white px-2 py-0.5 text-[11px] font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-50"
+                  >
+                    {t("quotas.retry")}
+                  </button>
+                </div>
+              )}
+
+              <section aria-labelledby="quota-subscriptions">
+                <h2 id="quota-subscriptions" className="mb-2.5 inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-slate-900">
+                  <Timer className="h-3.5 w-3.5 text-sky-500" />
+                  {t("quotas.subscriptions")}
+                </h2>
+                {grouped.windows.length === 0 ? (
+                  <div className="flex h-16 items-center justify-center rounded-xl bg-slate-50/60 text-xs text-slate-400">
+                    {isZh ? "没有读到订阅限额" : "No subscription limits reported"}
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-4">
+                    {grouped.windows.map(([provider, items]) => (
+                      <div key={provider}>
+                        <div className="mb-1.5 text-[11px] font-medium text-slate-500">{providerLabel(provider)}</div>
+                        <div className="grid grid-cols-2 gap-2.5 max-md:grid-cols-1">
+                          {items.map((item) => (
+                            <WindowCard key={item.key} item={item} now={now} isZh={isZh} />
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              <section aria-labelledby="quota-balances">
+                <h2 id="quota-balances" className="mb-2.5 inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-slate-900">
+                  <CreditCard className="h-3.5 w-3.5 text-violet-500" />
+                  {t("quotas.balances")}
+                </h2>
+                {grouped.balances.length === 0 ? (
+                  <div className="flex h-16 items-center justify-center rounded-xl bg-slate-50/60 text-xs text-slate-400">
+                    {isZh ? "没有读到 API 余额" : "No API balances reported"}
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-3 gap-2.5 max-md:grid-cols-1 max-lg:grid-cols-2">
+                    {grouped.balances.map((item) => (
+                      <BalanceCard key={item.key} item={item} now={now} isZh={isZh} />
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              {snapshot && snapshot.sources.length > 0 && (
+                <section className="rounded-2xl border border-slate-200/80 bg-slate-50/50 px-5 py-3 max-md:px-3.5">
+                  <div className="text-[11.5px] font-semibold text-slate-700">{isZh ? "数据来源" : "Sources"}</div>
+                  <ul className="mt-1 divide-y divide-slate-100">
+                    {snapshot.sources.map((s) => (
+                      <SourceStatusRow key={s.id} source={s} now={now} isZh={isZh} />
+                    ))}
+                  </ul>
+                  <div className="mt-1 text-[10.5px] text-slate-400">
+                    {isZh
+                      ? "只读采集，后台每 5 分钟静默刷新，对话结束后自动补刷。"
+                      : "Read-only collection; refreshed silently every 5 minutes and after each conversation turn."}
+                  </div>
+                </section>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+});

@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import type { ExecutionStep } from "@chat-sop/sop-kernel";
+import type { ExecutionStep, StepTokenUsage, ThinkingEffort } from "@chat-sop/sop-kernel";
 import type {
   AcpMcpServerConfig,
   AgyCliRunOptions,
@@ -11,10 +11,11 @@ import type {
 } from "./gemini-cli.js";
 
 type SdkQueryFn = (params: {
-  prompt: string;
+  prompt: string | AsyncIterable<never>;
   options?: Record<string, unknown>;
 }) => AsyncIterable<Record<string, unknown>> & {
   close?: () => void;
+  supportedModels?: () => Promise<unknown[]>;
   interrupt?: () => Promise<void>;
 };
 
@@ -74,6 +75,35 @@ export async function loadClaudeAgentSdk(): Promise<LoadedClaudeAgentSdk | null>
   return cachedSdkPromise;
 }
 
+/** Query the installed CLI's catalog without submitting a prompt or saving a conversation. */
+export async function listClaudeModels(binary: string): Promise<unknown[]> {
+  const sdk = await loadClaudeAgentSdk();
+  if (!sdk) return [];
+  const abortController = new AbortController();
+  const query = sdk.query({
+    prompt: { async *[Symbol.asyncIterator]() {} },
+    options: { pathToClaudeCodeExecutable: binary, persistSession: false, abortController },
+  });
+  if (!query.supportedModels) {
+    query.close?.();
+    return [];
+  }
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      query.supportedModels(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Claude model catalog timed out")), 2500);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+    abortController.abort();
+    query.close?.();
+  }
+}
+
+
 export function mapAuthPresetToClaudePermissionMode(
   authPreset?: "readonly" | "workspace" | "full-auto",
 ): "plan" | "acceptEdits" | "bypassPermissions" | "default" {
@@ -120,7 +150,7 @@ export function buildClaudeSdkOptions(input: {
   cwd: string;
   model?: string;
   rawSessionId?: string;
-  effort?: "low" | "medium" | "high" | "xhigh" | "max";
+  effort?: ThinkingEffort;
   authPreset?: "readonly" | "workspace" | "full-auto";
   mcpServers?: AcpMcpServerConfig[];
   abortController: AbortController;
@@ -251,6 +281,8 @@ export async function runClaudeAgentSdkTurn(input: {
   let finalText = "";
   let capturedSessionId = input.rawSessionId || "";
   let ttftMs: number | null = null;
+  let lastStepUsage: StepTokenUsage | undefined;
+  let turnUsage: StepTokenUsage | undefined;
   let inputTokens = 0;
   let outputTokens = 0;
   let cacheReadTokens = 0;
@@ -390,6 +422,13 @@ export async function runClaudeAgentSdkTurn(input: {
         }
         const usage = inner?.usage as Record<string, unknown> | undefined;
         if (usage) {
+          if (typeof usage.input_tokens === "number") {
+            lastStepUsage = {
+              freshInputTokens: usage.input_tokens + (Number(usage.cache_creation_input_tokens) || 0),
+              cacheReadTokens: Number(usage.cache_read_input_tokens) || 0,
+              outputTokens: Number(usage.output_tokens) || 0,
+            };
+          }
           if (typeof usage.input_tokens === "number") inputTokens = usage.input_tokens;
           if (typeof usage.output_tokens === "number") outputTokens = usage.output_tokens;
           if (typeof usage.cache_read_input_tokens === "number") {
@@ -427,6 +466,13 @@ export async function runClaudeAgentSdkTurn(input: {
           if (typeof usage.cache_read_input_tokens === "number") {
             cacheReadTokens = usage.cache_read_input_tokens;
           }
+          if (typeof usage.input_tokens === "number") {
+            turnUsage = {
+              freshInputTokens: usage.input_tokens + (Number(usage.cache_creation_input_tokens) || 0),
+              cacheReadTokens: Number(usage.cache_read_input_tokens) || 0,
+              outputTokens: Number(usage.output_tokens) || 0,
+            };
+          }
         }
         if (msg.is_error) {
           const errStr =
@@ -463,6 +509,8 @@ export async function runClaudeAgentSdkTurn(input: {
       inputTokens,
       outputTokens,
       cacheReadTokens,
+      lastStepUsage,
+      turnUsage,
       steps,
       rawToolCalls,
     };
