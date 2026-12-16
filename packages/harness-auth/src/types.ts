@@ -19,6 +19,11 @@ export type ManagerDispatchMode = "allow" | "ask";
 
 export type CreatedEmployeePresetPolicy = "inherit" | PermissionProfilePreset;
 
+export interface FixedRouteRule {
+  fromRoomId: string;
+  toRoomId: string;
+}
+
 export interface WorkspaceGovernanceConfig {
   /** Daily auto-approved dispatch budget per manager (0 = disabled; exceeding triggers one-shot daily unlock card). */
   dispatchDailyBudget: number;
@@ -26,6 +31,8 @@ export interface WorkspaceGovernanceConfig {
   defaultManagerMode: ManagerDispatchMode;
   /** Default permission preset for new employees created by a manager via tedcub_workspace.create. */
   createdEmployeeDefaultPreset: CreatedEmployeePresetPolicy;
+  /** Controlled one-way manager-to-manager fixed route whitelist (validated as a strict DAG). */
+  fixedRoutes?: FixedRouteRule[];
 }
 
 export interface CommandRule {

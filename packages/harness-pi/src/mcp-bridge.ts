@@ -487,7 +487,11 @@ function ownRoomWriteViolation(
 export function handleTedcubMcpRequest(
   kernel: SopKernel,
   payload: unknown,
-  context?: { defaultRoomId?: string; defaultPersonaId?: string },
+  context?: {
+    defaultRoomId?: string;
+    defaultPersonaId?: string;
+    workspaceHost?: WorkspaceHost | null;
+  },
 ): McpHttpResult {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
     return jsonRpcError(null, -32600, "Invalid JSON-RPC request object");
@@ -914,6 +918,10 @@ export function handleTedcubMcpRequest(
             context?.defaultRoomId,
             args as TedcubScheduleParams,
             context?.defaultPersonaId,
+            {
+              fixedRoutes: context?.workspaceHost?.fixedRoutes?.(),
+              maxHops: context?.workspaceHost?.maxRouteHops?.(),
+            },
           );
           return jsonRpcResult(
             req.id,

@@ -6,6 +6,7 @@ import {
   evaluatePolicy,
   normalizeDirPath,
   normalizeWorkspaceGovernance,
+  validateFixedRoutesDag,
 } from "./policy.js";
 import type {
   ApprovalDecision,
@@ -110,6 +111,14 @@ export class HarnessAuthManager {
         const raw = fs.readFileSync(this.policyFilePath, "utf-8");
         const parsed = JSON.parse(raw) as Partial<HarnessAuthPolicy>;
         const base = createPresetPolicy(parsed.preset || "readonly", defaultAllowedDirs);
+        let safeGovernanceInput = parsed.governance;
+        if (parsed.governance && parsed.governance.fixedRoutes !== undefined) {
+          const checked = validateFixedRoutesDag(parsed.governance.fixedRoutes);
+          if (!checked.ok) {
+            console.warn(`[harness-auth] Ignoring invalid fixedRoutes in permissions.json: ${checked.error}`);
+            safeGovernanceInput = { ...parsed.governance, fixedRoutes: [] };
+          }
+        }
         return {
           ...base,
           ...parsed,
@@ -126,7 +135,7 @@ export class HarnessAuthManager {
           deniedPaths: Array.isArray(parsed.deniedPaths)
             ? parsed.deniedPaths
             : base.deniedPaths,
-          governance: normalizeWorkspaceGovernance(parsed.governance),
+          governance: normalizeWorkspaceGovernance(safeGovernanceInput),
         };
       }
     } catch {

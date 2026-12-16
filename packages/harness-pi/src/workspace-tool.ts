@@ -1,4 +1,4 @@
-import type { CreatedEmployeePresetPolicy } from "@chat-sop/harness-auth";
+import type { CreatedEmployeePresetPolicy, FixedRouteRule } from "@chat-sop/harness-auth";
 import {
   isPrimaryVisibleRoom,
   type Persona,
@@ -6,7 +6,16 @@ import {
   type VirtualRoom,
 } from "@chat-sop/sop-kernel";
 import { extractPersonaShortName } from "./context-plugins/persona-mention-context-plugin.js";
-import { canOrganize, canWake, grantRoomRead, tierOf, tierOfRoom } from "./room-access.js";
+import {
+  advanceRouteChain,
+  canOrganize,
+  canWake,
+  DEFAULT_FIXED_ROUTE_MAX_HOPS,
+  grantRoomRead,
+  readActiveRouteChain,
+  tierOf,
+  tierOfRoom,
+} from "./room-access.js";
 import type { McpToolDefinition } from "./mcp-bridge.js";
 
 /**
@@ -48,6 +57,10 @@ export interface WorkspaceHost {
   dailyBudget(): number;
   /** Optional default permission preset for employees created by managers ("inherit" = follow global default). */
   createdEmployeeDefaultPreset?(): CreatedEmployeePresetPolicy;
+  /** Optional controlled one-way manager-to-manager fixed route whitelist from global governance policy. */
+  fixedRoutes?(): FixedRouteRule[];
+  /** Optional max fixed-route hop threshold (defaults to 3). */
+  maxRouteHops?(): number;
 }
 
 export interface WorkspaceToolParams {
@@ -429,7 +442,14 @@ export async function executeWorkspaceTool(
       );
     }
     const target = resolved.room;
-    const wake = canWake(kernel, actorRoomId, target.id);
+    const fixedRoutes = host.fixedRoutes?.() ?? [];
+    const maxHops = host.maxRouteHops?.() ?? DEFAULT_FIXED_ROUTE_MAX_HOPS;
+    const incomingRouteChain = readActiveRouteChain(kernel, actorRoomId);
+    const wake = canWake(kernel, actorRoomId, target.id, {
+      fixedRoutes,
+      routeChain: incomingRouteChain,
+      maxHops,
+    });
     if (!wake.ok || target.id === actorRoomId) return fail(wake.reason || "不能给自己派单（用 tedcub_schedule 设定时）。");
     if (!isPrimaryVisibleRoom(target) && !target.archived) return fail("该房间属于群内临时成员，请通过群聊流水线协作，不要直接派单。");
     if (host.isRoomBusy(target.id)) return fail(`busy：「${roomLabel(target)}」正在工作中，请稍后再派。`);
@@ -442,53 +462,121 @@ export async function executeWorkspaceTool(
     const reason = String(params.reason || "").trim();
     const run = (): ToolRes => {
       if (host.isRoomBusy(target.id)) return fail(`busy：「${roomLabel(target)}」正在工作中。`);
+      const latestFixedRoutes = host.fixedRoutes?.() ?? fixedRoutes;
+      const latestMaxHops = host.maxRouteHops?.() ?? maxHops;
+      const latestWake = canWake(kernel, actorRoomId, target.id, {
+        fixedRoutes: latestFixedRoutes,
+        routeChain: incomingRouteChain,
+        maxHops: latestMaxHops,
+      });
+      if (!latestWake.ok || target.id === actorRoomId) {
+        return fail(latestWake.reason || "不能给自己派单（用 tedcub_schedule 设定时）。");
+      }
       const targetName = roomLabel(target);
       const dispatchIso = new Date().toISOString();
       const dispatchAtMs = Date.parse(dispatchIso);
       const latestTargetBefore = kernel.getRoom(target.id);
       const isTargetEmployee = (target.kind || "direct") === "direct" && tierOfRoom(target) === "user";
-      const staleNotice =
-        latestTargetBefore?.pendingHandoffNotice &&
-        latestTargetBefore.pendingHandoffNotice.toRoomId !== actorRoomId;
-      kernel.updateRoom(target.id, {
-        ...(isTargetEmployee
-          ? { supervisorRoomId: actorRoomId, supervisorAssignedAt: dispatchIso }
-          : {}),
-        ...(staleNotice ? { pendingHandoffNotice: null } : {}),
-        pendingDispatchReport: {
-          requestedByRoomId: actorRoomId,
-          dispatchAt: dispatchIso,
-          ...(reason ? { reason } : {}),
-          awaitingSelfCheck: false,
-        },
-      });
+      const isFixedRouteHandoff = Boolean(latestWake.viaFixedRoute || tierOfRoom(target) !== "user");
+      const { routeChain: nextRouteChain, routeHop: nextRouteHop } = advanceRouteChain(
+        incomingRouteChain,
+        actorRoomId,
+        target.id,
+      );
+      if (!isFixedRouteHandoff) {
+        const staleNotice =
+          latestTargetBefore?.pendingHandoffNotice &&
+          latestTargetBefore.pendingHandoffNotice.toRoomId !== actorRoomId;
+        kernel.updateRoom(target.id, {
+          ...(isTargetEmployee
+            ? { supervisorRoomId: actorRoomId, supervisorAssignedAt: dispatchIso }
+            : {}),
+          ...(staleNotice ? { pendingHandoffNotice: null } : {}),
+          pendingDispatchReport: {
+            requestedByRoomId: actorRoomId,
+            dispatchAt: dispatchIso,
+            ...(reason ? { reason } : {}),
+            awaitingSelfCheck: false,
+          },
+        });
+      }
       recordEvent(
         kernel,
         actorRoomId,
-        `📨 已派单给 ${targetName}：${previewLine(instruction)}`,
+        isFixedRouteHandoff
+          ? `🔀 已按固定路由移交至主管 ${targetName}（第 ${nextRouteHop}/${latestMaxHops} 跳）：${previewLine(instruction)}`
+          : `📨 已派单给 ${targetName}：${previewLine(instruction)}`,
         {
           workspaceEvent: "dispatch_out",
           targetRoomId: target.id,
           targetName,
           reason,
+          ...(isFixedRouteHandoff
+            ? { fixedRoute: true, routeChain: nextRouteChain, routeHop: nextRouteHop }
+            : {}),
         },
         host,
       );
       grantRoomRead(kernel, target.id, actorRoomId);
-      const text = [
-        `【来自 ${actorName} 的单向派单】${reason ? `原因：${reason}` : ""}`,
-        "",
-        instruction,
-        "",
-        "（这是单向派单：在本房间完成交付后直接结束即可，不需要回复派单人。如需回看需求来龙去脉，可查看派单人房间的聊天。）",
-      ].join("\n");
+      const routeChainLabels = nextRouteChain
+        .map((id) => {
+          const r = kernel.getRoom(id);
+          return r ? roomLabel(r) : id;
+        })
+        .join(" → ");
+      const text = isFixedRouteHandoff
+        ? [
+            `【来自 ${actorName} 的固定路由移交】（同级单向移交 · 路由链：${routeChainLabels} · 第 ${nextRouteHop}/${latestMaxHops} 跳）${reason ? ` 原因：${reason}` : ""}`,
+            "",
+            instruction,
+            "",
+            "（这是经固定路由白名单触发的同级主管单向移交：请在本房间独立推进或按固定路由继续向下游移交，不需要向移交方汇报回执，也禁止反向回传。）",
+          ].join("\n")
+        : [
+            `【来自 ${actorName} 的单向派单】${reason ? `原因：${reason}` : ""}`,
+            "",
+            instruction,
+            "",
+            "（这是单向派单：在本房间完成交付后直接结束即可，不需要回复派单人。如需回看需求来龙去脉，可查看派单人房间的聊天。）",
+          ].join("\n");
       host.dispatch({
         fromRoomId: actorRoomId,
         fromPersonaName: actorName,
         targetRoomId: target.id,
         text,
-        meta: { source: "dispatch", fromRoomId: actorRoomId, fromPersonaName: actorName, reason },
+        meta: {
+          source: "dispatch",
+          fromRoomId: actorRoomId,
+          fromPersonaName: actorName,
+          reason,
+          ...(isFixedRouteHandoff
+            ? {
+                fixedRoute: true,
+                routeChain: nextRouteChain,
+                routeHop: nextRouteHop,
+              }
+            : {}),
+        },
         onSettled: (res) => {
+          if (isFixedRouteHandoff) {
+            if (!res.ok) {
+              recordEvent(
+                kernel,
+                actorRoomId,
+                `⚠️ 固定路由移交至 ${targetName} 执行失败：${previewLine(res.preview) || "未知错误"}`,
+                {
+                  workspaceEvent: "workspace_result",
+                  targetRoomId: target.id,
+                  targetName,
+                  fixedRoute: true,
+                  routeChain: nextRouteChain,
+                  routeHop: nextRouteHop,
+                },
+                host,
+              );
+            }
+            return;
+          }
           const activeSelfCheck = res.ok && hasActiveSelfCheck(kernel, target.id);
           const receipt = recordDispatchReceipt(kernel, {
             workerRoomId: target.id,
@@ -521,7 +609,11 @@ export async function executeWorkspaceTool(
           }
         },
       });
-      return ok(`已受理：已派单给「${targetName}」，对方完工后会在直属主管房间留一行回执（不会唤醒你，需要时用 list 或查聊天查看）。`);
+      return ok(
+        isFixedRouteHandoff
+          ? `已受理：已按固定路由同级移交至主管「${targetName}」（第 ${nextRouteHop}/${latestMaxHops} 跳，路由链：${routeChainLabels}），不绑定上下级汇报回执。`
+          : `已受理：已派单给「${targetName}」，对方完工后会在直属主管房间留一行回执（不会唤醒你，需要时用 list 或查聊天查看）。`,
+      );
     };
 
     if (askMode || overDailyBudget) {

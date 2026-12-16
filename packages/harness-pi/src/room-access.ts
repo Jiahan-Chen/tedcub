@@ -1,3 +1,4 @@
+import type { FixedRouteRule } from "@chat-sop/harness-auth";
 import type { SopKernel, VirtualRoom } from "@chat-sop/sop-kernel";
 
 /**
@@ -64,21 +65,112 @@ export function canRead(kernel: SopKernel, actorRoomId: string | undefined | nul
   return readGrantsOf(kernel, actorRoomId as string).has(targetRoomId);
 }
 
+export const DEFAULT_FIXED_ROUTE_MAX_HOPS = 3;
+
+export interface CanWakeOptions {
+  fixedRoutes?: FixedRouteRule[];
+  /** Room ID chain that led to the current turn (e.g. ["room_a", "room_b"]). */
+  routeChain?: string[];
+  /** Maximum allowed hops along fixedRoutes (default 3). */
+  maxHops?: number;
+}
+
+export interface CanWakeResult {
+  ok: boolean;
+  reason?: string;
+  /** True when target is a manager room allowed via governance.fixedRoutes whitelist. */
+  viaFixedRoute?: boolean;
+}
+
+export function normalizeRouteChain(chain?: unknown): string[] {
+  if (!Array.isArray(chain)) return [];
+  return chain
+    .map((id) => (typeof id === "string" ? id.trim() : ""))
+    .filter(Boolean);
+}
+
+/**
+ * Reads the active turn's incoming routeChain from the actor room's latest user message meta.
+ * Because each new user/dispatch/scheduled turn appends a fresh `user` message via `preTurn`,
+ * a manual human message resets the chain while a fixed-route turn inherits it.
+ */
+export function readActiveRouteChain(kernel: SopKernel, actorRoomId?: string | null): string[] {
+  if (!actorRoomId) return [];
+  try {
+    const win = kernel.getRoomMessagesWindow(actorRoomId, { limit: 30 });
+    for (let i = win.messages.length - 1; i >= 0; i--) {
+      const m = win.messages[i];
+      if (m.role === "user") {
+        return normalizeRouteChain(m.meta?.routeChain);
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+/**
+ * Computes the next routeChain and hop count for a hop from `actorRoomId` to `targetRoomId`.
+ */
+export function advanceRouteChain(
+  incomingChain: string[],
+  actorRoomId: string,
+  targetRoomId: string,
+): { routeChain: string[]; routeHop: number } {
+  const base = normalizeRouteChain(incomingChain);
+  if (base.length === 0) {
+    const routeChain = [actorRoomId, targetRoomId];
+    return { routeChain, routeHop: 1 };
+  }
+  const withActor = base[base.length - 1] === actorRoomId ? base : [...base, actorRoomId];
+  const routeChain = [...withActor, targetRoomId];
+  return { routeChain, routeHop: Math.max(1, routeChain.length - 1) };
+}
+
 export function canWake(
   kernel: SopKernel,
   actorRoomId: string | undefined | null,
   targetRoomId: string,
-): { ok: boolean; reason?: string } {
+  options?: CanWakeOptions,
+): CanWakeResult {
   if (actorRoomId && targetRoomId === actorRoomId) return { ok: true };
   if (tierOf(kernel, actorRoomId) !== "sudo") {
     return { ok: false, reason: "只有「主管」才能唤醒其他房间；普通员工只能给自己设定时。" };
   }
   const target = kernel.getRoom(targetRoomId);
   if (!target || target.deletedAt) return { ok: false, reason: "目标房间不存在或已删除。" };
-  if (tierOfRoom(target) !== "user") {
+  if (tierOfRoom(target) === "user") {
+    return { ok: true, viaFixedRoute: false };
+  }
+
+  const fixedRoutes = Array.isArray(options?.fixedRoutes) ? options.fixedRoutes : [];
+  const matched = fixedRoutes.some(
+    (r) => r.fromRoomId.trim() === actorRoomId && r.toRoomId.trim() === targetRoomId,
+  );
+  if (!matched) {
     return { ok: false, reason: "目标是主管房间，禁止互相派单（防回音循环）。" };
   }
-  return { ok: true };
+
+  const chain = normalizeRouteChain(options?.routeChain);
+  const maxHops =
+    typeof options?.maxHops === "number" && Number.isFinite(options.maxHops) && options.maxHops >= 0
+      ? Math.floor(options.maxHops)
+      : DEFAULT_FIXED_ROUTE_MAX_HOPS;
+  if (chain.includes(targetRoomId)) {
+    return {
+      ok: false,
+      reason: `固定路由防回音熔断：目标房间「${targetRoomId}」已在当前路由链（${chain.join(" -> ")}）中，禁止回环唤醒。`,
+    };
+  }
+  const { routeHop } = advanceRouteChain(chain, actorRoomId as string, targetRoomId);
+  if (routeHop > maxHops) {
+    return {
+      ok: false,
+      reason: `固定路由防回音熔断：路由跳数超出上限（${routeHop}/${maxHops} 跳），禁止继续向主管房间转发。`,
+    };
+  }
+  return { ok: true, viaFixedRoute: true };
 }
 
 export function canOrganize(kernel: SopKernel, actorRoomId: string | undefined | null, targetRoomId: string): boolean {

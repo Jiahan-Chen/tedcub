@@ -4,6 +4,7 @@ import path from "node:path";
 import type {
   CommandRule,
   CreatedEmployeePresetPolicy,
+  FixedRouteRule,
   HarnessAuthPolicy,
   ManagerDispatchMode,
   PermissionAction,
@@ -17,7 +18,97 @@ export const DEFAULT_WORKSPACE_GOVERNANCE: WorkspaceGovernanceConfig = {
   dispatchDailyBudget: 30,
   defaultManagerMode: "allow",
   createdEmployeeDefaultPreset: "inherit",
+  fixedRoutes: [],
 };
+
+export function validateFixedRoutesDag(
+  raw: unknown,
+): { ok: true; routes: FixedRouteRule[] } | { ok: false; error: string } {
+  if (raw === undefined || raw === null) {
+    return { ok: true, routes: [] };
+  }
+  if (!Array.isArray(raw)) {
+    return { ok: false, error: "fixedRoutes 必须是数组。" };
+  }
+
+  const normalized: FixedRouteRule[] = [];
+  const seenEdges = new Set<string>();
+  const adj = new Map<string, string[]>();
+
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      return { ok: false, error: `fixedRoutes[${i}] 必须是包含 fromRoomId 和 toRoomId 的对象。` };
+    }
+    const rec = item as Record<string, unknown>;
+    const fromRoomId = typeof rec.fromRoomId === "string" ? rec.fromRoomId.trim() : "";
+    const toRoomId = typeof rec.toRoomId === "string" ? rec.toRoomId.trim() : "";
+    if (!fromRoomId || !toRoomId) {
+      return { ok: false, error: `fixedRoutes[${i}] 的 fromRoomId 与 toRoomId 不能为空。` };
+    }
+    if (fromRoomId === toRoomId) {
+      return { ok: false, error: `fixedRoutes 不允许自环（${fromRoomId} -> ${toRoomId}）。` };
+    }
+    const edgeKey = `${fromRoomId}\u0000${toRoomId}`;
+    if (seenEdges.has(edgeKey)) {
+      continue;
+    }
+    seenEdges.add(edgeKey);
+    normalized.push({ fromRoomId, toRoomId });
+    const list = adj.get(fromRoomId);
+    if (list) {
+      list.push(toRoomId);
+    } else {
+      adj.set(fromRoomId, [toRoomId]);
+    }
+  }
+
+  // 3-color DFS cycle detection across all nodes (rejects 2-cycles and arbitrary-length cycles).
+  const state = new Map<string, 0 | 1 | 2>();
+  const stack: string[] = [];
+
+  const dfs = (node: string): string[] | null => {
+    state.set(node, 1);
+    stack.push(node);
+    const neighbors = adj.get(node) || [];
+    for (const next of neighbors) {
+      const nextState = state.get(next) ?? 0;
+      if (nextState === 1) {
+        const idx = stack.indexOf(next);
+        return [...stack.slice(idx >= 0 ? idx : 0), next];
+      }
+      if (nextState === 0) {
+        const cycle = dfs(next);
+        if (cycle) return cycle;
+      }
+    }
+    stack.pop();
+    state.set(node, 2);
+    return null;
+  };
+
+  for (const node of adj.keys()) {
+    if ((state.get(node) ?? 0) === 0) {
+      const cycle = dfs(node);
+      if (cycle) {
+        return {
+          ok: false,
+          error: `fixedRoutes 必须是有向无环图（DAG），检测到环路：${cycle.join(" -> ")}。`,
+        };
+      }
+    }
+  }
+
+  return { ok: true, routes: normalized };
+}
+
+export function normalizeFixedRoutes(raw: unknown): FixedRouteRule[] {
+  const checked = validateFixedRoutesDag(raw);
+  if (!checked.ok) {
+    throw new Error(checked.error);
+  }
+  return checked.routes;
+}
 
 export function normalizeWorkspaceGovernance(
   input?: Partial<WorkspaceGovernanceConfig> | null,
@@ -40,10 +131,15 @@ export function normalizeWorkspaceGovernance(
     rawEmpPreset === "full-auto"
       ? rawEmpPreset
       : fallback.createdEmployeeDefaultPreset;
+  const fixedRoutes =
+    input && Object.prototype.hasOwnProperty.call(input, "fixedRoutes") && input.fixedRoutes !== undefined
+      ? normalizeFixedRoutes(input.fixedRoutes)
+      : normalizeFixedRoutes(fallback.fixedRoutes ?? []);
   return {
     dispatchDailyBudget,
     defaultManagerMode,
     createdEmployeeDefaultPreset,
+    fixedRoutes,
   };
 }
 
@@ -139,7 +235,7 @@ export function createPresetPolicy(
       },
       commandRules: [...DEFAULT_SAFE_COMMAND_RULES],
       deniedPaths: [...DEFAULT_DENIED_PATHS],
-      governance: { ...DEFAULT_WORKSPACE_GOVERNANCE },
+      governance: { ...DEFAULT_WORKSPACE_GOVERNANCE, fixedRoutes: [] },
       updatedAt: now,
     };
   }
@@ -162,7 +258,7 @@ export function createPresetPolicy(
       },
       commandRules: DEFAULT_SAFE_COMMAND_RULES.filter((r) => r.action === "deny"),
       deniedPaths: [...DEFAULT_DENIED_PATHS],
-      governance: { ...DEFAULT_WORKSPACE_GOVERNANCE },
+      governance: { ...DEFAULT_WORKSPACE_GOVERNANCE, fixedRoutes: [] },
       updatedAt: now,
     };
   }
@@ -185,7 +281,7 @@ export function createPresetPolicy(
     },
     commandRules: [...DEFAULT_SAFE_COMMAND_RULES],
     deniedPaths: [...DEFAULT_DENIED_PATHS],
-    governance: { ...DEFAULT_WORKSPACE_GOVERNANCE },
+    governance: { ...DEFAULT_WORKSPACE_GOVERNANCE, fixedRoutes: [] },
     updatedAt: now,
   };
 }

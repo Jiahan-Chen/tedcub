@@ -274,6 +274,10 @@ export interface ChatMessage {
     fromRoomId?: string;
     fromPersonaName?: string;
     reason?: string;
+    /** Cross-room fixed-route handoff metadata (anti-echo circuit breaker). */
+    fixedRoute?: boolean;
+    routeChain?: string[];
+    routeHop?: number;
     /** Manager-room bookkeeping lines written by tedcub_workspace (zero-token, never wake an AI). */
     workspaceEvent?: "dispatch_out" | "dispatch_receipt" | "workspace_result" | "dispatch_daily_override";
     /** Room the event relates to (the worker room for dispatch_out / receipt). */
@@ -897,6 +901,12 @@ export interface ScheduledTask {
   lastError?: string;
   viewedAt?: string | null;
   createdBy: "user" | "ai";
+  /** Cross-room fixed-route handoff metadata (persisted on scheduled wakes to preserve anti-echo chain). */
+  fixedRoute?: boolean;
+  fromRoomId?: string;
+  fromPersonaName?: string;
+  routeChain?: string[];
+  routeHop?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -918,6 +928,11 @@ export interface CreateScheduledTaskInput {
   cronExpr?: string;
   maxRuns?: number | null;
   createdBy?: "user" | "ai";
+  fixedRoute?: boolean;
+  fromRoomId?: string;
+  fromPersonaName?: string;
+  routeChain?: string[];
+  routeHop?: number;
 }
 
 export interface UpdateScheduledTaskPatch {
@@ -939,6 +954,11 @@ export interface UpdateScheduledTaskPatch {
   maxRuns?: number | null;
   viewed?: boolean;
   viewedAt?: string | null;
+  fixedRoute?: boolean;
+  fromRoomId?: string;
+  fromPersonaName?: string;
+  routeChain?: string[];
+  routeHop?: number;
 }
 
 export interface InflightTurnRecord {

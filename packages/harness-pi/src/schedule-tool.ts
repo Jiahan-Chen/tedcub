@@ -1,3 +1,4 @@
+import type { FixedRouteRule } from "@chat-sop/harness-auth";
 import type {
   ScheduledTask,
   ScheduledTaskKind,
@@ -5,7 +6,14 @@ import type {
   ScheduledTaskPurpose,
   SopKernel,
 } from "@chat-sop/sop-kernel";
-import { canRead, canWake, tierOf } from "./room-access.js";
+import {
+  advanceRouteChain,
+  canRead,
+  canWake,
+  readActiveRouteChain,
+  tierOf,
+  tierOfRoom,
+} from "./room-access.js";
 
 export interface TedcubScheduleParams {
   action?: string;
@@ -54,34 +62,49 @@ function formatTaskLine(task: ScheduledTask): string {
   return `- [${task.status} | ${modeLabel}] ${task.id} | "${task.title}" | owner=${ownerLabel} | room=${task.roomName} (${task.roomId}) | ${kindLabel} | ${nextLabel} | runs=${task.runCount}${metaSuffix}`;
 }
 
+export interface TedcubScheduleOptions {
+  fixedRoutes?: FixedRouteRule[];
+  routeChain?: string[];
+  maxHops?: number;
+}
+
 export function executeTedcubScheduleTool(
   kernel: SopKernel,
   defaultRoomId: string | undefined,
   params: TedcubScheduleParams,
   defaultPersonaId?: string,
+  options?: TedcubScheduleOptions,
 ): { ok: boolean; text: string; data?: Record<string, unknown> } {
   const action = String(params.action || "list").trim().toLowerCase();
   // The acting room is the MCP/tool identity (never AI-supplied); no silent fallback to "the first room" (F12).
   const actorRoomId = (defaultRoomId && defaultRoomId.trim()) || undefined;
   const targetRoomId =
     (typeof params.roomId === "string" && params.roomId.trim()) || actorRoomId || "";
+  const incomingRouteChain = options?.routeChain ?? readActiveRouteChain(kernel, actorRoomId);
+  const wakeOptions = {
+    fixedRoutes: options?.fixedRoutes,
+    routeChain: incomingRouteChain,
+    maxHops: options?.maxHops,
+  };
 
   // Cross-room gate (F2/F11): only a manager may point a schedule at another room; everyone may always target self.
   const deny = (reason: string) => ({ ok: false as const, text: reason });
+  let crossRoomWakeFixedRoute = false;
   if (
     (action === "create" || action === "update") &&
     typeof params.roomId === "string" &&
     params.roomId.trim() &&
     params.roomId.trim() !== actorRoomId
   ) {
-    const wake = canWake(kernel, actorRoomId, params.roomId.trim());
+    const wake = canWake(kernel, actorRoomId, params.roomId.trim(), wakeOptions);
     if (!wake.ok) return deny(wake.reason || "无权为其他房间设置定时任务。");
+    crossRoomWakeFixedRoute = Boolean(wake.viaFixedRoute);
   }
   if (["pause", "resume", "update", "delete"].includes(action)) {
     const owned = params.taskId ? kernel.getScheduledTask(String(params.taskId).trim()) : null;
     if (owned && owned.roomId !== actorRoomId) {
-      const wake = canWake(kernel, actorRoomId, owned.roomId);
-      if (!wake.ok) return deny("该定时任务不属于本房间，无权操作。");
+      const wake = canWake(kernel, actorRoomId, owned.roomId, wakeOptions);
+      if (!wake.ok) return deny(wake.reason || "该定时任务不属于本房间，无权操作。");
     }
   }
   const isCrossRoom = Boolean(targetRoomId && actorRoomId && targetRoomId !== actorRoomId);
@@ -167,6 +190,24 @@ export function executeTedcubScheduleTool(
         ? params.waitForResource
         : undefined;
 
+    const targetRoom = kernel.getRoom(targetRoomId);
+    const isFixedRouteTarget =
+      isCrossRoom &&
+      (crossRoomWakeFixedRoute || Boolean(targetRoom && tierOfRoom(targetRoom) !== "user"));
+    const actorRoom = actorRoomId ? kernel.getRoom(actorRoomId) : null;
+    const actorPersonaName =
+      actorRoom?.personas.find((p) => p.id === actorRoom.activePersonaId)?.name ||
+      actorRoom?.personas[0]?.name ||
+      actorRoom?.name;
+    const nextRoute =
+      isFixedRouteTarget && actorRoomId
+        ? advanceRouteChain(incomingRouteChain, actorRoomId, targetRoomId)
+        : undefined;
+    const selfCheckRouteChain =
+      !isCrossRoom && purpose === "self_check" && incomingRouteChain.length > 0
+        ? incomingRouteChain
+        : undefined;
+
     const task = kernel.createScheduledTask({
       title: typeof params.title === "string" ? params.title : undefined,
       mode: resolvedMode,
@@ -207,6 +248,20 @@ export function executeTedcubScheduleTool(
           ? params.maxRuns
           : undefined,
       createdBy: "ai",
+      ...(isFixedRouteTarget && actorRoomId
+        ? {
+            fixedRoute: true,
+            fromRoomId: actorRoomId,
+            fromPersonaName: actorPersonaName,
+            routeChain: nextRoute?.routeChain,
+            routeHop: nextRoute?.routeHop,
+          }
+        : selfCheckRouteChain
+          ? {
+              routeChain: selfCheckRouteChain,
+              routeHop: Math.max(1, selfCheckRouteChain.length - 1),
+            }
+          : {}),
     });
     return {
       ok: true,
@@ -236,6 +291,21 @@ export function executeTedcubScheduleTool(
   }
 
   if (action === "update") {
+    const updatedTargetId = typeof params.roomId === "string" ? params.roomId.trim() : "";
+    const updatedTargetRoom = updatedTargetId ? kernel.getRoom(updatedTargetId) : null;
+    const isUpdatedFixedRoute =
+      Boolean(updatedTargetId && actorRoomId && updatedTargetId !== actorRoomId) &&
+      (crossRoomWakeFixedRoute ||
+        Boolean(updatedTargetRoom && tierOfRoom(updatedTargetRoom) !== "user"));
+    const updatedRoute =
+      isUpdatedFixedRoute && actorRoomId
+        ? advanceRouteChain(incomingRouteChain, actorRoomId, updatedTargetId)
+        : undefined;
+    const actorRoom = actorRoomId ? kernel.getRoom(actorRoomId) : null;
+    const actorPersonaName =
+      actorRoom?.personas.find((p) => p.id === actorRoom.activePersonaId)?.name ||
+      actorRoom?.personas[0]?.name ||
+      actorRoom?.name;
     const task = kernel.updateScheduledTask(taskId, {
       title: typeof params.title === "string" ? params.title : undefined,
       mode:
@@ -263,6 +333,19 @@ export function executeTedcubScheduleTool(
         typeof params.maxRuns === "number" && Number.isFinite(params.maxRuns)
           ? params.maxRuns
           : undefined,
+      ...(updatedTargetId
+        ? isUpdatedFixedRoute && actorRoomId
+          ? {
+              fixedRoute: true,
+              fromRoomId: actorRoomId,
+              fromPersonaName: actorPersonaName,
+              routeChain: updatedRoute?.routeChain,
+              routeHop: updatedRoute?.routeHop,
+            }
+          : {
+              fixedRoute: false,
+            }
+        : {}),
     });
     return { ok: true, text: `已更新定时任务：\n${formatTaskLine(task)}`, data: { task } };
   }

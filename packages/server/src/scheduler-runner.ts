@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import {
+  canWake,
   recordDispatchReceipt,
   resourceGate as defaultResourceGate,
   type ChatSopEngine,
@@ -139,6 +140,11 @@ export function buildScheduledExecuteTriggerText(
   earlyWakeReason?: string,
 ): string {
   if (task.purpose !== "self_check") {
+    if (task.fixedRoute) {
+      const chainHint = task.routeChain?.length ? ` · 路由链：${task.routeChain.join(" -> ")}` : "";
+      const fromHint = task.fromPersonaName ? `（来自 ${task.fromPersonaName}）` : "";
+      return `[定时执行 · 固定路由移交${fromHint}${chainHint} · ${task.title}]\n${task.prompt}`;
+    }
     return `[定时执行 · ${task.title}]\n${task.prompt}`;
   }
   const meta = task.selfCheckMeta;
@@ -564,6 +570,30 @@ export class SchedulerRunner {
       return;
     }
 
+    if (task.fixedRoute && task.fromRoomId && task.fromRoomId !== task.roomId) {
+      const fixedRoutes = this.deps.engine.authManager.getPolicy().governance?.fixedRoutes ?? [];
+      const priorChain = Array.isArray(task.routeChain) && task.routeChain.length > 0
+        ? task.routeChain.slice(0, -1)
+        : [];
+      const wake = canWake(this.deps.kernel, task.fromRoomId, task.roomId, {
+        fixedRoutes,
+        routeChain: priorChain,
+      });
+      if (!wake.ok) {
+        this.deps.kernel.recordScheduledTaskRun(task.id, {
+          status: "error",
+          error: wake.reason || "固定路由校验未通过",
+          executedAtMs: Date.now(),
+          isManualRun: options.isManualRun,
+        });
+        this.inFlightTasks.delete(task.id);
+        if (this.started && !this.disposed) {
+          this.armNextTick();
+        }
+        return;
+      }
+    }
+
     const triggerText = buildScheduledExecuteTriggerText(task, Date.now(), options.earlyWakeReason);
     const activeModel = this.deps.engine.getActiveModelInfo().model;
     const run = this.deps.activeTurnHub.createRun(task.roomId, triggerText, undefined, activeModel, {
@@ -577,6 +607,17 @@ export class SchedulerRunner {
       }
     };
 
+    const userMessageMeta =
+      task.fixedRoute || (task.routeChain && task.routeChain.length > 0)
+        ? {
+            ...(task.fixedRoute ? { fixedRoute: true } : {}),
+            ...(task.fromRoomId ? { fromRoomId: task.fromRoomId } : {}),
+            ...(task.fromPersonaName ? { fromPersonaName: task.fromPersonaName } : {}),
+            ...(task.routeChain ? { routeChain: task.routeChain } : {}),
+            ...(typeof task.routeHop === "number" ? { routeHop: task.routeHop } : {}),
+          }
+        : undefined;
+
     try {
       const result = await this.deps.engine.sendMessage(
         task.roomId,
@@ -585,6 +626,7 @@ export class SchedulerRunner {
         {
           personaId: task.personaId,
           signal: run.abortController.signal,
+          ...(userMessageMeta ? { userMessageMeta } : {}),
         },
       );
       if (!isStillValid()) return;

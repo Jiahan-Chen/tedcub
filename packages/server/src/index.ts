@@ -4382,15 +4382,19 @@ app.put("/api/auth/policy", async (c) => {
   const body = (await c.req.json()) as Partial<HarnessAuthPolicy> & {
     applyPresetOnly?: PermissionProfilePreset;
   };
-  const policy = body.applyPresetOnly
-    ? engine.authManager.applyPreset(body.applyPresetOnly)
-    : engine.authManager.updatePolicy(body);
-  return c.json({
-    policy,
-    managers: buildManagersGovernanceSnapshot(),
-    pending: engine.authManager.listPending(),
-    audit: engine.authManager.getAuditLog(30),
-  });
+  try {
+    const policy = body.applyPresetOnly
+      ? engine.authManager.applyPreset(body.applyPresetOnly)
+      : engine.authManager.updatePolicy(body);
+    return c.json({
+      policy,
+      managers: buildManagersGovernanceSnapshot(),
+      pending: engine.authManager.listPending(),
+      audit: engine.authManager.getAuditLog(30),
+    });
+  } catch (err) {
+    return c.json({ error: (err as Error).message || "Invalid policy update" }, 400);
+  }
 });
 
 app.post("/api/auth/directories", async (c) => {

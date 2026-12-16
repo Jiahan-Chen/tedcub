@@ -5098,6 +5098,15 @@ export class SopKernel {
       nextRunAt: resolved.nextRunAt,
       lastRunAt: null,
       createdBy: input.createdBy === "ai" || purpose === "self_check" ? "ai" : "user",
+      ...(input.fixedRoute ? { fixedRoute: true } : {}),
+      ...(input.fromRoomId ? { fromRoomId: input.fromRoomId } : {}),
+      ...(input.fromPersonaName ? { fromPersonaName: input.fromPersonaName } : {}),
+      ...(Array.isArray(input.routeChain) && input.routeChain.length > 0
+        ? { routeChain: [...input.routeChain] }
+        : {}),
+      ...(typeof input.routeHop === "number" && Number.isFinite(input.routeHop)
+        ? { routeHop: input.routeHop }
+        : {}),
       createdAt: now,
       updatedAt: now,
     };
@@ -5217,6 +5226,7 @@ export class SopKernel {
           )
         : undefined;
 
+    const clearingFixedRoute = patch.fixedRoute === false;
     const updated: ScheduledTask = {
       ...existing,
       title: patch.title !== undefined ? patch.title.trim() || existing.title : existing.title,
@@ -5258,6 +5268,37 @@ export class SopKernel {
                 ? null
                 : existing.viewedAt,
       nextRunAt: nextStatus === "completed" ? null : nextRunAt,
+      fixedRoute: clearingFixedRoute
+        ? undefined
+        : patch.fixedRoute !== undefined
+          ? patch.fixedRoute
+          : existing.fixedRoute,
+      fromRoomId:
+        patch.fromRoomId !== undefined
+          ? patch.fromRoomId
+          : clearingFixedRoute
+            ? undefined
+            : existing.fromRoomId,
+      fromPersonaName:
+        patch.fromPersonaName !== undefined
+          ? patch.fromPersonaName
+          : clearingFixedRoute
+            ? undefined
+            : existing.fromPersonaName,
+      routeChain:
+        patch.routeChain !== undefined
+          ? [...patch.routeChain]
+          : clearingFixedRoute
+            ? undefined
+            : existing.routeChain
+              ? [...existing.routeChain]
+              : undefined,
+      routeHop:
+        patch.routeHop !== undefined
+          ? patch.routeHop
+          : clearingFixedRoute
+            ? undefined
+            : existing.routeHop,
       updatedAt: now,
     };
     this.storage.saveScheduledTask(updated);

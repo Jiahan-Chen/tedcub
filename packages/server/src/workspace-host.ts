@@ -107,5 +107,6 @@ export function createWorkspaceHost(deps: WorkspaceHostDeps): WorkspaceHost {
     dailyBudget: () => resolveDailyBudget(engine),
     createdEmployeeDefaultPreset: () =>
       engine.authManager.getPolicy().governance?.createdEmployeeDefaultPreset ?? "inherit",
+    fixedRoutes: () => engine.authManager.getPolicy().governance?.fixedRoutes ?? [],
   };
 }
