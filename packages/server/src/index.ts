@@ -2588,10 +2588,19 @@ app.post("/api/workflows/runs/:runId/longtasks", async (c) => {
     runId,
     stage,
     command,
+    args: Array.isArray(body.args) ? body.args.map((a) => String(a)) : undefined,
+    label: typeof body.label === "string" ? body.label : undefined,
     taskId: typeof body.taskId === "string" ? body.taskId : undefined,
     cwd: typeof body.cwd === "string" ? body.cwd : undefined,
     forceDetached: typeof body.forceDetached === "boolean" ? body.forceDetached : undefined,
   });
+  return c.json(res, res.statusCode as 200);
+});
+
+app.post("/api/workflows/runs/:runId/longtasks/:taskId/stop", async (c) => {
+  const runId = c.req.param("runId");
+  const taskId = c.req.param("taskId");
+  const res = await workflowRunner.stopSingleLongTask(runId, taskId);
   return c.json(res, res.statusCode as 200);
 });
 

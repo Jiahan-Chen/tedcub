@@ -10,6 +10,8 @@ import {
   buildCodexAppServerThreadParams,
   buildCodexAppServerTurnParams,
   buildCodexMcpConfigMap,
+  executeWorkflowTool,
+  listTedcubToolSurface,
   mapAuthPresetToClaudePermissionMode,
   mapAuthPresetToCodexAppServer,
   runClaudeAgentSdkTurn,
@@ -38,8 +40,14 @@ import {
   launchWorkflowLongTask,
   probeWorkflowLongTask,
 } from "./workflow-longtask.js";
+import {
+  buildDefaultWorkflowProfilesFile,
+  DEFAULT_STAGE_SKILLS,
+  normalizeProfilesFile,
+} from "./workflow-profiles.js";
 import { WorkflowRunner } from "./workflow-runner.js";
 import {
+  buildDefaultSkillSearchDirs,
   FRONTEND_GUARDRAIL_HEADER,
   WorkflowSkillError,
   injectStageSkillBlock,
@@ -767,5 +775,218 @@ test("Phase 2.5: Claude Agent SDK and Codex App-Server parameter mapping and tra
     else process.env.TEDCUB_CLAUDE_TRANSPORT = prevClaude;
     if (prevCodex === undefined) delete process.env.TEDCUB_CODEX_TRANSPORT;
     else process.env.TEDCUB_CODEX_TRANSPORT = prevCodex;
+  }
+});
+
+// =========================================================================
+// 6. Cutover Phase A: Built-in 11 hub-* skills + profile whitelist upgrade + long-task tool + Hub lessons convergence
+// =========================================================================
+
+test("Phase A.1: built-in 11 hub-* skills & 5-stage default available whitelists resolve cleanly with SHA-256 and preserve explicit empty skills", () => {
+  const defaults = buildDefaultWorkflowProfilesFile();
+  for (const profileKey of ["default", "local-only", "magpie-only"]) {
+    const profile = defaults.profiles[profileKey]!;
+    for (const stage of ["research", "frontend", "backend", "review", "summary"] as const) {
+      const sk = profile.stages[stage].skills as { available?: string[]; required?: string[] };
+      assert.deepEqual(sk.available, [...DEFAULT_STAGE_SKILLS[stage].available]);
+      assert.deepEqual(sk.required, []);
+    }
+  }
+
+  // Historical profiles without `skills` auto-upgrade; explicit `available: []` is preserved
+  const legacyRaw = structuredClone(defaults);
+  delete (legacyRaw.profiles.default.stages.research as { skills?: unknown }).skills;
+  legacyRaw.profiles.default.stages.frontend.skills = { available: [], required: [] };
+  const normalized = normalizeProfilesFile(legacyRaw);
+  assert.deepEqual(
+    (normalized.profiles.default.stages.research.skills as { available?: string[] }).available,
+    [...DEFAULT_STAGE_SKILLS.research.available],
+  );
+  assert.deepEqual(
+    (normalized.profiles.default.stages.frontend.skills as { available?: string[] }).available,
+    [],
+  );
+
+  // Real skill resolution on this host: all 5 stages of default profile resolve with SHA-256 & zero SKILL_NOT_FOUND
+  const resolved = resolveWorkflowStageSkills({
+    profile: defaults.profiles.default,
+    profileName: "default",
+    searchDirs: buildDefaultSkillSearchDirs(),
+  });
+  for (const stage of ["research", "frontend", "backend", "review", "summary"] as const) {
+    assert.equal(resolved.resolvedSkills[stage].available.length, DEFAULT_STAGE_SKILLS[stage].available.length);
+    for (const item of resolved.resolvedSkills[stage].available) {
+      assert.match(item.sha256, /^[0-9a-f]{64}$/);
+      assert.ok(fs.existsSync(item.path));
+    }
+  }
+});
+
+test("Phase A.2: tedcub_workflow exposes start_longtask / list_longtasks / stop_longtask with cwd boundary, stage scoping, and ownedByRun guard", async () => {
+  const dataDir = mkTempDir("tedcub-wfa-lt-data-");
+  const repoDir = initTempGitRepo();
+  const outsideDir = mkTempDir("tedcub-wfa-outside-");
+  const hubLessonsDir = mkTempDir("tedcub-wfa-lessons-");
+  const kernel = new SopKernel({
+    dataDir,
+    rolloverSoftTokenLimit: 200_000,
+    rolloverWindowTurns: 8,
+  });
+
+  async function waitFor<T>(fn: () => T | null | undefined, timeoutMs: number): Promise<T> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const val = fn();
+      if (val) return val;
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    throw new Error("Timed out waiting for condition");
+  }
+
+  try {
+    const projectRoom = kernel.createRoom({
+      name: "Phase A Project Bot",
+      kind: "direct",
+    });
+
+    let reviewCalls = 0;
+    const runner = new WorkflowRunner({
+      kernel,
+      dataDir,
+      hubLessonsDir,
+      getEnabledModes: () => new Set(["openai-compatible"]),
+      wakeProjectBotForGate: ({ runId, gate }) => {
+        void runner.answerGate({
+          runId,
+          gateId: gate.gateId,
+          choice: gate.recommendedChoice,
+          decidedBy: "project-bot",
+          reason: `按推荐动作 ${gate.recommendedChoice} 推进`,
+        });
+      },
+      executeTurn: async (req) => {
+        if (req.stage === "research") {
+          assert.ok(req.prompt.includes("start_longtask"));
+          return { ok: true, text: "Contract ready" };
+        }
+        if (req.stage === "backend" || req.stage === "frontend") {
+          assert.ok(req.prompt.includes("start_longtask"));
+          return { ok: true, text: `${req.stage} done` };
+        }
+        if (req.stage === "review") {
+          assert.ok(req.prompt.includes("start_longtask"));
+          reviewCalls += 1;
+          // Round 1 blocking -> Round 2 pass so retrospective extracts a real signal
+          if (reviewCalls === 1) {
+            return {
+              ok: true,
+              text:
+                '```json:workflow-review\n{"verdict":"CHANGES_REQUESTED","summary":"Fix input validation guard","contractCheck":"ok","requiredChecks":["npm test"],"findings":[{"severity":"P1","owner":"backend","location":"backend/api.ts:1","problem":"Missing payload schema validation causes uncaught runtime error on malformed requests","suggestion":"Validate incoming payload fields before processing and return HTTP 400 with error detail"}]}\n```',
+            };
+          }
+          return {
+            ok: true,
+            text:
+              '```json:workflow-review\n{"verdict":"PASS","summary":"Looks good","contractCheck":"ok","requiredChecks":["npm test"],"findings":[]}\n```',
+          };
+        }
+        return { ok: true, text: "Summary complete." };
+      },
+    });
+
+    const run = await runner.startRun({
+      projectRoomId: projectRoom.id,
+      projectRoot: repoDir,
+      task: "Phase A tool & retrospective verification",
+      profile: "magpie-only",
+      useWorktree: false,
+      gateMode: "bot-auto",
+    });
+
+    const finished = await waitFor(
+      () => {
+        const cur = runner.getRun(run.runId);
+        return cur && cur.status === "awaiting_final_review" ? cur : null;
+      },
+      4_000,
+    ).catch((err) => {
+      const cur = runner.getRun(run.runId);
+      throw new Error(
+        `${(err as Error).message}; status=${cur?.status} round=${cur?.currentRound} stage=${cur?.currentStage} gate=${JSON.stringify(cur?.activeGate)} stages=${JSON.stringify(Object.fromEntries(Object.entries(cur?.stages || {}).map(([k, v]) => [k, v.status])))}`,
+      );
+    });
+
+    // Hub lessons convergence wrote <hubLessonsDir>/pending/<runId>.md
+    const hubLessonFile = path.join(hubLessonsDir, "pending", `${finished.runId}.md`);
+    assert.equal(finished.retrospective?.status, "written");
+    assert.ok(fs.existsSync(hubLessonFile), `Expected Hub lesson file at ${hubLessonFile}`);
+
+    // Stage sub-room sees tedcub_workflow in tool surface (and review sub-room sees both)
+    const host = runner.createToolHost();
+    const backendSubRoomId = finished.stages.backend.activeSubRoomId!;
+    const reviewSubRoomId = finished.stages.review.activeSubRoomId!;
+    const backendTools = listTedcubToolSurface(kernel, { defaultRoomId: backendSubRoomId, workflowHost: host });
+    const reviewTools = listTedcubToolSurface(kernel, { defaultRoomId: reviewSubRoomId, workflowHost: host });
+    assert.ok(backendTools.some((t) => t.name === "tedcub_workflow"));
+    assert.ok(reviewTools.some((t) => t.name === "tedcub_workflow"));
+    assert.ok(reviewTools.some((t) => t.name === "tedcub_workflow_submit_review"));
+
+    // Stage sub-room cannot start nested runs or stop parent run
+    const deniedStart = await executeWorkflowTool(
+      kernel,
+      backendSubRoomId,
+      { action: "start", projectRoot: repoDir, task: "nested" },
+      host,
+    );
+    assert.equal(deniedStart.ok, false);
+
+    // Outside cwd rejected with 403
+    const outsideRes = await executeWorkflowTool(
+      kernel,
+      backendSubRoomId,
+      { action: "start_longtask", command: "echo hi", cwd: outsideDir },
+      host,
+    );
+    assert.equal(outsideRes.ok, false);
+    assert.match(outsideRes.text, /边界之外/);
+
+    // Valid start_longtask auto-binds runId & stage from backend sub-room
+    const started = await executeWorkflowTool(
+      kernel,
+      backendSubRoomId,
+      { action: "start_longtask", command: "sleep", args: ["15"], label: "smoke-sleep" },
+      host,
+    );
+    assert.equal(started.ok, true, started.text);
+
+    const listed = await executeWorkflowTool(
+      kernel,
+      backendSubRoomId,
+      { action: "list_longtasks" },
+      host,
+    );
+    assert.equal(listed.ok, true);
+    assert.match(listed.text, /smoke-sleep/);
+
+    const latestRun = runner.getRun(finished.runId)!;
+    assert.equal(latestRun.longTasks?.length, 1);
+    const taskId = latestRun.longTasks![0]!.taskId;
+
+    // stop_longtask terminates owned task
+    const stopped = await executeWorkflowTool(
+      kernel,
+      backendSubRoomId,
+      { action: "stop_longtask", taskId },
+      host,
+    );
+    assert.equal(stopped.ok, true, stopped.text);
+    const afterStop = runner.getRun(finished.runId)!;
+    assert.equal(afterStop.longTasks?.[0]?.status, "stopped");
+  } finally {
+    kernel.dispose();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(outsideDir, { recursive: true, force: true });
+    fs.rmSync(hubLessonsDir, { recursive: true, force: true });
   }
 });

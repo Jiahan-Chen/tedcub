@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   type RoomAuthState,
@@ -45,6 +47,7 @@ import {
   cleanupOwnedLongTasks,
   launchWorkflowLongTask,
   probeWorkflowLongTask,
+  stopSingleOwnedLongTask,
 } from "./workflow-longtask.js";
 import {
   formatResolvedSkillsAudit,
@@ -107,6 +110,8 @@ export interface WorkflowRunnerDeps {
   worktreeBaseDir?: string;
   /** Optional Tedcub repo root for resolving built-in skills (`<tedcubRoot>/skills`). */
   tedcubRoot?: string;
+  /** Optional override for Hub lessons convergence root (default: `TEDCUB_HUB_LESSONS_DIR` or `~/文档/Tedcub/lessons`; `null` disables). */
+  hubLessonsDir?: string | null;
   /** Optional override for skill search roots (primarily for unit tests). */
   skillSearchDirs?: SkillSearchDir[];
   /** Optional custom turn executor (used in unit/sandbox tests; defaults to `engine.sendMessage`). */
@@ -160,6 +165,31 @@ const STAGE_LABEL_ZH: Record<WorkflowStageId, string> = {
   review: "审阅",
   summary: "总结",
 };
+
+export function resolveDefaultHubLessonsDir(env: NodeJS.ProcessEnv = process.env): string {
+  const fromEnv = (env.TEDCUB_HUB_LESSONS_DIR || "").trim();
+  if (fromEnv) return path.resolve(fromEnv);
+  return path.join(os.homedir(), "文档", "Tedcub", "lessons");
+}
+
+function shellQuoteArg(arg: string): string {
+  return `'${String(arg).replace(/'/g, `'\\''`)}'`;
+}
+
+function isPathInsideBase(targetPath: string, basePath: string): boolean {
+  try {
+    const realBase = fs.realpathSync(basePath);
+    const realTarget = fs.realpathSync(targetPath);
+    const rel = path.relative(realBase, realTarget);
+    return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  } catch {
+    return false;
+  }
+}
+
+function longTaskBriefHint(runId: string, stage: WorkflowStageId): string {
+  return `长任务隔离提示：预计超过 2 分钟的构建、测试、训练或压测任务，请优先调用 \`tedcub_workflow(action="start_longtask", runId="${runId}", stage="${stage}", command="...")\` 走 systemd --user 隔离并登记进 run 账本（可用 \`list_longtasks\` / \`stop_longtask\` 查询与停止自建任务），避免阻塞或遗留孤儿进程。`;
+}
 
 const STAGE_ROLE_ZH: Record<WorkflowStageId, string> = {
   research: "只读调研与接口契约设计",
@@ -1150,6 +1180,13 @@ export class WorkflowRunner {
   }
 
   private openGate(run: WorkflowRunState, gate: WorkflowGateState): void {
+    // Release the current loop's execution lock before notifying subscribers or waking the bot,
+    // so an immediate `answerGate` call never races with the exiting `runPipeline` `.finally()`.
+    const curCtx = this.execContexts.get(run.runId);
+    if (curCtx) {
+      curCtx.running = false;
+      this.execContexts.delete(run.runId);
+    }
     run.status = "waiting_gate";
     run.activeGate = gate;
     this.persistRun(run);
@@ -1171,19 +1208,20 @@ export class WorkflowRunner {
     );
 
     if (!gate.humanOnly && this.deps.wakeProjectBotForGate) {
-      const prompt = [
-        `[工作流关口唤醒] runId=${run.runId} gateId=${gate.gateId} round=${gate.round}`,
-        `原因：${gate.reason}`,
-        `审阅摘要：${gate.summary}`,
-        `推荐动作：${gate.recommendedChoice}；可选动作：${gate.allowedChoices.join(", ")}`,
-        `请调用 tedcub_workflow(action="answer_gate", runId="${run.runId}", gateId="${gate.gateId}", choice=..., reason=...) 做出决策。`,
-      ].join("\n");
-      this.deps.wakeProjectBotForGate({
+      const wakeFn = this.deps.wakeProjectBotForGate;
+      const wakePayload = {
         projectRoomId: run.projectRoomId,
         runId: run.runId,
         gate: structuredClone(gate),
-        prompt,
-      });
+        prompt: [
+          `[工作流关口唤醒] runId=${run.runId} gateId=${gate.gateId} round=${gate.round}`,
+          `原因：${gate.reason}`,
+          `审阅摘要：${gate.summary}`,
+          `推荐动作：${gate.recommendedChoice}；可选动作：${gate.allowedChoices.join(", ")}`,
+          `请调用 tedcub_workflow(action="answer_gate", runId="${run.runId}", gateId="${gate.gateId}", choice=..., reason=...) 做出决策。`,
+        ].join("\n"),
+      };
+      queueMicrotask(() => wakeFn(wakePayload));
     }
   }
 
@@ -1204,6 +1242,7 @@ export class WorkflowRunner {
       `任务目标：${run.task}`,
       run.constraints ? `附加约束：${run.constraints}` : "",
       `请摸排现有代码结构并输出清晰的前后端接口契约、改动文件清单与验证命令（只读，不要修改任何代码）。`,
+      longTaskBriefHint(run.runId, "research"),
     ]
       .filter(Boolean)
       .join("\n\n");
@@ -1231,6 +1270,7 @@ export class WorkflowRunner {
         findingsBlock ? `需要修复的审阅问题：\n${findingsBlock}` : "",
         repairContext.instruction ? `定向指示：\n${repairContext.instruction}` : "",
         `请在原工作区完成最小修复并复跑对应测试/构建，汇报修改文件与真实测试输出。`,
+        longTaskBriefHint(run.runId, role),
       ]
         .filter(Boolean)
         .join("\n\n");
@@ -1242,6 +1282,7 @@ export class WorkflowRunner {
       run.constraints ? `附加约束：${run.constraints}` : "",
       `前期调研与接口契约（v${run.stages.research.contractVersion || 1}）：\n${researchText}`,
       `请完成本端实现与针对性测试，汇报改动文件与真实测试结果。`,
+      longTaskBriefHint(run.runId, role),
     ]
       .filter(Boolean)
       .join("\n\n");
@@ -1274,6 +1315,7 @@ export class WorkflowRunner {
 
     parts.push(
       `请严格只读核查代码、契约与测试，完成后必须调用 \`tedcub_workflow_submit_review\` 提交结构化审阅结论（或若未挂载工具则在回复末段输出一个合法的 \`\`\`json:workflow-review 代码块）。字段要求：verdict ("PASS"|"PASS_WITH_NOTES"|"CHANGES_REQUESTED")、summary、contractCheck、findings[]（每项含 severity/owner/location/problem/suggestion）、requiredChecks[]。`,
+      longTaskBriefHint(run.runId, "review"),
     );
 
     return parts.join("\n\n");
@@ -1766,6 +1808,7 @@ export class WorkflowRunner {
 
       // Phase 2 read-only retrospective: extract high-signal lessons draft (degrades gracefully, NEVER blocks).
       const runDir = path.dirname(this.store.getRunFilePath(run.projectSlug, run.runId));
+      const extraLessonsDirs = this.resolveExtraLessonsDirs();
       run.retrospective = runWorkflowRetrospective({
         runId: run.runId,
         projectRoot: run.projectRoot,
@@ -1775,6 +1818,7 @@ export class WorkflowRunner {
         gateDecisions: run.gateDecisions,
         stages: run.stages,
         summaryText: summaryRes.text,
+        extraLessonsDirs,
       });
 
       this.persistRun(run);
@@ -2242,11 +2286,54 @@ export class WorkflowRunner {
     };
   }
 
+  private resolveExtraLessonsDirs(): string[] {
+    if (this.deps.hubLessonsDir === null) return [];
+    if (typeof this.deps.hubLessonsDir === "string") {
+      const trimmed = this.deps.hubLessonsDir.trim();
+      return trimmed ? [path.resolve(trimmed)] : [];
+    }
+    // Default to Hub lessons directory for real runs; avoid polluting user's Hub during mock unit tests.
+    if (this.deps.executeTurn) return [];
+    return [resolveDefaultHubLessonsDir()];
+  }
+
+  private validateLongTaskCwd(
+    run: WorkflowRunState,
+    stage: WorkflowStageId,
+    requestedCwd?: string,
+  ): { ok: true; cwd: string } | { ok: false; statusCode: number; message: string } {
+    const candidate = requestedCwd ? path.resolve(requestedCwd) : this.resolveStageCwd(run, stage);
+    if (!fs.existsSync(candidate) || !fs.statSync(candidate).isDirectory()) {
+      return {
+        ok: false,
+        statusCode: 400,
+        message: `受管长任务工作目录不存在或不是目录：${candidate}`,
+      };
+    }
+    const allowedRoots = [
+      run.projectRoot,
+      run.worktrees.backend?.path,
+      run.worktrees.frontend?.path,
+    ].filter((p): p is string => Boolean(p && fs.existsSync(p)));
+
+    const allowed = allowedRoots.some((root) => isPathInsideBase(candidate, root));
+    if (!allowed) {
+      return {
+        ok: false,
+        statusCode: 403,
+        message: `拒绝在当前 run 边界之外启动长任务：${candidate}（仅允许位于当前 run 的 worktreePath 或 projectRoot 内）。`,
+      };
+    }
+    return { ok: true, cwd: fs.realpathSync(candidate) };
+  }
+
   /** Phase 2: Launches an isolated workflow long task (`systemd-run --user` when available, else detached). */
   async launchLongTask(input: {
     runId: string;
     stage: WorkflowStageId;
     command: string;
+    args?: string[];
+    label?: string;
     taskId?: string;
     cwd?: string;
     forceDetached?: boolean;
@@ -2255,18 +2342,32 @@ export class WorkflowRunner {
     if (!run) {
       return { ok: false, statusCode: 404, message: `未找到工作流 run：${input.runId}` };
     }
-    const cmd = input.command.trim();
-    if (!cmd) {
+    const baseCmd = input.command.trim();
+    if (!baseCmd) {
       return { ok: false, statusCode: 400, message: "command 不能为空。" };
     }
-    const cwd = input.cwd ? path.resolve(input.cwd) : this.resolveStageCwd(run, input.stage);
+    const cmd =
+      Array.isArray(input.args) && input.args.length > 0
+        ? `${baseCmd} ${input.args.map(shellQuoteArg).join(" ")}`
+        : baseCmd;
+
+    const cwdCheck = this.validateLongTaskCwd(run, input.stage, input.cwd);
+    if (!cwdCheck.ok) {
+      return { ok: false, statusCode: cwdCheck.statusCode, message: cwdCheck.message };
+    }
+
+    const derivedTaskId =
+      input.taskId ||
+      (input.label
+        ? `lt-${input.stage}-${input.label.trim().slice(0, 24)}-${Date.now().toString(36)}`
+        : undefined);
     const runDir = path.dirname(this.store.getRunFilePath(run.projectSlug, run.runId));
     const task = await launchWorkflowLongTask({
       runId: run.runId,
       stage: input.stage,
-      taskId: input.taskId,
+      taskId: derivedTaskId,
       command: cmd,
-      cwd,
+      cwd: cwdCheck.cwd,
       runDir,
       forceDetached: input.forceDetached,
     });
@@ -2275,8 +2376,31 @@ export class WorkflowRunner {
     return {
       ok: true,
       statusCode: 201,
-      message: `已在隔离环境（${task.launchMode}${task.unitName ? ` / ${task.unitName}` : ""}）启动长任务 ${task.taskId}。`,
+      message: `已在隔离环境（${task.launchMode}${task.unitName ? ` / ${task.unitName}` : ""}）启动长任务 ${task.taskId}（cwd=${task.cwd}，log=${task.logPath}）。`,
       task: structuredClone(task),
+      run: structuredClone(run),
+    };
+  }
+
+  /** Phase 2: Stops a single owned long task registered under a run (`ownedByRun === true` only). */
+  async stopSingleLongTask(
+    runId: string,
+    taskId: string,
+  ): Promise<{ ok: boolean; statusCode: number; message: string; task?: WorkflowLongTaskRecord; run?: WorkflowRunState }> {
+    const run = this.runs.get(runId);
+    if (!run) {
+      return { ok: false, statusCode: 404, message: `未找到工作流 run：${runId}` };
+    }
+    const res = await stopSingleOwnedLongTask(run.longTasks || [], taskId);
+    if (res.ok) {
+      run.longTasks = res.tasks;
+      this.persistRun(run);
+    }
+    return {
+      ok: res.ok,
+      statusCode: res.statusCode,
+      message: res.message,
+      task: res.task ? structuredClone(res.task) : undefined,
       run: structuredClone(run),
     };
   }
@@ -2580,6 +2704,37 @@ export class WorkflowRunner {
       stopRun: async (runId, reason) => {
         const res = await this.stopRun(runId, reason);
         return { ok: res.ok, message: res.message };
+      },
+      startLongTask: async (req) => {
+        const res = await this.launchLongTask({
+          runId: req.runId,
+          stage: req.stage,
+          command: req.command,
+          args: req.args,
+          cwd: req.cwd,
+          label: req.label,
+        });
+        return { ok: res.ok, statusCode: res.statusCode, message: res.message, task: res.task };
+      },
+      listLongTasks: async (runId) => {
+        const res = await this.probeRunLongTasks(runId);
+        if (!res.ok) {
+          return { ok: false, statusCode: res.statusCode, summary: `未找到工作流 run：${runId}`, tasks: [] };
+        }
+        if (res.tasks.length === 0) {
+          return { ok: true, statusCode: 200, summary: `工作流 ${runId} 当前无登记的受管长任务。`, tasks: [] };
+        }
+        const summary = res.tasks
+          .map(
+            (t) =>
+              `- ${t.taskId} [${t.status}] stage=${t.stage} mode=${t.launchMode}${t.unitName ? ` unit=${t.unitName}` : ""} pid=${t.pid ?? "-"} exit=${t.exitCode ?? "-"} owned=${t.ownedByRun} log=${t.logPath}${t.summary ? ` (${t.summary})` : ""}`,
+          )
+          .join("\n");
+        return { ok: true, statusCode: 200, summary, tasks: res.tasks };
+      },
+      stopLongTask: async ({ runId, taskId }) => {
+        const res = await this.stopSingleLongTask(runId, taskId);
+        return { ok: res.ok, statusCode: res.statusCode, message: res.message };
       },
       submitReview: async ({ roomId, payload }) => {
         return await this.submitStructuredReview(roomId, payload);

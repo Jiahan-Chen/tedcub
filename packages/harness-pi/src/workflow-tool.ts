@@ -43,6 +43,19 @@ export interface WorkflowToolHost {
     reason?: string;
   }): Promise<{ ok: boolean; statusCode?: number; message: string }>;
   stopRun(runId: string, reason?: string): Promise<{ ok: boolean; message: string }>;
+  startLongTask(req: {
+    runId: string;
+    stage: WorkflowStageId;
+    command: string;
+    args?: string[];
+    cwd?: string;
+    label?: string;
+  }): Promise<{ ok: boolean; statusCode?: number; message: string; task?: unknown }>;
+  listLongTasks(runId: string): Promise<{ ok: boolean; statusCode?: number; summary: string; tasks?: unknown[] }>;
+  stopLongTask(req: {
+    runId: string;
+    taskId: string;
+  }): Promise<{ ok: boolean; statusCode?: number; message: string }>;
   submitReview(req: {
     roomId: string;
     payload: Record<string, unknown>;
@@ -52,16 +65,55 @@ export interface WorkflowToolHost {
 export const TEDCUB_WORKFLOW_TOOL: McpToolDefinition = {
   name: "tedcub_workflow",
   description:
-    "管理 Tedcub 原生 5 阶段研发工作流（调研 -> 前后端并行 worktree -> 独立审阅 ⇄ 返修 -> 提交前总审）。支持 action=start 启动新草案 run、status 查单 run 详情、list 列出当前项目母房的 runs、answer_gate 答复当前关口（工具层强制标注 decidedBy=project-bot，无法绕过人类关口）、stop 停止运行并保留全部子房与 worktree 现场。",
+    "管理 Tedcub 原生 5 阶段研发工作流（调研 -> 前后端并行 worktree -> 独立审阅 ⇄ 返修 -> 提交前总审）。项目母房支持 action=start/status/list/answer_gate/stop 以及 start_longtask/list_longtasks/stop_longtask；阶段子房支持 start_longtask/list_longtasks/stop_longtask/status（预计超过 2 分钟的构建、测试或压测任务优先用 start_longtask 走 systemd --user 隔离并登记进 run 账本）。",
   inputSchema: {
     type: "object",
     properties: {
       action: {
         type: "string",
-        enum: ["start", "status", "list", "answer_gate", "stop"],
+        enum: [
+          "start",
+          "status",
+          "list",
+          "answer_gate",
+          "stop",
+          "start_longtask",
+          "list_longtasks",
+          "stop_longtask",
+        ],
         description: "操作类型",
       },
-      runId: { type: "string", description: "工作流 runId（status / answer_gate / stop 必填）" },
+      runId: {
+        type: "string",
+        description:
+          "工作流 runId（status / answer_gate / stop / start_longtask / list_longtasks / stop_longtask 必填；在阶段子房调用时可省略，默认取当前 runId）",
+      },
+      stage: {
+        type: "string",
+        enum: ["research", "backend", "frontend", "review", "summary"],
+        description: "所属阶段（start_longtask 使用；在阶段子房调用时可省略，默认取当前阶段）",
+      },
+      command: {
+        type: "string",
+        description: "受管长任务命令（start_longtask 必填）",
+      },
+      args: {
+        type: "array",
+        items: { type: "string" },
+        description: "受管长任务可选参数数组，将安全转义后拼接至 command",
+      },
+      cwd: {
+        type: "string",
+        description: "受管长任务工作目录（start_longtask 可选，必须落在当前 run 的 worktreePath 或 projectRoot 内）",
+      },
+      label: {
+        type: "string",
+        description: "受管长任务短标签（start_longtask 可选，用于生成可读 taskId）",
+      },
+      taskId: {
+        type: "string",
+        description: "受管长任务 ID（stop_longtask 必填）",
+      },
       projectRoot: { type: "string", description: "目标项目物理目录绝对路径（start 必填）" },
       task: { type: "string", description: "本次研发任务描述（start 必填）" },
       constraints: { type: "string", description: "额外约束与验收要求（start 可选）" },
@@ -156,6 +208,14 @@ export const TEDCUB_WORKFLOW_SUBMIT_REVIEW_TOOL: McpToolDefinition = {
   },
 };
 
+const VALID_STAGES = new Set<WorkflowStageId>(["research", "backend", "frontend", "review", "summary"]);
+const STAGE_ROOM_ALLOWED_ACTIONS = new Set([
+  "status",
+  "start_longtask",
+  "list_longtasks",
+  "stop_longtask",
+]);
+
 export async function executeWorkflowTool(
   kernel: SopKernel,
   roomId: string | undefined,
@@ -164,10 +224,30 @@ export async function executeWorkflowTool(
 ): Promise<{ ok: boolean; text: string }> {
   const action = String(args.action || "").trim();
   const callerRoom = roomId ? kernel.getRoom(roomId) : null;
+  const isStageSubRoom = callerRoom?.subRoomOrigin === "workflow";
+  const stageMeta = isStageSubRoom ? callerRoom?.workflowMeta : undefined;
   const projectRoomId =
-    callerRoom?.subRoomOrigin === "workflow" && callerRoom.workflowMeta?.projectRoomId
-      ? callerRoom.workflowMeta.projectRoomId
+    isStageSubRoom && stageMeta?.projectRoomId
+      ? stageMeta.projectRoomId
       : roomId || "";
+
+  if (isStageSubRoom) {
+    if (!STAGE_ROOM_ALLOWED_ACTIONS.has(action)) {
+      return {
+        ok: false,
+        text: `工作流阶段子房仅允许调用 status / start_longtask / list_longtasks / stop_longtask（禁止执行 ${action || "(空)"}）。`,
+      };
+    }
+    const requestedRunId = String(args.runId || "").trim();
+    if (requestedRunId && stageMeta?.runId && requestedRunId !== stageMeta.runId) {
+      return {
+        ok: false,
+        text: `阶段子房仅允许操作所属 run（${stageMeta.runId}），拒绝跨 run 访问 ${requestedRunId}。`,
+      };
+    }
+  }
+
+  const effectiveRunId = String(args.runId || stageMeta?.runId || "").trim();
 
   if (action === "list") {
     const res = host.listRuns(projectRoomId || undefined);
@@ -175,10 +255,50 @@ export async function executeWorkflowTool(
   }
 
   if (action === "status") {
-    const runId = String(args.runId || "").trim();
-    if (!runId) return { ok: false, text: "缺少必填参数 runId。" };
-    const res = host.getRunStatus(runId);
+    if (!effectiveRunId) return { ok: false, text: "缺少必填参数 runId。" };
+    const res = host.getRunStatus(effectiveRunId);
     return { ok: res.ok, text: res.summary };
+  }
+
+  if (action === "start_longtask") {
+    if (!effectiveRunId) return { ok: false, text: "start_longtask 必须提供 runId。" };
+    const rawStage = String(args.stage || stageMeta?.stage || "").trim() as WorkflowStageId;
+    if (!VALID_STAGES.has(rawStage)) {
+      return {
+        ok: false,
+        text: "start_longtask 必须提供有效 stage（research / backend / frontend / review / summary）。",
+      };
+    }
+    const command = String(args.command || "").trim();
+    if (!command) {
+      return { ok: false, text: "start_longtask 必须提供非空 command。" };
+    }
+    const cmdArgs = Array.isArray(args.args)
+      ? args.args.map((a) => String(a))
+      : undefined;
+    const res = await host.startLongTask({
+      runId: effectiveRunId,
+      stage: rawStage,
+      command,
+      args: cmdArgs,
+      cwd: typeof args.cwd === "string" && args.cwd.trim() ? args.cwd.trim() : undefined,
+      label: typeof args.label === "string" && args.label.trim() ? args.label.trim() : undefined,
+    });
+    return { ok: res.ok, text: res.message };
+  }
+
+  if (action === "list_longtasks") {
+    if (!effectiveRunId) return { ok: false, text: "list_longtasks 必须提供 runId。" };
+    const res = await host.listLongTasks(effectiveRunId);
+    return { ok: res.ok, text: res.summary };
+  }
+
+  if (action === "stop_longtask") {
+    if (!effectiveRunId) return { ok: false, text: "stop_longtask 必须提供 runId。" };
+    const taskId = String(args.taskId || "").trim();
+    if (!taskId) return { ok: false, text: "stop_longtask 必须提供 taskId。" };
+    const res = await host.stopLongTask({ runId: effectiveRunId, taskId });
+    return { ok: res.ok, text: res.message };
   }
 
   if (action === "start") {

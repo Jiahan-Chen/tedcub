@@ -483,3 +483,67 @@ export async function cleanupOwnedLongTasks(
     warnings,
   };
 }
+
+/**
+ * Stops a single local long task by `taskId` ONLY if `ownedByRun === true`.
+ * External tasks (`ownedByRun === false`) are rejected with 403 and never touched.
+ */
+export async function stopSingleOwnedLongTask(
+  tasks: WorkflowLongTaskRecord[],
+  taskId: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{
+  ok: boolean;
+  statusCode: number;
+  message: string;
+  tasks: WorkflowLongTaskRecord[];
+  task?: WorkflowLongTaskRecord;
+  warnings: string[];
+}> {
+  const idx = tasks.findIndex((t) => t.taskId === taskId);
+  if (idx < 0) {
+    return {
+      ok: false,
+      statusCode: 404,
+      message: `未找到长任务：${taskId}`,
+      tasks: tasks.map((t) => ({ ...t })),
+      warnings: [],
+    };
+  }
+  const target = tasks[idx]!;
+  if (!target.ownedByRun) {
+    return {
+      ok: false,
+      statusCode: 403,
+      message: `拒绝停止外部非本 run 自建进程（taskId=${taskId}, ownedByRun=false）。`,
+      tasks: tasks.map((t) => ({ ...t })),
+      task: { ...target },
+      warnings: [],
+    };
+  }
+  if (target.status !== "running") {
+    return {
+      ok: true,
+      statusCode: 200,
+      message: `长任务 ${taskId} 当前已为 ${target.status} 状态，无需重复停止。`,
+      tasks: tasks.map((t) => ({ ...t })),
+      task: { ...target },
+      warnings: [],
+    };
+  }
+
+  const singleResult = await cleanupOwnedLongTasks([target], env);
+  const stoppedTask = singleResult.tasks[0]!;
+  const nextTasks = tasks.map((t, i) => (i === idx ? stoppedTask : { ...t }));
+  return {
+    ok: true,
+    statusCode: 200,
+    message:
+      singleResult.warnings.length > 0
+        ? `已停止长任务 ${taskId}（告警：${singleResult.warnings.join("；")}）。`
+        : `已停止本 run 自建长任务 ${taskId}（${stoppedTask.launchMode}${stoppedTask.unitName ? ` / ${stoppedTask.unitName}` : ""}）。`,
+    tasks: nextTasks,
+    task: stoppedTask,
+    warnings: singleResult.warnings,
+  };
+}

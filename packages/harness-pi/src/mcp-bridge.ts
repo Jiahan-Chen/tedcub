@@ -1000,8 +1000,8 @@ export function listTedcubToolSurface(
     isWorkflowStageRoom && callerRoom?.workflowMeta?.stage === "review";
   if (context?.workflowHost) {
     if (isWorkflowReviewRoom) {
-      withManager.push(TEDCUB_WORKFLOW_SUBMIT_REVIEW_TOOL);
-    } else if (!isWorkflowStageRoom) {
+      withManager.push(TEDCUB_WORKFLOW_SUBMIT_REVIEW_TOOL, TEDCUB_WORKFLOW_TOOL);
+    } else {
       withManager.push(TEDCUB_WORKFLOW_TOOL);
     }
   }

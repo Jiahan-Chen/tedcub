@@ -27,6 +27,62 @@ export const DEFAULT_CONCURRENCY_LIMITS: Record<string, number> = {
   "openai-compatible": 4,
 };
 
+export const DEFAULT_STAGE_SKILLS: Record<
+  WorkflowStageId,
+  { available: readonly string[]; required: readonly string[] }
+> = {
+  research: {
+    available: [
+      "hub-contract-design",
+      "hub-data-migration-audit",
+      "deep-research",
+      "reverse-engineer-anything",
+      "nsfc-literature",
+    ],
+    required: [],
+  },
+  frontend: {
+    available: [
+      "hub-frontend-incremental",
+      "hub-frontend-states-a11y",
+      "hub-data-viz-ui",
+      "cua-driver",
+    ],
+    required: [],
+  },
+  backend: {
+    available: [
+      "hub-systematic-debugging",
+      "hub-backend-reliability",
+      "hub-test-verification",
+      "hub-security-boundaries",
+      "reverse-engineer-anything",
+    ],
+    required: [],
+  },
+  review: {
+    available: [
+      "review-agent",
+      "hub-review-user-journey",
+      "hub-security-boundaries",
+      "cua-driver",
+    ],
+    required: [],
+  },
+  summary: {
+    available: ["natural-writing", "hub-release-checklist", "stop-slop"],
+    required: [],
+  },
+};
+
+function cloneDefaultStageSkills(stage: WorkflowStageId): { available: string[]; required: string[] } {
+  const def = DEFAULT_STAGE_SKILLS[stage];
+  return {
+    available: [...def.available],
+    required: [...def.required],
+  };
+}
+
 export function buildDefaultWorkflowProfilesFile(): WorkflowProfilesFile {
   return {
     schemaVersion: 1,
@@ -44,6 +100,7 @@ export function buildDefaultWorkflowProfilesFile(): WorkflowProfilesFile {
             ],
             sameModelRetries: 0,
             authPreset: "readonly",
+            skills: cloneDefaultStageSkills("research"),
           },
           frontend: {
             primary: { mode: "claude-cli", model: "claude-opus-5-5", effort: "high" },
@@ -53,6 +110,7 @@ export function buildDefaultWorkflowProfilesFile(): WorkflowProfilesFile {
             ],
             sameModelRetries: 1,
             authPreset: "workspace",
+            skills: cloneDefaultStageSkills("frontend"),
           },
           backend: {
             primary: { mode: "codex-cli", model: "gpt-6.2-sol", effort: "high" },
@@ -62,6 +120,7 @@ export function buildDefaultWorkflowProfilesFile(): WorkflowProfilesFile {
             ],
             sameModelRetries: 0,
             authPreset: "workspace",
+            skills: cloneDefaultStageSkills("backend"),
           },
           review: {
             primary: { mode: "codex-cli", model: "gpt-6.3-astra", effort: "high" },
@@ -71,6 +130,7 @@ export function buildDefaultWorkflowProfilesFile(): WorkflowProfilesFile {
             ],
             sameModelRetries: 0,
             authPreset: "readonly",
+            skills: cloneDefaultStageSkills("review"),
           },
           summary: {
             primary: { mode: "claude-cli", model: "claude-opus-5-5", effort: "high" },
@@ -80,6 +140,7 @@ export function buildDefaultWorkflowProfilesFile(): WorkflowProfilesFile {
             ],
             sameModelRetries: 0,
             authPreset: "readonly",
+            skills: cloneDefaultStageSkills("summary"),
           },
         },
       },
@@ -91,30 +152,35 @@ export function buildDefaultWorkflowProfilesFile(): WorkflowProfilesFile {
             fallbacks: [],
             sameModelRetries: 0,
             authPreset: "readonly",
+            skills: cloneDefaultStageSkills("research"),
           },
           frontend: {
             primary: { mode: "openai-compatible", model: "local-model/local-current", baseUrl: MAGPIE_DEFAULT_BASE_URL },
             fallbacks: [],
             sameModelRetries: 1,
             authPreset: "workspace",
+            skills: cloneDefaultStageSkills("frontend"),
           },
           backend: {
             primary: { mode: "openai-compatible", model: "local-model/local-current", baseUrl: MAGPIE_DEFAULT_BASE_URL },
             fallbacks: [],
             sameModelRetries: 0,
             authPreset: "workspace",
+            skills: cloneDefaultStageSkills("backend"),
           },
           review: {
             primary: { mode: "openai-compatible", model: "local-model/local-current", baseUrl: MAGPIE_DEFAULT_BASE_URL },
             fallbacks: [],
             sameModelRetries: 0,
             authPreset: "readonly",
+            skills: cloneDefaultStageSkills("review"),
           },
           summary: {
             primary: { mode: "openai-compatible", model: "local-model/local-current", baseUrl: MAGPIE_DEFAULT_BASE_URL },
             fallbacks: [],
             sameModelRetries: 0,
             authPreset: "readonly",
+            skills: cloneDefaultStageSkills("summary"),
           },
         },
       },
@@ -126,30 +192,35 @@ export function buildDefaultWorkflowProfilesFile(): WorkflowProfilesFile {
             fallbacks: [{ mode: "openai-compatible", model: "xiaomi/mimo-v2.6-pro", baseUrl: MAGPIE_DEFAULT_BASE_URL }],
             sameModelRetries: 0,
             authPreset: "readonly",
+            skills: cloneDefaultStageSkills("research"),
           },
           frontend: {
             primary: { mode: "openai-compatible", model: "xiaomi/mimo-v2.6-pro", baseUrl: MAGPIE_DEFAULT_BASE_URL },
             fallbacks: [{ mode: "openai-compatible", model: "deepseek/deepseek-flash", baseUrl: MAGPIE_DEFAULT_BASE_URL }],
             sameModelRetries: 1,
             authPreset: "workspace",
+            skills: cloneDefaultStageSkills("frontend"),
           },
           backend: {
             primary: { mode: "openai-compatible", model: "xiaomi/mimo-v2.6-pro", baseUrl: MAGPIE_DEFAULT_BASE_URL },
             fallbacks: [{ mode: "openai-compatible", model: "deepseek/deepseek-flash", baseUrl: MAGPIE_DEFAULT_BASE_URL }],
             sameModelRetries: 0,
             authPreset: "workspace",
+            skills: cloneDefaultStageSkills("backend"),
           },
           review: {
             primary: { mode: "openai-compatible", model: "deepseek/deepseek-flash", baseUrl: MAGPIE_DEFAULT_BASE_URL },
             fallbacks: [{ mode: "openai-compatible", model: "xiaomi/mimo-v2.6-pro", baseUrl: MAGPIE_DEFAULT_BASE_URL }],
             sameModelRetries: 0,
             authPreset: "readonly",
+            skills: cloneDefaultStageSkills("review"),
           },
           summary: {
             primary: { mode: "openai-compatible", model: "local-model/local-current", baseUrl: MAGPIE_DEFAULT_BASE_URL },
             fallbacks: [{ mode: "openai-compatible", model: "deepseek/deepseek-flash", baseUrl: MAGPIE_DEFAULT_BASE_URL }],
             sameModelRetries: 0,
             authPreset: "readonly",
+            skills: cloneDefaultStageSkills("summary"),
           },
         },
       },
@@ -161,7 +232,7 @@ export function resolveWorkflowProfilesPath(dataDir: string): string {
   return path.join(dataDir, "workflow-profiles.json");
 }
 
-function normalizeProfilesFile(raw: unknown): WorkflowProfilesFile {
+export function normalizeProfilesFile(raw: unknown): WorkflowProfilesFile {
   const defaults = buildDefaultWorkflowProfilesFile();
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return defaults;
@@ -184,7 +255,7 @@ function normalizeProfilesFile(raw: unknown): WorkflowProfilesFile {
               : 0,
           authPreset: s.authPreset || base.stages[stage].authPreset,
           systemPrompt: s.systemPrompt,
-          skills: s.skills,
+          skills: s.skills === undefined ? cloneDefaultStageSkills(stage) : s.skills,
         };
       }
       profiles[key] = {

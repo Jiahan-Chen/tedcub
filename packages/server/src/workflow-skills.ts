@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type {
   WorkflowProfileConfig,
   WorkflowResolvedSkill,
@@ -48,6 +49,24 @@ export const FRONTEND_PRESERVE_STYLE_GUARDRAIL = [
   "本项目已有前端界面，未显式要求翻新或修改整体视觉风格时，请沿用现有配色、布局与设计体系做增量改动，不要擅自大改。",
 ].join("\n");
 
+function resolveDefaultTedcubRoot(explicitRoot?: string): string | null {
+  const candidates: string[] = [];
+  if (explicitRoot) candidates.push(explicitRoot);
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    candidates.push(path.resolve(here, "../../.."));
+  } catch {
+    // ignore
+  }
+  candidates.push(process.cwd());
+  for (const root of candidates) {
+    if (fs.existsSync(path.join(root, "skills"))) {
+      return root;
+    }
+  }
+  return explicitRoot || null;
+}
+
 /**
  * Deterministic search order after project-local skills:
  * project (.agents, .claude) -> user global (~/.agents, ~/.claude, ~/.gemini/config, ~/.cua-driver)
@@ -55,14 +74,15 @@ export const FRONTEND_PRESERVE_STYLE_GUARDRAIL = [
  */
 export function buildDefaultSkillSearchDirs(tedcubRoot?: string): SkillSearchDir[] {
   const home = os.homedir();
+  const resolvedRoot = resolveDefaultTedcubRoot(tedcubRoot);
   const dirs: SkillSearchDir[] = [
     { dir: path.join(home, ".agents", "skills"), source: "global:.agents" },
     { dir: path.join(home, ".claude", "skills"), source: "global:.claude" },
     { dir: path.join(home, ".gemini", "config", "skills"), source: "global:.gemini" },
     { dir: path.join(home, ".cua-driver", "skills"), source: "global:.cua-driver" },
   ];
-  if (tedcubRoot) {
-    dirs.push({ dir: path.join(tedcubRoot, "skills"), source: "tedcub:builtin" });
+  if (resolvedRoot) {
+    dirs.push({ dir: path.join(resolvedRoot, "skills"), source: "tedcub:builtin" });
   }
   dirs.push(
     { dir: path.join(home, ".codex", "skills", ".system"), source: "system:codex" },
