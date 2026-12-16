@@ -22,6 +22,8 @@ import {
 } from "lucide-react";
 import {
   api,
+  isHiddenChildSubRoom,
+  isWorkflowSubRoom,
   type GlobalMessageSearchResult,
   type HealthInfo,
   type Persona,
@@ -563,8 +565,8 @@ export const Sidebar = React.memo(function Sidebar({
   }, [trimmedQuery]);
 
   const mainRooms = useMemo(() => {
+    const activeParentIds = new Set(rooms.filter((r) => !r.archived).map((r) => r.id));
     const activeGroups = rooms.filter((r) => r.kind === "group" && !r.archived);
-    const existingGroupIds = new Set(activeGroups.map((r) => r.id));
     const activeGroupMemberIds = new Set<string>();
     for (const g of activeGroups) {
       for (const p of g.personas) {
@@ -573,7 +575,7 @@ export const Sidebar = React.memo(function Sidebar({
     }
     const filtered = rooms.filter((r) => {
       if (r.archived) return false;
-      if (r.kind === "direct" && r.parentGroupId && existingGroupIds.has(r.parentGroupId)) {
+      if (isWorkflowSubRoom(r) || isHiddenChildSubRoom(r, activeParentIds)) {
         return false;
       }
       // Keep temporary group-spawned roles (delegates & auto-conjured hosts) strictly out of

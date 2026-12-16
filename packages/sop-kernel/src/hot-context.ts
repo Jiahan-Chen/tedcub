@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { AppLocale, VirtualRoom } from "./types.js";
+import { isWorkflowSubRoom, WORKFLOW_STAGE_MARKER, type AppLocale, type VirtualRoom } from "./types.js";
 
 export interface HotProjectEntry {
   id: string;
@@ -1287,6 +1287,7 @@ export interface RecentChatSummary {
  */
 export function isPrimaryVisibleRoom(room: VirtualRoom): boolean {
   if (!room || room.deletedAt || room.archived) return false;
+  if (isWorkflowSubRoom(room)) return false;
   const kind = room.kind || "direct";
   if (kind === "direct") {
     if (room.parentGroupId && !room.userInitiatedDirect) {
@@ -1299,7 +1300,8 @@ export function isPrimaryVisibleRoom(room: VirtualRoom): boolean {
       primary.inContacts !== true &&
       !room.userInitiatedDirect &&
       (primary.id.startsWith("persona_host_") ||
-        (primary.systemPrompt || "").includes("<!-- tedcub:squad-delegate -->"))
+        (primary.systemPrompt || "").includes("<!-- tedcub:squad-delegate -->") ||
+        (primary.systemPrompt || "").includes(WORKFLOW_STAGE_MARKER))
     ) {
       return false;
     }

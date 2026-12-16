@@ -10,6 +10,35 @@ import {
   UNKNOWN_PERSONA_AVATAR,
   type PixelAvatarTraits,
 } from "@chat-sop/sop-kernel/avatars";
+import {
+  isHiddenChildSubRoom,
+  isWorkflowSubRoom,
+  WORKFLOW_STAGE_MARKER,
+  type FindingCategory,
+  type FindingOwner,
+  type FindingSeverity,
+  type ReviewVerdict,
+  type SubRoomOrigin,
+  type ThinkingEffort,
+  type WorkflowGateChoice,
+  type WorkflowGateDecidedBy,
+  type WorkflowGateDecision,
+  type WorkflowGateState,
+  type WorkflowModelCandidate,
+  type WorkflowProfileConfig,
+  type WorkflowProfilesFile,
+  type WorkflowReviewFinding,
+  type WorkflowReviewOutput,
+  type WorkflowReviewRecord,
+  type WorkflowRunState,
+  type WorkflowRunStatus,
+  type WorkflowStageAttempt,
+  type WorkflowStageId,
+  type WorkflowStageRuntimeState,
+  type WorkflowStageStatus,
+  type WorkflowStreamEvent,
+  type WorkflowSubRoomMeta,
+} from "@chat-sop/sop-kernel/types";
 import type {
   ChatArchiveStats,
   ChatAttachment,
@@ -91,10 +120,39 @@ export {
   createRandomPixelAvatar,
   EMOJI_AVATAR_CATEGORIES,
   GROUP_ICON_PRESETS,
+  isHiddenChildSubRoom,
   isPixelAvatar,
+  isWorkflowSubRoom,
   parsePixelAvatar,
   PIXEL_BG_PALETTES,
   UNKNOWN_PERSONA_AVATAR,
+  WORKFLOW_STAGE_MARKER,
+};
+export type {
+  FindingCategory,
+  FindingOwner,
+  FindingSeverity,
+  ReviewVerdict,
+  SubRoomOrigin,
+  ThinkingEffort,
+  WorkflowGateChoice,
+  WorkflowGateDecidedBy,
+  WorkflowGateDecision,
+  WorkflowGateState,
+  WorkflowModelCandidate,
+  WorkflowProfileConfig,
+  WorkflowProfilesFile,
+  WorkflowReviewFinding,
+  WorkflowReviewOutput,
+  WorkflowReviewRecord,
+  WorkflowRunState,
+  WorkflowRunStatus,
+  WorkflowStageAttempt,
+  WorkflowStageId,
+  WorkflowStageRuntimeState,
+  WorkflowStageStatus,
+  WorkflowStreamEvent,
+  WorkflowSubRoomMeta,
 };
 
 export type { PixelAvatarTraits };
@@ -2635,4 +2693,143 @@ export const api = {
       method: "POST",
       body: JSON.stringify({}),
     }),
+
+  // ==================== Native Multi-Stage Workflow Runner ====================
+
+  getWorkflowProfiles: () =>
+    jsonFetch<{ profiles: WorkflowProfilesFile }>("/api/workflows/profiles"),
+
+  listWorkflowRuns: (projectRoomId?: string) => {
+    const qs = projectRoomId ? `?projectRoomId=${encodeURIComponent(projectRoomId)}` : "";
+    return jsonFetch<{ revision: number; runs: WorkflowRunState[] }>(`/api/workflows/runs${qs}`);
+  },
+
+  getWorkflowRun: (runId: string) =>
+    jsonFetch<{ run: WorkflowRunState }>(`/api/workflows/runs/${encodeURIComponent(runId)}`),
+
+  startWorkflowRun: (payload: {
+    projectRoomId: string;
+    projectRoot: string;
+    task: string;
+    constraints?: string;
+    proposalId?: string;
+    profile?: string;
+    useWorktree?: boolean;
+    baseRef?: string;
+    maxRounds?: number;
+    gateMode?: "bot-auto" | "human";
+    maxBotAutoGateRounds?: number;
+    maxBotAutoHandoffRetries?: number;
+    maxBotAutoLongTaskContinues?: number;
+    skillMode?: "replace" | "append";
+    skills?: Record<string, string[] | { available?: string[]; required?: string[] }>;
+    skipFrontend?: boolean;
+    skipBackend?: boolean;
+  }) =>
+    jsonFetch<{ run: WorkflowRunState; rooms?: VirtualRoom[] }>("/api/workflows/runs", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  answerWorkflowGate: (
+    runId: string,
+    payload: {
+      gateId: string;
+      choice: WorkflowGateChoice;
+      decidedBy?: WorkflowGateDecidedBy;
+      reason?: string;
+    },
+  ) =>
+    jsonFetch<{ ok: boolean; statusCode?: number; message: string; run?: WorkflowRunState }>(
+      `/api/workflows/runs/${encodeURIComponent(runId)}/gate`,
+      {
+        method: "POST",
+        body: JSON.stringify({ decidedBy: "human", ...payload }),
+      },
+    ),
+
+  resumeWorkflowRun: (runId: string) =>
+    jsonFetch<{ ok: boolean; message: string; run?: WorkflowRunState }>(
+      `/api/workflows/runs/${encodeURIComponent(runId)}/resume`,
+      {
+        method: "POST",
+        body: JSON.stringify({}),
+      },
+    ),
+
+  stopWorkflowRun: (runId: string, reason?: string) =>
+    jsonFetch<{ ok: boolean; message: string; run?: WorkflowRunState; rooms?: VirtualRoom[] }>(
+      `/api/workflows/runs/${encodeURIComponent(runId)}/stop`,
+      {
+        method: "POST",
+        body: JSON.stringify({ reason }),
+      },
+    ),
+
+  finalizeWorkflowRun: (
+    runId: string,
+    payload: {
+      action: "mark_done" | "request_changes" | "cleanup_worktrees";
+      instruction?: string;
+      force?: boolean;
+    },
+  ) =>
+    jsonFetch<{
+      ok: boolean;
+      statusCode?: number;
+      message: string;
+      requiresConfirmation?: boolean;
+      warnings?: string[];
+      run?: WorkflowRunState;
+      rooms?: VirtualRoom[];
+    }>(`/api/workflows/runs/${encodeURIComponent(runId)}/finalize`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  probeWorkflowLongTasks: (runId: string) =>
+    jsonFetch<{ ok: boolean; statusCode?: number; message: string; longTasks?: unknown[]; run?: WorkflowRunState }>(
+      `/api/workflows/runs/${encodeURIComponent(runId)}/longtasks`,
+    ),
+
+  subscribeWorkflowEvents: (
+    handlers: {
+      onEvent?: (ev: WorkflowStreamEvent) => void;
+    },
+    projectRoomId?: string,
+  ): (() => void) => {
+    if (typeof EventSource === "undefined") {
+      return () => {};
+    }
+    const qs = projectRoomId ? `?projectRoomId=${encodeURIComponent(projectRoomId)}` : "";
+    const es = new EventSource(`/api/workflows/events${qs}`);
+    const eventTypes: Array<WorkflowStreamEvent["type"]> = [
+      "workflow_snapshot",
+      "workflow_run_updated",
+      "workflow_stage_live",
+      "workflow_review_recorded",
+      "workflow_gate_opened",
+      "workflow_gate_resolved",
+      "workflow_terminal",
+    ];
+    const listener = (e: MessageEvent) => {
+      try {
+        const parsed = JSON.parse(e.data) as WorkflowStreamEvent;
+        if (parsed && parsed.type) {
+          handlers.onEvent?.(parsed);
+        }
+      } catch {
+        // ignore malformed SSE frame
+      }
+    };
+    for (const type of eventTypes) {
+      es.addEventListener(type, listener as EventListener);
+    }
+    return () => {
+      for (const type of eventTypes) {
+        es.removeEventListener(type, listener as EventListener);
+      }
+      es.close();
+    };
+  },
 };

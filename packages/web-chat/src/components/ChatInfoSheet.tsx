@@ -20,7 +20,12 @@ import {
   UserPlus,
   X,
 } from "lucide-react";
-import { createRandomPixelAvatar, type Persona, type VirtualRoom } from "../api";
+import {
+  createRandomPixelAvatar,
+  isWorkflowSubRoom,
+  type Persona,
+  type VirtualRoom,
+} from "../api";
 import { useAppPreferences } from "../preferences";
 import { formatSidebarListTime } from "../utils/chat-time";
 import {
@@ -183,6 +188,7 @@ export function ChatInfoSheet({
     // Tier 0: Exact visible outer chat-list direct rooms in exact sidebar order
     let tier0Idx = 0;
     for (const r of sortedActiveDirects) {
+      if (isWorkflowSubRoom(r)) continue;
       const pid = r.primaryPersonaId || r.personas[0]?.id;
       if (!pid || rankMap.has(pid)) continue;
       const isPackedInActiveGroup = Boolean(r.parentGroupId && activeGroupIds.has(r.parentGroupId));
@@ -196,6 +202,7 @@ export function ChatInfoSheet({
     // Tier 1: Active direct rooms packed inside another group, keeping recency/heat order
     let tier1Idx = 0;
     for (const r of sortedActiveDirects) {
+      if (isWorkflowSubRoom(r)) continue;
       const pid = r.primaryPersonaId || r.personas[0]?.id;
       if (!pid || rankMap.has(pid)) continue;
       const status =

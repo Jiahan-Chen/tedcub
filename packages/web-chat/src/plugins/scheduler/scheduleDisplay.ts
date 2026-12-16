@@ -376,8 +376,8 @@ export function computeWaitingScheduleByRoom(
   }>,
 ): Record<string, RoomWaitingScheduleSummary> {
   const roomById = rooms ? new Map(rooms.map((r) => [r.id, r])) : null;
-  const activeGroupIds = rooms
-    ? new Set(rooms.filter((r) => r.kind === "group" && !r.archived).map((r) => r.id))
+  const activeParentIds = rooms
+    ? new Set(rooms.filter((r) => !r.archived).map((r) => r.id))
     : null;
 
   const byRoom: Record<string, RoomWaitingScheduleSummary> = {};
@@ -436,12 +436,12 @@ export function computeWaitingScheduleByRoom(
 
     upsert(task.roomId, task, nextRunAtMs);
 
-    if (roomById && activeGroupIds) {
+    if (roomById && activeParentIds) {
       const sourceRoom = roomById.get(task.roomId);
       if (
         sourceRoom?.kind === "direct" &&
         sourceRoom.parentGroupId &&
-        activeGroupIds.has(sourceRoom.parentGroupId)
+        activeParentIds.has(sourceRoom.parentGroupId)
       ) {
         upsert(sourceRoom.parentGroupId, task, nextRunAtMs);
       }
@@ -487,14 +487,14 @@ export function computeRoomResourceActivityByRoom(
 ): Record<string, RoomResourceActivity> {
   const result: Record<string, RoomResourceActivity> = {};
   const roomById = rooms ? new Map(rooms.map((r) => [r.id, r])) : null;
-  const activeGroupIds = rooms
-    ? new Set(rooms.filter((r) => r.kind === "group" && !r.archived).map((r) => r.id))
+  const activeParentIds = rooms
+    ? new Set(rooms.filter((r) => !r.archived).map((r) => r.id))
     : null;
 
   const projectToParentGroup = (sourceRoomId: string, item: RoomResourceActivity) => {
-    if (!roomById || !activeGroupIds) return;
+    if (!roomById || !activeParentIds) return;
     const src = roomById.get(sourceRoomId);
-    if (src?.kind === "direct" && src.parentGroupId && activeGroupIds.has(src.parentGroupId)) {
+    if (src?.kind === "direct" && src.parentGroupId && activeParentIds.has(src.parentGroupId)) {
       const gid = src.parentGroupId;
       const existing = result[gid];
       const rank = (k: RoomResourceActivity["kind"]) =>

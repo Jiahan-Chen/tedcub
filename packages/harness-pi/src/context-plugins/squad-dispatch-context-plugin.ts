@@ -1,5 +1,6 @@
 import type { Persona, RoomSquadState, SquadTaskNodeStatus } from "@chat-sop/sop-kernel";
 import { isManagerPersona, tierOfRoom } from "../room-access.js";
+import { WORKFLOW_STAGE_MARKER } from "@chat-sop/sop-kernel";
 import type { TurnContextContribution, TurnContextPlugin, TurnContextPluginInput } from "./types.js";
 
 export const SQUAD_DELEGATE_MARKER = "<!-- tedcub:squad-delegate -->";
@@ -131,8 +132,12 @@ export const squadDispatchContextPlugin: TurnContextPlugin = {
     const cleaned = (userText || "").trim();
     if (!cleaned) return null;
 
-    // Depth-1 hard lock: delegated specialist personas never recursively spawn sub-squads
-    if ((activePersona.systemPrompt || "").includes(SQUAD_DELEGATE_MARKER)) {
+    // Depth-1 hard lock: delegated specialist personas and workflow stage sub-rooms never spawn sub-squads
+    if (
+      room.subRoomOrigin === "workflow" ||
+      (activePersona.systemPrompt || "").includes(SQUAD_DELEGATE_MARKER) ||
+      (activePersona.systemPrompt || "").includes(WORKFLOW_STAGE_MARKER)
+    ) {
       return null;
     }
 

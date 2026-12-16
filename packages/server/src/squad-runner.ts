@@ -981,6 +981,8 @@ export class SquadPipelineRunner {
   }
 
   private bindSubRoom(ctrl: ServerSquadController, subRoomId: string): void {
+    const sub = this.deps.kernel.getRoom(subRoomId);
+    if (sub?.subRoomOrigin === "workflow") return;
     ctrl.subRoomIds.add(subRoomId);
     this.activeControllersBySubRoom.set(subRoomId, ctrl);
   }
@@ -1038,6 +1040,15 @@ export class SquadPipelineRunner {
     abortedBackendRoomId: string | null;
     record: SquadDispatchRunRecord | null;
   }> {
+    const targetRoom = this.deps.kernel.getRoom(roomId);
+    if (targetRoom?.subRoomOrigin === "workflow") {
+      return {
+        stopped: false,
+        groupRoomId: null,
+        abortedBackendRoomId: null,
+        record: null,
+      };
+    }
     const ctrl =
       this.activeControllersByGroup.get(roomId) ||
       this.activeControllersBySubRoom.get(roomId) ||
@@ -1642,7 +1653,8 @@ export class SquadPipelineRunner {
     for (let i = 0; i < record.members.length; i += 1) {
       const m = record.members[i];
       const p = resolvedPersonas[i];
-      const sub = (p && memberRoomsMap[p.id]) || (m.personaId ? memberRoomsMap[m.personaId] : undefined);
+      const candidateSub = (p && memberRoomsMap[p.id]) || (m.personaId ? memberRoomsMap[m.personaId] : undefined);
+      const sub = candidateSub && candidateSub.subRoomOrigin !== "workflow" ? candidateSub : undefined;
       if (sub) {
         record.members[i] = { ...m, subRoomId: sub.id };
       }
@@ -1999,7 +2011,7 @@ export class SquadPipelineRunner {
 
           if (p) {
             const existingSub = subRoomId ? this.deps.kernel.getRoom(subRoomId) : undefined;
-            if (!existingSub || existingSub.archived) {
+            if (!existingSub || existingSub.archived || existingSub.subRoomOrigin === "workflow") {
               const reactivated = this.deps.kernel.ensureDirectRoomForPersona(p.id, groupRoom.id);
               subRoomId = reactivated.id;
               memberRoomsMap[p.id] = reactivated;

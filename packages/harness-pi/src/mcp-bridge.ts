@@ -1,4 +1,11 @@
 import {
+  executeWorkflowSubmitReviewTool,
+  executeWorkflowTool,
+  TEDCUB_WORKFLOW_SUBMIT_REVIEW_TOOL,
+  TEDCUB_WORKFLOW_TOOL,
+  type WorkflowToolHost,
+} from "./workflow-tool.js";
+import {
   executeWorkspaceTool,
   TEDCUB_WORKSPACE_TOOL,
   type WorkspaceHost,
@@ -955,6 +962,8 @@ export interface TedcubToolSurfaceContext {
   coreCapabilities?: CoreCapabilitiesManager | null;
   /** Host callbacks for tedcub_workspace (manager-only tool; hidden from every other room). */
   workspaceHost?: WorkspaceHost | null;
+  /** Host callbacks for native workflow-runner tools (tedcub_workflow / tedcub_workflow_submit_review). */
+  workflowHost?: WorkflowToolHost | null;
   /** Host runtime callbacks shared with every channel via the host tool registry. */
   runtimeHost?: RuntimeHost | null;
 }
@@ -985,6 +994,17 @@ export function listTedcubToolSurface(
   }
   // Zero extra tokens for everyone who is not a manager: the tool simply does not exist for them.
   const withManager = isManagerCaller ? [...base, TEDCUB_WORKSPACE_TOOL] : base;
+  const callerRoom = context?.defaultRoomId ? kernel.getRoom(context.defaultRoomId) : null;
+  const isWorkflowStageRoom = callerRoom?.subRoomOrigin === "workflow";
+  const isWorkflowReviewRoom =
+    isWorkflowStageRoom && callerRoom?.workflowMeta?.stage === "review";
+  if (context?.workflowHost) {
+    if (isWorkflowReviewRoom) {
+      withManager.push(TEDCUB_WORKFLOW_SUBMIT_REVIEW_TOOL);
+    } else if (!isWorkflowStageRoom) {
+      withManager.push(TEDCUB_WORKFLOW_TOOL);
+    }
+  }
   const hostTools: McpToolDefinition[] = listHostTools({
     kernel,
     roomId: context?.defaultRoomId,
@@ -1063,6 +1083,34 @@ export async function handleTedcubMcpRequestAsync(
     );
     if (hostRes) {
       return jsonRpcResult(req.id, hostRes.ok ? toolOk(hostRes.text) : toolErr(hostRes.text));
+    }
+    if (toolName === "tedcub_workflow") {
+      if (!context?.workflowHost) {
+        return jsonRpcResult(req.id, toolErr("工作流引擎尚未初始化，请稍后重试。"));
+      }
+      const wfArgs = (params.arguments && typeof params.arguments === "object"
+        ? params.arguments
+        : {}) as Record<string, unknown>;
+      try {
+        const res = await executeWorkflowTool(kernel, context.defaultRoomId, wfArgs, context.workflowHost);
+        return jsonRpcResult(req.id, res.ok ? toolOk(res.text) : toolErr(res.text));
+      } catch (err) {
+        return jsonRpcResult(req.id, toolErr((err as Error).message || String(err)));
+      }
+    }
+    if (toolName === "tedcub_workflow_submit_review") {
+      if (!context?.workflowHost) {
+        return jsonRpcResult(req.id, toolErr("工作流引擎尚未初始化，请稍后重试。"));
+      }
+      const revArgs = (params.arguments && typeof params.arguments === "object"
+        ? params.arguments
+        : {}) as Record<string, unknown>;
+      try {
+        const res = await executeWorkflowSubmitReviewTool(context.defaultRoomId, revArgs, context.workflowHost);
+        return jsonRpcResult(req.id, res.ok ? toolOk(res.text) : toolErr(res.text));
+      } catch (err) {
+        return jsonRpcResult(req.id, toolErr((err as Error).message || String(err)));
+      }
     }
     if (toolName === "tedcub_workspace") {
       if (!isManagerCaller || !context?.workspaceHost) {

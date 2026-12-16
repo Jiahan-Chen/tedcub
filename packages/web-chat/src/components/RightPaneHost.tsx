@@ -17,6 +17,7 @@ import {
   SlidersHorizontal,
   Smartphone,
   Sparkles,
+  Workflow,
   X,
 } from "lucide-react";
 import type { RightPaneRecentItem, RightPaneTab } from "../plugins/right-pane-tabs";
@@ -44,6 +45,9 @@ function inferIcon(targetPath?: string, pluginId?: string) {
   }
   if (pluginId === "squad-board") {
     return <GitBranch className="h-3.5 w-3.5 shrink-0 text-indigo-600" />;
+  }
+  if (pluginId === "workflow-board") {
+    return <Workflow className="h-3.5 w-3.5 shrink-0 text-emerald-600" />;
   }
   if (pluginId === "scheduler") {
     return <AlarmClock className="h-3.5 w-3.5 shrink-0 text-amber-600" />;

@@ -1,11 +1,15 @@
 import { execFile, spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { ExecutionStep } from "@chat-sop/sop-kernel";
+import type { ExecutionStep, RoomAuthPreset, ThinkingEffort } from "@chat-sop/sop-kernel";
 import type { ExternalCliPluginId } from "@chat-sop/provider-plugins";
+import { runClaudeAgentSdkTurn } from "./claude-agent-sdk-client.js";
+import { runCodexAppServerTurn } from "./codex-app-server-client.js";
 import {
   resolveTurnTimeouts,
+  type AcpMcpServerConfig,
   type AgyCliRunOptions,
   type AgyCliRunResult,
   type RawAgyToolCallEvent,
@@ -400,9 +404,59 @@ function wrapScopedSessionId(provider: GenericExternalCliProvider, rawSessionId:
   return clean.startsWith(prefix) ? clean : `${prefix}${clean}`;
 }
 
-function buildCliInvocation(
+export interface CliInvocationOptions {
+  model?: string;
+  prompt: string;
+  rawSessionId?: string;
+  effort?: ThinkingEffort;
+  authPreset?: RoomAuthPreset;
+  mcpConfigPath?: string;
+  mcpServers?: AcpMcpServerConfig[];
+}
+
+function sanitizeTomlKey(raw: string): string {
+  const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, "_").trim();
+  return cleaned || "tedcub";
+}
+
+function formatTomlString(val: string): string {
+  return JSON.stringify(val);
+}
+
+function buildClaudeMcpConfigJson(servers: AcpMcpServerConfig[]): string | null {
+  const mcpServers: Record<string, unknown> = {};
+  for (const srv of servers) {
+    const key = (srv.name || "tedcub").trim() || "tedcub";
+    if (srv.type === "http") {
+      const headers: Record<string, string> = {};
+      for (const h of srv.headers || []) {
+        if (h.name && h.value) headers[h.name] = h.value;
+      }
+      mcpServers[key] = {
+        type: "http",
+        url: srv.url,
+        ...(Object.keys(headers).length > 0 ? { headers } : {}),
+      };
+    } else if (srv.type === "stdio") {
+      const env: Record<string, string> = {};
+      for (const e of srv.env || []) {
+        if (e.name) env[e.name] = e.value;
+      }
+      mcpServers[key] = {
+        type: "stdio",
+        command: srv.command,
+        ...(srv.args && srv.args.length > 0 ? { args: srv.args } : {}),
+        ...(Object.keys(env).length > 0 ? { env } : {}),
+      };
+    }
+  }
+  if (Object.keys(mcpServers).length === 0) return null;
+  return JSON.stringify({ mcpServers }, null, 2);
+}
+
+export function buildCliInvocation(
   provider: GenericExternalCliProvider,
-  opts: { model?: string; prompt: string; rawSessionId?: string },
+  opts: CliInvocationOptions,
 ): { args: string[]; stdinText: string | null } {
   const cleanModel = (opts.model || "").trim();
   const useModel =
@@ -418,6 +472,19 @@ function buildCliInvocation(
     if (useModel) {
       args.push("--model", useModel);
     }
+    if (opts.effort) {
+      args.push("--effort", opts.effort);
+    }
+    if (opts.authPreset === "readonly") {
+      args.push("--permission-mode", "plan");
+    } else if (opts.authPreset === "workspace") {
+      args.push("--permission-mode", "acceptEdits");
+    } else if (opts.authPreset === "full-auto") {
+      args.push("--permission-mode", "bypassPermissions");
+    }
+    if (opts.mcpConfigPath) {
+      args.push("--mcp-config", opts.mcpConfigPath);
+    }
     if (opts.rawSessionId) {
       args.push("--resume", opts.rawSessionId);
     }
@@ -425,11 +492,45 @@ function buildCliInvocation(
   }
 
   if (provider === "codex-cli") {
-    const args: string[] = opts.rawSessionId
-      ? ["exec", "resume", opts.rawSessionId, "--json"]
+    const isResume = Boolean(opts.rawSessionId);
+    const args: string[] = isResume
+      ? ["exec", "resume", opts.rawSessionId!, "--json", "--skip-git-repo-check"]
       : ["exec", "--json", "--skip-git-repo-check"];
     if (useModel) {
       args.push("--model", useModel);
+    }
+    if (opts.effort) {
+      const codexEffort = opts.effort === "max" ? "xhigh" : opts.effort;
+      args.push("-c", `model_reasoning_effort=${formatTomlString(codexEffort)}`);
+    }
+    if (opts.authPreset === "readonly") {
+      if (isResume) {
+        args.push("-c", 'sandbox_mode="read-only"');
+      } else {
+        args.push("-s", "read-only");
+      }
+    } else if (opts.authPreset === "workspace") {
+      if (isResume) {
+        args.push("-c", 'sandbox_mode="workspace-write"', "-c", 'approval_policy="never"');
+      } else {
+        args.push("-s", "workspace-write", "-c", 'approval_policy="never"');
+      }
+    } else if (opts.authPreset === "full-auto") {
+      args.push("--dangerously-bypass-approvals-and-sandbox");
+    }
+    for (const srv of opts.mcpServers || []) {
+      if (srv.type === "http") {
+        const key = sanitizeTomlKey(srv.name);
+        args.push("-c", `mcp_servers.${key}.url=${formatTomlString(srv.url)}`);
+        if (srv.headers && srv.headers.length > 0) {
+          const pairs = srv.headers
+            .filter((h) => h.name && h.value)
+            .map((h) => `${formatTomlString(h.name)} = ${formatTomlString(h.value)}`);
+          if (pairs.length > 0) {
+            args.push("-c", `mcp_servers.${key}.http_headers={ ${pairs.join(", ")} }`);
+          }
+        }
+      }
     }
     args.push("-");
     return { args, stdinText: opts.prompt };
@@ -499,10 +600,63 @@ export async function runExternalCliTurn(
   }
 
   const rawSessionId = unwrapScopedSessionId(provider, opts.existingSessionId);
+
+  // Phase 2 protocol upgrade:
+  // - claude-cli prefers official @anthropic-ai/claude-agent-sdk (query() + pathToClaudeCodeExecutable + native canUseTool)
+  // - codex-cli prefers persistent `codex app-server` bidirectional JSON-RPC (thread persistence + turn/interrupt + approvals)
+  // Both fall back seamlessly to CLI subprocess execution when disabled via env or unavailable.
+  if (provider === "claude-cli") {
+    const sdkResult = await runClaudeAgentSdkTurn({
+      binary,
+      rawSessionId,
+      scopeSessionId: (raw) => wrapScopedSessionId("claude-cli", raw),
+      opts,
+    });
+    if (sdkResult) return sdkResult;
+  } else if (provider === "codex-cli") {
+    const appServerResult = await runCodexAppServerTurn({
+      binary,
+      rawSessionId,
+      scopeSessionId: (raw) => wrapScopedSessionId("codex-cli", raw),
+      opts,
+    });
+    if (appServerResult) return appServerResult;
+  }
+
+  let tempMcpConfigPath: string | undefined;
+  if (provider === "claude-cli" && opts.mcpServers && opts.mcpServers.length > 0) {
+    const json = buildClaudeMcpConfigJson(opts.mcpServers);
+    if (json) {
+      tempMcpConfigPath = path.join(
+        os.tmpdir(),
+        `tedcub-claude-mcp-${process.pid}-${crypto.randomBytes(6).toString("hex")}.json`,
+      );
+      try {
+        fs.writeFileSync(tempMcpConfigPath, json, { encoding: "utf8", mode: 0o600 });
+      } catch {
+        tempMcpConfigPath = undefined;
+      }
+    }
+  }
+  const cleanupTempMcpConfig = () => {
+    if (!tempMcpConfigPath) return;
+    const p = tempMcpConfigPath;
+    tempMcpConfigPath = undefined;
+    try {
+      fs.unlinkSync(p);
+    } catch {
+      // ignore cleanup failure
+    }
+  };
+
   const { args, stdinText } = buildCliInvocation(provider, {
     model: opts.model,
     prompt: opts.prompt,
     rawSessionId,
+    effort: opts.effort,
+    authPreset: opts.authPreset,
+    mcpConfigPath: tempMcpConfigPath,
+    mcpServers: opts.mcpServers,
   });
 
   const timeouts = resolveTurnTimeouts({
@@ -919,6 +1073,7 @@ export async function runExternalCliTurn(
       clearInterval(watchdogTimer);
       guardHandle.unregister();
       opts.signal?.removeEventListener("abort", onAbort);
+      cleanupTempMcpConfig();
 
       if (lineBuf.trim()) handleJsonLine(lineBuf);
 

@@ -21,6 +21,10 @@ import {
   type ChatAttachment,
   type TrailSign,
   type VirtualRoom,
+  type WorkflowGateChoice,
+  type WorkflowGateDecidedBy,
+  type WorkflowModelCandidate,
+  type WorkflowStageId,
 } from "@chat-sop/sop-kernel";
 import {
   normalizeWorkspaceGovernance,
@@ -55,6 +59,7 @@ import { createWorkspaceHost } from "./workspace-host.js";
 import { SchedulerRunner } from "./scheduler-runner.js";
 import { SleepGuard, type GlobalSleepGuardMode } from "./sleep-guard.js";
 import { SquadPipelineRunner } from "./squad-runner.js";
+import { WorkflowRunner } from "./workflow-runner.js";
 import {
   extractClientKeyForRateLimit,
   isAllowedLocalOrLanOrigin,
@@ -354,6 +359,59 @@ function emitRoomMessagesUpdated(roomId: string, room?: VirtualRoom): void {
   emitListenerSet(roomMessagesUpdateListeners, { roomId, room });
 }
 
+const workflowRunner = new WorkflowRunner({
+  kernel,
+  dataDir: defaultDataDir,
+  tedcubRoot: prototypeRoot,
+  engine,
+  activeTurnHub,
+  getEnabledModes: () => {
+    const pub = engine.getLlmPublicConfig();
+    const set = new Set<string>();
+    if (pub.mode) set.add(pub.mode);
+    for (const m of engine.getModulesPublicState()) {
+      if (m.enabled) set.add(m.id);
+    }
+    set.add("openai-compatible");
+    return set;
+  },
+  onRoomMutated: (_roomId, room) => {
+    if (room) emitRoomUpdated(room);
+  },
+  onRoomMessagesUpdated: (roomId, room) => {
+    emitRoomMessagesUpdated(roomId, room);
+  },
+  wakeProjectBotForGate: ({ projectRoomId, prompt }) => {
+    if (activeTurnHub.getRunningRun(projectRoomId)) return;
+    const room = kernel.getRoom(projectRoomId);
+    if (!room) return;
+    const activeModel = engine.getActiveModelInfo().model;
+    const turn = activeTurnHub.createRun(projectRoomId, prompt, undefined, activeModel, {
+      source: "schedule",
+    });
+    void (async () => {
+      try {
+        const res = await engine.sendMessage(
+          projectRoomId,
+          prompt,
+          (ev) => activeTurnHub.pushEvent(turn, ev),
+          {
+            personaId: room.primaryPersonaId || room.personas[0]?.id,
+            signal: turn.abortController.signal,
+          },
+        );
+        emitRoomMessagesUpdated(projectRoomId, res.room);
+      } catch (err) {
+        activeTurnHub.failRun(turn, err instanceof Error ? err.message : String(err));
+      } finally {
+        activeTurnHub.markRunSettled(turn);
+      }
+    })();
+  },
+});
+const workflowHost = workflowRunner.createToolHost();
+engine.setWorkflowHost(workflowHost);
+
 const lanAccess = new LanAccessManager(defaultDataDir);
 const lanLoginLimiter = new LanLoginRateLimiter();
 const staticCompression = new StaticCompressionCache();
@@ -362,7 +420,9 @@ const sleepGuard = new SleepGuard({
   listRooms: () => kernel.listRooms(),
   listRunningTurnRoomIds: () => activeTurnHub.listRunningRoomIds(),
   listRunningInteractiveTurnRoomIds: () => activeTurnHub.listRunningInteractiveRoomIds(),
-  isSquadGroupRunning: (groupRoomId) => squadRunner.isGroupRunning(groupRoomId),
+  isSquadGroupRunning: (groupRoomId) =>
+    squadRunner.isGroupRunning(groupRoomId) ||
+    workflowRunner.listRuns(groupRoomId).runs.some((r) => r.status === "running"),
   hasRunningScheduledWork: () => activeTurnHub.hasRunningScheduleTurn(),
   getGlobalMode: () => lanAccess.getEffectiveSleepGuardMode(),
   getGlobalIdleTimeoutMs: () => lanAccess.getEffectiveSleepGuardIdleMs(),
@@ -393,6 +453,9 @@ squadRunner.subscribeRunningState(() => {
   sleepGuard.sync();
 });
 squadRunner.subscribe(() => {
+  sleepGuard.sync();
+});
+workflowRunner.subscribe(() => {
   sleepGuard.sync();
 });
 kernel.onScheduledTasksChanged(() => {
@@ -2399,6 +2462,247 @@ app.post("/api/squads/follow-up", async (c) => {
   return c.json({ room, rooms: kernel.listRooms() });
 });
 
+// ==================== Native Multi-Stage Workflow Runner (Phase 1) ====================
+
+app.get("/api/workflows/profiles", (c) => {
+  return c.json({ profiles: workflowRunner.getProfilesFile() });
+});
+
+app.get("/api/workflows/runs", (c) => {
+  const projectRoomId = c.req.query("projectRoomId")?.trim() || undefined;
+  return c.json(workflowRunner.listRuns(projectRoomId));
+});
+
+app.get("/api/workflows/runs/:runId", (c) => {
+  const runId = c.req.param("runId");
+  const run = workflowRunner.getRun(runId);
+  if (!run) return c.json({ error: `Workflow run not found: ${runId}` }, 404);
+  return c.json({ run });
+});
+
+app.post("/api/workflows/runs", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const projectRoomId = typeof body.projectRoomId === "string" ? body.projectRoomId.trim() : "";
+  const projectRoot = typeof body.projectRoot === "string" ? body.projectRoot.trim() : "";
+  const task = typeof body.task === "string" ? body.task.trim() : "";
+  if (!projectRoomId || !projectRoot || !task) {
+    return c.json({ error: "projectRoomId, projectRoot, and task are required" }, 400);
+  }
+  try {
+    const run = await workflowRunner.startRun({
+      projectRoomId,
+      projectRoot,
+      task,
+      constraints: typeof body.constraints === "string" ? body.constraints : undefined,
+      proposalId: typeof body.proposalId === "string" ? body.proposalId : undefined,
+      profile: typeof body.profile === "string" ? body.profile : undefined,
+      useWorktree: typeof body.useWorktree === "boolean" ? body.useWorktree : undefined,
+      baseRef: typeof body.baseRef === "string" ? body.baseRef : undefined,
+      maxRounds: typeof body.maxRounds === "number" ? body.maxRounds : undefined,
+      gateMode: body.gateMode === "human" || body.gateMode === "bot-auto" ? body.gateMode : undefined,
+      maxBotAutoGateRounds:
+        typeof body.maxBotAutoGateRounds === "number" ? body.maxBotAutoGateRounds : undefined,
+      maxBotAutoHandoffRetries:
+        typeof body.maxBotAutoHandoffRetries === "number" ? body.maxBotAutoHandoffRetries : undefined,
+      maxBotAutoLongTaskContinues:
+        typeof body.maxBotAutoLongTaskContinues === "number" ? body.maxBotAutoLongTaskContinues : undefined,
+      skillMode: body.skillMode === "replace" || body.skillMode === "append" ? body.skillMode : undefined,
+      skills:
+        body.skills && typeof body.skills === "object" && !Array.isArray(body.skills)
+          ? (body.skills as Record<string, string[] | { available?: string[]; required?: string[] }>)
+          : undefined,
+      skipFrontend: typeof body.skipFrontend === "boolean" ? body.skipFrontend : undefined,
+      skipBackend: typeof body.skipBackend === "boolean" ? body.skipBackend : undefined,
+      models:
+        body.models && typeof body.models === "object"
+          ? (body.models as Partial<Record<WorkflowStageId, WorkflowModelCandidate>>)
+          : undefined,
+    });
+    return c.json({ run, rooms: kernel.listRooms() }, 201);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const status = msg.includes("已有一个") || msg.includes("单写互斥") ? 409 : 400;
+    return c.json({ error: msg }, status);
+  }
+});
+
+app.post("/api/workflows/runs/:runId/gate", async (c) => {
+  const runId = c.req.param("runId");
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const gateId = typeof body.gateId === "string" ? body.gateId.trim() : "";
+  const choice = typeof body.choice === "string" ? (body.choice.trim() as WorkflowGateChoice) : ("" as WorkflowGateChoice);
+  const decidedBy: WorkflowGateDecidedBy = body.decidedBy === "project-bot" ? "project-bot" : "human";
+  const reason = typeof body.reason === "string" ? body.reason : undefined;
+  if (!gateId || !choice) {
+    return c.json({ error: "gateId and choice are required" }, 400);
+  }
+  const res = await workflowRunner.answerGate({
+    runId,
+    gateId,
+    choice,
+    decidedBy,
+    reason,
+  });
+  return c.json(res, res.statusCode as 200);
+});
+
+app.post("/api/workflows/runs/:runId/resume", async (c) => {
+  const runId = c.req.param("runId");
+  const res = await workflowRunner.resumeRun(runId);
+  return c.json(res, res.statusCode as 200);
+});
+
+app.post("/api/workflows/runs/:runId/stop", async (c) => {
+  const runId = c.req.param("runId");
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const reason = typeof body.reason === "string" ? body.reason : undefined;
+  const res = await workflowRunner.stopRun(runId, reason);
+  return c.json({ ...res, rooms: kernel.listRooms() }, res.statusCode as 200);
+});
+
+app.post("/api/workflows/runs/:runId/finalize", async (c) => {
+  const runId = c.req.param("runId");
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const action = body.action;
+  if (action !== "mark_done" && action !== "request_changes" && action !== "cleanup_worktrees") {
+    return c.json(
+      { ok: false, error: "action must be mark_done, request_changes, or cleanup_worktrees" },
+      400,
+    );
+  }
+  const res = await workflowRunner.finalizeRun({
+    runId,
+    action,
+    instruction: typeof body.instruction === "string" ? body.instruction : undefined,
+    force: Boolean(body.force),
+  });
+  return c.json({ ...res, rooms: kernel.listRooms() }, res.statusCode as 200);
+});
+
+app.post("/api/workflows/runs/:runId/longtasks", async (c) => {
+  const runId = c.req.param("runId");
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const stage = typeof body.stage === "string" ? (body.stage.trim() as WorkflowStageId) : "backend";
+  const command = typeof body.command === "string" ? body.command : "";
+  const res = await workflowRunner.launchLongTask({
+    runId,
+    stage,
+    command,
+    taskId: typeof body.taskId === "string" ? body.taskId : undefined,
+    cwd: typeof body.cwd === "string" ? body.cwd : undefined,
+    forceDetached: typeof body.forceDetached === "boolean" ? body.forceDetached : undefined,
+  });
+  return c.json(res, res.statusCode as 200);
+});
+
+app.get("/api/workflows/runs/:runId/longtasks", async (c) => {
+  const runId = c.req.param("runId");
+  const res = await workflowRunner.probeRunLongTasks(runId);
+  return c.json(res, res.statusCode as 200);
+});
+
+app.get("/api/workflows/events", (c) => {
+  const projectRoomId = c.req.query("projectRoomId")?.trim() || undefined;
+  const lastEventIdRaw = c.req.header("Last-Event-ID") || c.req.query("lastEventId");
+  const parsedLastId = lastEventIdRaw ? Number(lastEventIdRaw) : NaN;
+  const hasLastEventId = Number.isFinite(parsedLastId);
+
+  c.header("Content-Type", "text/event-stream; charset=utf-8");
+  c.header("Cache-Control", "no-cache, no-transform");
+  c.header("Connection", "keep-alive");
+  c.header("X-Accel-Buffering", "no");
+
+  return streamSSE(c, async (stream) => {
+    let writeChain = Promise.resolve();
+    let closed = false;
+    let resolveDone!: () => void;
+    const donePromise = new Promise<void>((r) => {
+      resolveDone = r;
+    });
+
+    let unsubscribe: (() => void) | null = null;
+    const closeSubscriber = () => {
+      if (closed) return;
+      closed = true;
+      unsubscribe?.();
+      unsubscribe = null;
+      resolveDone();
+    };
+
+    const enqueue = (fn: () => Promise<unknown>) => {
+      writeChain = writeChain
+        .then(async () => {
+          if (!closed) await fn();
+        })
+        .catch(() => {
+          closeSubscriber();
+        });
+    };
+
+    stream.onAbort(closeSubscriber);
+    const reqSignal = c.req.raw.signal;
+    if (reqSignal) {
+      if (reqSignal.aborted) {
+        closeSubscriber();
+      } else {
+        reqSignal.addEventListener("abort", closeSubscriber, { once: true });
+      }
+    }
+
+    enqueue(() => stream.write(": connected\n\n"));
+    if (!hasLastEventId) {
+      const snap = workflowRunner.listRuns(projectRoomId);
+      enqueue(() =>
+        stream.writeSSE({
+          event: "workflow_snapshot",
+          data: JSON.stringify({
+            type: "workflow_snapshot",
+            revision: snap.revision,
+            runs: snap.runs,
+          }),
+        }),
+      );
+    }
+
+    const heartbeat = setInterval(() => {
+      enqueue(() => stream.write(": ping\n\n"));
+    }, 20_000);
+
+    try {
+      if (!closed) {
+        unsubscribe = workflowRunner.subscribe(
+          (env) => {
+            if (
+              projectRoomId &&
+              "projectRoomId" in env.event &&
+              env.event.projectRoomId !== projectRoomId
+            ) {
+              return;
+            }
+            enqueue(() =>
+              stream.writeSSE({
+                id: String(env.id),
+                event: env.event.type,
+                data: JSON.stringify(env.event),
+              }),
+            );
+          },
+          hasLastEventId ? { lastEventId: parsedLastId, projectRoomId } : undefined,
+        );
+        await donePromise;
+      }
+    } finally {
+      clearInterval(heartbeat);
+      unsubscribe?.();
+      unsubscribe = null;
+      if (reqSignal) {
+        reqSignal.removeEventListener("abort", closeSubscriber);
+      }
+      await writeChain.catch(() => {});
+    }
+  });
+});
+
 app.get("/api/rooms/:id", (c) => {
   const room = kernel.getRoom(c.req.param("id"));
   if (!room) return c.json({ error: "Room not found" }, 404);
@@ -3557,6 +3861,7 @@ app.post("/api/mcp", async (c) => {
     coreCapabilities,
     workspaceHost,
     runtimeHost,
+    workflowHost,
   });
   if (res.status === 202 || !res.body) {
     return c.body(null, 202);

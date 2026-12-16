@@ -1,0 +1,771 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import {
+  buildClaudeSdkMcpServers,
+  buildClaudeSdkOptions,
+  buildCodexAppServerThreadParams,
+  buildCodexAppServerTurnParams,
+  buildCodexMcpConfigMap,
+  mapAuthPresetToClaudePermissionMode,
+  mapAuthPresetToCodexAppServer,
+  runClaudeAgentSdkTurn,
+  runCodexAppServerTurn,
+} from "@chat-sop/harness-pi";
+import {
+  SopKernel,
+  type WorkflowProfileConfig,
+  type WorkflowReviewFinding,
+  type WorkflowReviewRecord,
+  type WorkflowStageId,
+  type WorkflowStageRuntimeState,
+  type WorkflowStageTemplate,
+} from "@chat-sop/sop-kernel";
+import {
+  analyzeRoundEvolution,
+  checkAndReopenOnBotOverreach,
+  evaluateReviewGateAuthority,
+  extractLessonSignals,
+  isNitpickFinding,
+  runWorkflowRetrospective,
+} from "./workflow-governance.js";
+import {
+  cleanupOwnedLongTasks,
+  detectSystemdUser,
+  launchWorkflowLongTask,
+  probeWorkflowLongTask,
+} from "./workflow-longtask.js";
+import { WorkflowRunner } from "./workflow-runner.js";
+import {
+  FRONTEND_GUARDRAIL_HEADER,
+  WorkflowSkillError,
+  injectStageSkillBlock,
+  needsFrontendStyleGuardrail,
+  renderStageSkillBlock,
+  resolveWorkflowStageSkills,
+} from "./workflow-skills.js";
+
+function mkTempDir(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function initTempGitRepo(): string {
+  const dir = mkTempDir("tedcub-wf2-repo-");
+  execFileSync("git", ["init", "-b", "main"], { cwd: dir });
+  execFileSync("git", ["config", "user.name", "Tedcub Test"], { cwd: dir });
+  execFileSync("git", ["config", "user.email", "test@tedcub.local"], { cwd: dir });
+  fs.mkdirSync(path.join(dir, "backend"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "frontend"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "README.md"), "# Phase 2 Test Repo\n", "utf8");
+  fs.writeFileSync(path.join(dir, "backend", "api.ts"), "export const v = 1;\n", "utf8");
+  fs.writeFileSync(path.join(dir, "frontend", "App.tsx"), "export const App = () => null;\n", "utf8");
+  execFileSync("git", ["add", "."], { cwd: dir });
+  execFileSync("git", ["commit", "-m", "init"], { cwd: dir });
+  return dir;
+}
+
+function makeReviewRecord(round: number, findings: WorkflowReviewFinding[]): WorkflowReviewRecord {
+  const blocking = findings.filter((f) => f.severity === "P0" || f.severity === "P1").length;
+  const note = findings.filter((f) => f.severity === "P2").length;
+  return {
+    round,
+    subRoomId: "room_rev_1",
+    verdict: blocking === 0 ? "PASS" : "CHANGES_REQUESTED",
+    blockingCount: blocking,
+    noteCount: note,
+    summary: `Round ${round} summary`,
+    contractCheck: "OK",
+    findings,
+    requiredChecks: [],
+    recordedAt: new Date(Date.now() + round * 1000).toISOString(),
+  };
+}
+
+function makeStageTemplate(skills?: WorkflowStageTemplate["skills"]): WorkflowStageTemplate {
+  return {
+    primary: { mode: "openai-compatible", model: "m" },
+    fallbacks: [],
+    sameModelRetries: 1,
+    authPreset: "workspace",
+    ...(skills ? { skills } : {}),
+  };
+}
+
+// =========================================================================
+// 1. Governance: Round evolution, nitpick detection, authority & bot overreach
+// =========================================================================
+
+test("Phase 2.1: round evolution detects converging, nitpick_only, regression, and stagnant trends", () => {
+  const r1 = makeReviewRecord(1, [
+    {
+      severity: "P1",
+      owner: "backend",
+      category: "core_blocker",
+      location: "backend/api.ts:10",
+      problem: "Null pointer crash when payload is empty",
+      suggestion: "Validate payload",
+    },
+    {
+      severity: "P1",
+      owner: "backend",
+      category: "core_blocker",
+      location: "backend/auth.ts:22",
+      problem: "Missing auth check on delete endpoint",
+      suggestion: "Require admin role",
+    },
+  ]);
+
+  const r2Converging = makeReviewRecord(2, [
+    {
+      severity: "P1",
+      owner: "backend",
+      category: "core_blocker",
+      location: "backend/auth.ts:22",
+      problem: "Missing auth check on delete endpoint",
+      suggestion: "Require admin role",
+    },
+  ]);
+
+  const evConverging = analyzeRoundEvolution([r1, r2Converging]);
+  assert.deepEqual(evConverging.blockingCountsByRound, [2, 1]);
+  assert.equal(evConverging.fixedFromPrevious, 1);
+  assert.equal(evConverging.newlyIntroducedCount, 0);
+  assert.equal(evConverging.trend, "converging");
+
+  // Regression: new real blocker introduced -> count goes 2 -> 1 -> 2
+  const r3Regression = makeReviewRecord(3, [
+    r2Converging.findings[0]!,
+    {
+      severity: "P0",
+      owner: "backend",
+      category: "regression",
+      location: "backend/db.ts:40",
+      problem: "Transaction leak causes crash under concurrency",
+      suggestion: "Release client in finally block",
+    },
+  ]);
+  const evRegression = analyzeRoundEvolution([r1, r2Converging, r3Regression]);
+  assert.deepEqual(evRegression.blockingCountsByRound, [2, 1, 2]);
+  assert.equal(evRegression.newlyIntroducedCount, 1);
+  assert.equal(evRegression.newlyIntroducedBreakdown.realRegressionCount, 1);
+  assert.equal(evRegression.consecutiveRegressionRounds, 1);
+  assert.equal(evRegression.trend, "regression_detected");
+
+  // Nitpick classification
+  const nitpickFinding: WorkflowReviewFinding = {
+    severity: "P1",
+    owner: "frontend",
+    category: "edge_case_nitpick",
+    location: "frontend/App.tsx:5",
+    problem: "Button naming wording and minor comment spacing style",
+    suggestion: "Rename button label",
+  };
+  assert.equal(isNitpickFinding(nitpickFinding), true);
+
+  const r2NitpickOnly = makeReviewRecord(2, [nitpickFinding]);
+  const evNitpick = analyzeRoundEvolution([r1, r2NitpickOnly]);
+  assert.equal(evNitpick.allCurrentBlockersAreNitpick, true);
+  assert.equal(evNitpick.trend, "nitpick_only");
+});
+
+test("Phase 2.1: review gate authority machine-checks quota & escalations, and reopens on bot overreach", async () => {
+  const dataDir = mkTempDir("tedcub-wf2-gov-data-");
+  const repoDir = initTempGitRepo();
+  const worktreeBaseDir = mkTempDir("tedcub-wf2-gov-wt-");
+
+  try {
+    const kernel = new SopKernel({
+      dataDir,
+      rolloverSoftTokenLimit: 200_000,
+      rolloverWindowTurns: 8,
+    });
+    const projectRoom = kernel.createRoom({
+      name: "gov-proj · 项目 bot",
+      kind: "direct",
+    });
+
+    // Direct unit check on authority + overreach
+    const r1 = makeReviewRecord(1, [
+      {
+        severity: "P1",
+        owner: "backend",
+        category: "core_blocker",
+        location: "backend/api.ts:1",
+        problem: "Wrong status code returned",
+        suggestion: "Return 400",
+      },
+    ]);
+    const r2 = makeReviewRecord(2, [
+      {
+        severity: "P1",
+        owner: "backend",
+        category: "core_blocker",
+        location: "backend/api.ts:1",
+        problem: "Wrong status code returned",
+        suggestion: "Return 400",
+      },
+    ]);
+    const evStagnant = analyzeRoundEvolution([r1, r2]);
+    const authQuotaZero = evaluateReviewGateAuthority({
+      gateMode: "bot-auto",
+      needsFix: true,
+      evolution: evStagnant,
+      botAutoGateRoundsUsed: 2,
+      maxBotAutoGateRounds: 2,
+    });
+    assert.equal(authQuotaZero.mustEscalateToHuman, true);
+    assert.equal(authQuotaZero.authority, "human");
+    assert.ok(authQuotaZero.escalationReasons.includes("bot_auto_limit_exhausted"));
+
+    const overreach = checkAndReopenOnBotOverreach(
+      {
+        gateId: "gate-r2",
+        baseGateId: "gate-r2",
+        gateKind: "review",
+        round: 2,
+        reason: "Need review",
+        humanOnly: true,
+        recommendedChoice: "stop",
+        allowedChoices: ["fix-all", "summarize", "stop"],
+        summary: "Stagnant",
+        blockingCount: 1,
+        noteCount: 0,
+        openedAt: new Date().toISOString(),
+        authority: authQuotaZero,
+      },
+      "fix-all",
+      "Trying anyway",
+    );
+    assert.equal(overreach.rejected, true);
+    assert.equal(overreach.reopenedGate?.gateId, "gate-r2-human-1");
+    assert.equal(overreach.reopenedGate?.humanOnly, true);
+    assert.equal(overreach.reopenedGate?.rejectedBotAnswers?.length, 1);
+
+    // End-to-end integration inside WorkflowRunner: bot-auto gate with quota=1
+    let reviewCalls = 0;
+    const runner = new WorkflowRunner({
+      kernel,
+      dataDir,
+      worktreeBaseDir,
+      getEnabledModes: () => new Set(["openai-compatible", "claude-cli", "codex-cli", "gemini-cli"]),
+      executeTurn: async (req): Promise<{ ok: boolean; text: string }> => {
+        if (req.stage === "review") {
+          reviewCalls++;
+          // Round 1: 1 blocker -> auto repair; Round 2 (maxRounds=2): introduces a NEW real regression -> gate opens for bot-auto with allowedBotChoices excluding "fix-all"
+          const findings: WorkflowReviewFinding[] =
+            reviewCalls === 1
+              ? [
+                  {
+                    severity: "P1",
+                    owner: "backend",
+                    category: "core_blocker",
+                    location: "backend/api.ts:1",
+                    problem: "Bug A",
+                    suggestion: "Fix A",
+                  },
+                ]
+              : reviewCalls === 2
+                ? [
+                    {
+                      severity: "P1",
+                      owner: "backend",
+                      category: "core_blocker",
+                      location: "backend/api.ts:1",
+                      problem: "Bug A",
+                      suggestion: "Fix A",
+                    },
+                    {
+                      severity: "P0",
+                      owner: "backend",
+                      category: "regression",
+                      location: "backend/db.ts:44",
+                      problem: "New transaction crash regression introduced during fix",
+                      suggestion: "Revert transaction change",
+                    },
+                  ]
+                : [];
+          const blocking = findings.length;
+          const reviewObj = {
+            verdict: blocking === 0 ? "PASS" : "CHANGES_REQUESTED",
+            summary: `round ${reviewCalls}`,
+            contractCheck: "OK",
+            findings,
+            requiredChecks: [],
+          };
+          return {
+            ok: true,
+            text: `review round ${reviewCalls}\n\n\`\`\`json:workflow-review\n${JSON.stringify(reviewObj)}\n\`\`\``,
+          };
+        }
+        return { ok: true, text: `${req.stage} ok` };
+      },
+    });
+
+    const run = await runner.startRun({
+      projectRoomId: projectRoom.id,
+      projectRoot: repoDir,
+      task: "Test bot-auto gate quota and overreach reopen",
+      profile: "default",
+      useWorktree: true,
+      skipFrontend: true,
+      maxRounds: 1,
+      gateMode: "bot-auto",
+      maxBotAutoGateRounds: 1,
+    });
+
+    const atGate = await runner.waitForSettled(run.runId, 15_000);
+    assert.equal(atGate?.status, "waiting_gate");
+    assert.ok(atGate?.activeGate?.evolution);
+    assert.deepEqual(atGate?.activeGate?.evolution?.blockingCountsByRound, [1, 2]);
+    assert.equal(atGate?.activeGate?.evolution?.trend, "regression_detected");
+    assert.equal(atGate?.activeGate?.authority?.authority, "project-bot");
+    assert.equal(atGate?.activeGate?.authority?.botAutoGateRoundsRemaining, 1);
+
+    // 1) Bot tries an unauthorized choice ("fix-all" is forbidden when a real regression was introduced!)
+    const rejected = await runner.answerGate({
+      runId: run.runId,
+      gateId: atGate!.activeGate!.gateId,
+      choice: "fix-all",
+      decidedBy: "project-bot",
+      reason: "Blind retry",
+    });
+    assert.equal(rejected.ok, false);
+    assert.equal(rejected.statusCode, 403);
+    assert.ok(rejected.run?.activeGate?.humanOnly, "Gate must reopen locked to humanOnly");
+    assert.match(rejected.run?.activeGate?.gateId || "", /-human-1$/);
+    assert.equal(rejected.run?.activeGate?.rejectedBotAnswers?.length, 1);
+
+    // 2) Human steps in and approves fix-all -> round 3 passes -> review-pass gate opens for bot-auto
+    const humanRes = await runner.answerGate({
+      runId: run.runId,
+      gateId: rejected.run!.activeGate!.gateId,
+      choice: "fix-all",
+      decidedBy: "human",
+      reason: "Finish Bug B",
+    });
+    assert.equal(humanRes.ok, true);
+
+    const passGate = await runner.waitForSettled(run.runId, 15_000);
+    assert.equal(passGate?.status, "waiting_gate");
+    assert.equal(passGate?.activeGate?.blockingCount, 0);
+    assert.equal(passGate?.activeGate?.recommendedChoice, "summarize");
+    assert.equal(passGate?.activeGate?.authority?.authority, "project-bot");
+
+    // 3) Now project-bot legitimately approves entering summary
+    const botSummarize = await runner.answerGate({
+      runId: run.runId,
+      gateId: passGate!.activeGate!.gateId,
+      choice: "summarize",
+      decidedBy: "project-bot",
+      reason: "All blockers resolved",
+    });
+    assert.equal(botSummarize.ok, true);
+
+    const finalState = await runner.waitForSettled(run.runId, 15_000);
+    assert.equal(finalState?.status, "awaiting_final_review");
+    // Retrospective ran read-only and extracted signals from multi-round review/gate history!
+    assert.ok(finalState?.retrospective);
+    assert.equal(finalState?.retrospective?.status, "written");
+    assert.ok((finalState?.retrospective?.extractedCount || 0) >= 1);
+    assert.ok(finalState?.retrospective?.writtenPaths.some((p) => fs.existsSync(p)));
+
+    await runner.finalizeRun({ runId: run.runId, action: "cleanup_worktrees", force: true });
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(worktreeBaseDir, { recursive: true, force: true });
+  }
+});
+
+// =========================================================================
+// 2. Dual-Track Stage Skills (required / available, preflight, guardrail)
+// =========================================================================
+
+test("Phase 2.2: dual-track skills resolve, hash, inject prompts, enforce frontend guardrail, and fail fast on missing skills", () => {
+  const root = mkTempDir("tedcub-wf2-skills-");
+  try {
+    const skillADir = path.join(root, "skills", "skill-alpha");
+    const skillBDir = path.join(root, "skills", "skill-beta");
+    const uiSkillDir = path.join(root, "skills", "gemini-frontend-design");
+    fs.mkdirSync(skillADir, { recursive: true });
+    fs.mkdirSync(skillBDir, { recursive: true });
+    fs.mkdirSync(uiSkillDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(skillADir, "SKILL.md"),
+      "---\nname: skill-alpha\ndescription: Alpha skill desc\n---\n# Alpha Rule\nAlways validate inputs.\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(skillBDir, "SKILL.md"),
+      "---\nname: skill-beta\ndescription: Beta skill desc\n---\n# Beta Rule\nCheck edge cases.\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(uiSkillDir, "SKILL.md"),
+      "---\nname: gemini-frontend-design\ndescription: UI design\n---\n# UI Design\nUse cohesive palette.\n",
+      "utf8",
+    );
+
+    const searchDirs = [{ dir: path.join(root, "skills"), source: "test-skills" }];
+    const emptyProfile: WorkflowProfileConfig = {
+      description: "test",
+      stages: {
+        research: makeStageTemplate({ available: ["skill-beta"] }),
+        backend: makeStageTemplate(),
+        frontend: makeStageTemplate(),
+        review: makeStageTemplate(),
+        summary: makeStageTemplate(),
+      },
+    };
+
+    // Append mode merges profile available skills + task required/available
+    const resolved = resolveWorkflowStageSkills({
+      profile: emptyProfile,
+      profileName: "test",
+      skillMode: "append",
+      skills: {
+        research: { required: ["skill-alpha"] },
+        frontend: { required: ["skill-alpha"] },
+      },
+      searchDirs,
+      allowedRoots: [root],
+    });
+
+    assert.equal(resolved.resolvedSkills.research.required.length, 1);
+    assert.equal(resolved.resolvedSkills.research.required[0]!.name, "skill-alpha");
+    assert.match(resolved.resolvedSkills.research.required[0]!.sha256, /^[0-9a-f]{64}$/);
+    assert.equal(resolved.resolvedSkills.research.available.length, 1);
+    assert.equal(resolved.resolvedSkills.research.available[0]!.name, "skill-beta");
+
+    // Frontend without UI design skill triggers style preservation guardrail
+    assert.equal(needsFrontendStyleGuardrail(resolved.resolvedSkills.frontend.required), true);
+    const feBlock = renderStageSkillBlock("frontend", resolved.resolvedSkills.frontend);
+    assert.ok(feBlock.includes(FRONTEND_GUARDRAIL_HEADER));
+    assert.ok(feBlock.includes("skill-alpha"));
+    assert.ok(feBlock.includes(path.join(skillADir, "SKILL.md")));
+    assert.ok(feBlock.includes("sha256:"));
+
+    // Frontend WITH gemini-frontend-design does NOT trigger preserve-style guardrail
+    const resolvedWithUi = resolveWorkflowStageSkills({
+      profile: emptyProfile,
+      profileName: "test",
+      skillMode: "replace",
+      skills: {
+        frontend: { required: ["gemini-frontend-design"] },
+      },
+      searchDirs,
+      allowedRoots: [root],
+    });
+    assert.equal(needsFrontendStyleGuardrail(resolvedWithUi.resolvedSkills.frontend.required), false);
+
+    // Inject into brief
+    const brief = injectStageSkillBlock("Base brief text", feBlock);
+    assert.ok(brief.startsWith("Base brief text"));
+    assert.ok(brief.includes("skill-alpha"));
+
+    // Preflight failure when skill does not exist
+    assert.throws(
+      () =>
+        resolveWorkflowStageSkills({
+          profile: emptyProfile,
+          profileName: "test",
+          skills: { backend: { required: ["non-existent-skill-xyz"] } },
+          searchDirs,
+          allowedRoots: [root],
+        }),
+      (err: unknown) => err instanceof WorkflowSkillError,
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// =========================================================================
+// 3. Long-Task Isolation (systemd-user / detached), Lost-Process Grace, Scoped Cleanup
+// =========================================================================
+
+test("Phase 2.3: long-task launch, exit receipt, bounded lost-process convergence, and scoped cleanup", async () => {
+  const runDir = mkTempDir("tedcub-wf2-lt-");
+  try {
+    // 1) Quick exiting task -> receipt captured immediately
+    const quick = await launchWorkflowLongTask({
+      runId: "wf_test_lt",
+      stage: "backend",
+      taskId: "quick-ok",
+      command: "echo HELLO_LT && exit 0",
+      cwd: runDir,
+      runDir,
+      forceDetached: true,
+    });
+    assert.equal(quick.ownedByRun, true);
+    assert.equal(quick.launchMode, "detached");
+
+    let probed = quick;
+    for (let i = 0; i < 30; i++) {
+      probed = await probeWorkflowLongTask(probed);
+      if (probed.status !== "running") break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(probed.status, "done");
+    assert.equal(probed.exitCode, 0);
+    const logContent = fs.readFileSync(probed.logPath, "utf8");
+    assert.ok(logContent.includes("HELLO_LT"));
+    assert.ok(logContent.includes("__TEDCUB_EXIT:0__"));
+
+    // 2) Bounded grace period on lost process without receipt
+    const ghostRecord = {
+      taskId: "ghost-1",
+      runId: "wf_test_lt",
+      stage: "backend" as const,
+      command: "sleep 1",
+      cwd: runDir,
+      launchMode: "detached" as const,
+      pid: 99999999,
+      wrapperPid: 99999998,
+      logPath: path.join(runDir, "ghost.log"),
+      metaPath: path.join(runDir, "ghost.meta.json"),
+      status: "running" as const,
+      ownedByRun: true,
+      startedAt: new Date().toISOString(),
+    };
+    const t0 = Date.now();
+    const p1 = await probeWorkflowLongTask(ghostRecord, {
+      grace: { minProbes: 2, minMs: 500 },
+      nowMs: t0,
+    });
+    assert.equal(p1.status, "running", "First lost probe stays within grace window");
+    assert.equal(p1.processLostCount, 1);
+
+    const p2 = await probeWorkflowLongTask(p1, {
+      grace: { minProbes: 2, minMs: 500 },
+      nowMs: t0 + 600,
+    });
+    assert.equal(p2.status, "failed", "Second lost probe past minMs converges to failed");
+    assert.match(p2.summary || "", /process_lost_without_receipt/);
+
+    // 3) Scoped cleanup stops ONLY ownedByRun tasks and skips external tasks
+    const sleepTask = await launchWorkflowLongTask({
+      runId: "wf_test_lt",
+      stage: "backend",
+      taskId: "long-sleep",
+      command: "sleep 60",
+      cwd: runDir,
+      runDir,
+      forceDetached: true,
+    });
+    const externalRecord = {
+      ...sleepTask,
+      taskId: "external-untouched",
+      ownedByRun: false,
+      pid: 99999997,
+    };
+    const cleaned = await cleanupOwnedLongTasks([sleepTask, externalRecord]);
+    assert.deepEqual(cleaned.cleanedTaskIds, ["long-sleep"]);
+    assert.deepEqual(cleaned.skippedExternalTaskIds, ["external-untouched"]);
+    assert.equal(cleaned.tasks[0]!.status, "stopped");
+    assert.equal(cleaned.tasks[1]!.status, "running");
+
+    // 4) If systemd --user is available on this Linux host, smoke-test systemd-user mode too!
+    const hasSystemd = await detectSystemdUser();
+    if (hasSystemd) {
+      const sdTask = await launchWorkflowLongTask({
+        runId: "wf_test_sd",
+        stage: "backend",
+        taskId: "sd-smoke",
+        command: "echo SYSTEMD_USER_OK && exit 0",
+        cwd: runDir,
+        runDir,
+        forceDetached: false,
+      });
+      assert.equal(sdTask.launchMode, "systemd-user");
+      assert.ok(sdTask.unitName?.startsWith("tedcub-wf-"));
+      let sdProbed = sdTask;
+      for (let i = 0; i < 40; i++) {
+        sdProbed = await probeWorkflowLongTask(sdProbed);
+        if (sdProbed.status !== "running") break;
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      assert.equal(sdProbed.status, "done");
+      assert.equal(sdProbed.exitCode, 0);
+      assert.ok(fs.readFileSync(sdProbed.logPath, "utf8").includes("SYSTEMD_USER_OK"));
+    }
+  } finally {
+    fs.rmSync(runDir, { recursive: true, force: true });
+  }
+});
+
+// =========================================================================
+// 4. Read-Only Retrospective Extraction & Graceful Degradation
+// =========================================================================
+
+test("Phase 2.4: retrospective extracts signals, writes markdown drafts, and degrades gracefully on write error", () => {
+  const runDir = mkTempDir("tedcub-wf2-retro-");
+  try {
+    const emptyStages = {} as Record<WorkflowStageId, WorkflowStageRuntimeState>;
+    const reviews = [
+      makeReviewRecord(1, [
+        {
+          severity: "P1",
+          owner: "backend",
+          category: "core_blocker",
+          location: "backend/api.ts:12",
+          problem: "Unhandled promise rejection on DB timeout",
+          suggestion: "Wrap in try/catch",
+        },
+      ]),
+      makeReviewRecord(2, []),
+    ];
+
+    const signals = extractLessonSignals({
+      reviews,
+      gateDecisions: [],
+      stages: emptyStages,
+    });
+    assert.ok(signals.length >= 1);
+
+    const written = runWorkflowRetrospective({
+      runId: "wf_retro_1",
+      projectRoot: "/tmp/proj",
+      projectSlug: "proj",
+      runDir,
+      reviews,
+      gateDecisions: [],
+      stages: emptyStages,
+    });
+    assert.equal(written.status, "written");
+    assert.equal(written.writtenPaths.length, 1);
+    assert.ok(fs.readFileSync(written.writtenPaths[0]!, "utf8").includes("Unhandled promise rejection"));
+
+    // Graceful degradation on I/O failure (must NEVER throw)
+    const degraded = runWorkflowRetrospective({
+      runId: "wf_retro_2",
+      projectRoot: "/tmp/proj",
+      projectSlug: "proj",
+      runDir,
+      reviews,
+      gateDecisions: [],
+      stages: emptyStages,
+      writeFile: () => {
+        throw new Error("EACCES: read-only filesystem");
+      },
+    });
+    assert.equal(degraded.status, "degraded");
+    assert.match(degraded.warning || "", /EACCES/);
+  } finally {
+    fs.rmSync(runDir, { recursive: true, force: true });
+  }
+});
+
+// =========================================================================
+// 5. Claude Agent SDK & Codex App-Server Protocol Builders + CLI Fallback
+// =========================================================================
+
+test("Phase 2.5: Claude Agent SDK and Codex App-Server parameter mapping and transport override fallback", async () => {
+  // Claude Agent SDK permission mapping & option builder
+  assert.equal(mapAuthPresetToClaudePermissionMode("readonly"), "plan");
+  assert.equal(mapAuthPresetToClaudePermissionMode("workspace"), "acceptEdits");
+  assert.equal(mapAuthPresetToClaudePermissionMode("full-auto"), "bypassPermissions");
+
+  const claudeMcp = buildClaudeSdkMcpServers([
+    {
+      name: "tedcub",
+      type: "http",
+      url: "http://127.0.0.1:3789/mcp",
+      headers: [{ name: "Authorization", value: "Bearer tok" }],
+    },
+    { name: "local", type: "stdio", command: "node", args: ["bridge.js"] },
+  ]);
+  assert.deepEqual(claudeMcp?.tedcub, {
+    type: "http",
+    url: "http://127.0.0.1:3789/mcp",
+    headers: { Authorization: "Bearer tok" },
+  });
+  assert.deepEqual(claudeMcp?.local, {
+    type: "stdio",
+    command: "node",
+    args: ["bridge.js"],
+  });
+
+  const claudeOpts = buildClaudeSdkOptions({
+    binary: "claude",
+    model: "claude-opus-4-6",
+    effort: "high",
+    cwd: "/tmp",
+    authPreset: "workspace",
+    rawSessionId: "sess-123",
+    mcpServers: [{ name: "tedcub", type: "http", url: "http://127.0.0.1:3789/mcp" }],
+    abortController: new AbortController(),
+  });
+  assert.equal(claudeOpts.model, "claude-opus-4-6");
+  assert.equal(claudeOpts.effort, "high");
+  assert.equal(claudeOpts.permissionMode, "acceptEdits");
+  assert.equal(claudeOpts.resume, "sess-123");
+
+  // Codex App-Server permission mapping & thread/turn param builders
+  assert.deepEqual(mapAuthPresetToCodexAppServer("readonly"), {
+    approvalPolicy: "on-request",
+    sandbox: "read-only",
+  });
+  assert.deepEqual(mapAuthPresetToCodexAppServer("workspace"), {
+    approvalPolicy: "never",
+    sandbox: "workspace-write",
+  });
+  assert.deepEqual(mapAuthPresetToCodexAppServer("full-auto"), {
+    approvalPolicy: "never",
+    sandbox: "danger-full-access",
+  });
+
+  const codexMcp = buildCodexMcpConfigMap([
+    { name: "tedcub", type: "http", url: "http://127.0.0.1:3789/mcp" },
+  ]) as { mcp_servers?: Record<string, unknown> } | undefined;
+  assert.deepEqual(codexMcp?.mcp_servers?.tedcub, { url: "http://127.0.0.1:3789/mcp" });
+
+  const threadParams = buildCodexAppServerThreadParams({
+    model: "gpt-5.4",
+    cwd: "/tmp",
+    authPreset: "workspace",
+    mcpServers: [{ name: "tedcub", type: "http", url: "http://127.0.0.1:3789/mcp" }],
+  });
+  assert.equal(threadParams.model, "gpt-5.4");
+  assert.equal(threadParams.sandbox, "workspace-write");
+  assert.equal(threadParams.approvalPolicy, "never");
+
+  const turnParams = buildCodexAppServerTurnParams({
+    threadId: "thr_1",
+    prompt: "Hello",
+    model: "gpt-5.4",
+    effort: "high",
+    cwd: "/tmp",
+  });
+  assert.equal(turnParams.threadId, "thr_1");
+  assert.equal(turnParams.effort, "high");
+  assert.deepEqual(turnParams.input, [{ type: "text", text: "Hello", text_elements: [] }]);
+
+  // Transport override forces clean null fallback to CLI
+  const prevClaude = process.env.TEDCUB_CLAUDE_TRANSPORT;
+  const prevCodex = process.env.TEDCUB_CODEX_TRANSPORT;
+  try {
+    process.env.TEDCUB_CLAUDE_TRANSPORT = "cli";
+    process.env.TEDCUB_CODEX_TRANSPORT = "cli";
+    const claudeFallback = await runClaudeAgentSdkTurn({
+      binary: "claude",
+      scopeSessionId: (s: string) => `claude:${s}`,
+      opts: { model: "claude-opus-4-6", prompt: "hi" },
+    });
+    const codexFallback = await runCodexAppServerTurn({
+      binary: "codex",
+      scopeSessionId: (s: string) => `codex:${s}`,
+      opts: { model: "gpt-5.4", prompt: "hi" },
+    });
+    assert.equal(claudeFallback, null);
+    assert.equal(codexFallback, null);
+  } finally {
+    if (prevClaude === undefined) delete process.env.TEDCUB_CLAUDE_TRANSPORT;
+    else process.env.TEDCUB_CLAUDE_TRANSPORT = prevClaude;
+    if (prevCodex === undefined) delete process.env.TEDCUB_CODEX_TRANSPORT;
+    else process.env.TEDCUB_CODEX_TRANSPORT = prevCodex;
+  }
+});

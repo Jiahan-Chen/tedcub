@@ -1,4 +1,4 @@
-import type { Persona, VirtualRoom } from "../../api";
+import { isWorkflowSubRoom, type Persona, type VirtualRoom } from "../../api";
 import type {
   ComposerPluginContext,
   ComposerSuggestion,
@@ -61,6 +61,8 @@ function collectRecentMentionTargets(
     }
 
     if (room.kind !== "direct") continue;
+    // Never surface workflow stage sub-rooms in `@` mentions
+    if (isWorkflowSubRoom(room)) continue;
     // Exclude auto-spawned ephemeral squad sub-rooms unless pinned or explicitly opened
     if (!isPinned && room.parentGroupId && !room.userInitiatedDirect) continue;
     const primary =

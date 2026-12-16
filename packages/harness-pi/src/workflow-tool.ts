@@ -1,0 +1,260 @@
+import type {
+  SopKernel,
+  WorkflowGateChoice,
+  WorkflowModelCandidate,
+  WorkflowReviewOutput,
+  WorkflowSkillMode,
+  WorkflowStageId,
+  WorkflowStageSkillsInput,
+} from "@chat-sop/sop-kernel";
+import type { McpToolDefinition } from "./mcp-bridge.js";
+
+export interface WorkflowStartToolRequest {
+  projectRoomId: string;
+  projectRoot: string;
+  task: string;
+  constraints?: string;
+  proposalId?: string;
+  profile?: string;
+  useWorktree?: boolean;
+  baseRef?: string;
+  maxRounds?: number;
+  gateMode?: "bot-auto" | "human";
+  maxBotAutoGateRounds?: number;
+  maxBotAutoHandoffRetries?: number;
+  maxBotAutoLongTaskContinues?: number;
+  skillMode?: WorkflowSkillMode;
+  skills?: Partial<Record<WorkflowStageId, WorkflowStageSkillsInput>>;
+  skipFrontend?: boolean;
+  skipBackend?: boolean;
+  models?: Partial<Record<WorkflowStageId, WorkflowModelCandidate>>;
+}
+
+export interface WorkflowToolHost {
+  startRun(req: WorkflowStartToolRequest): Promise<{ ok: boolean; runId?: string; message: string; error?: string }>;
+  getRunStatus(runId: string): { ok: boolean; summary: string; data?: unknown };
+  listRuns(projectRoomId?: string): { ok: boolean; summary: string; data?: unknown };
+  answerGate(req: {
+    runId: string;
+    gateId: string;
+    choice: WorkflowGateChoice;
+    /** Forced to "project-bot" by the tool layer so models can never spoof "human". */
+    decidedBy: "project-bot";
+    reason?: string;
+  }): Promise<{ ok: boolean; statusCode?: number; message: string }>;
+  stopRun(runId: string, reason?: string): Promise<{ ok: boolean; message: string }>;
+  submitReview(req: {
+    roomId: string;
+    payload: Record<string, unknown>;
+  }): Promise<{ ok: boolean; message: string; normalized?: WorkflowReviewOutput }>;
+}
+
+export const TEDCUB_WORKFLOW_TOOL: McpToolDefinition = {
+  name: "tedcub_workflow",
+  description:
+    "管理 Tedcub 原生 5 阶段研发工作流（调研 -> 前后端并行 worktree -> 独立审阅 ⇄ 返修 -> 提交前总审）。支持 action=start 启动新草案 run、status 查单 run 详情、list 列出当前项目母房的 runs、answer_gate 答复当前关口（工具层强制标注 decidedBy=project-bot，无法绕过人类关口）、stop 停止运行并保留全部子房与 worktree 现场。",
+  inputSchema: {
+    type: "object",
+    properties: {
+      action: {
+        type: "string",
+        enum: ["start", "status", "list", "answer_gate", "stop"],
+        description: "操作类型",
+      },
+      runId: { type: "string", description: "工作流 runId（status / answer_gate / stop 必填）" },
+      projectRoot: { type: "string", description: "目标项目物理目录绝对路径（start 必填）" },
+      task: { type: "string", description: "本次研发任务描述（start 必填）" },
+      constraints: { type: "string", description: "额外约束与验收要求（start 可选）" },
+      proposalId: { type: "string", description: "关联提案 ID（start 可选）" },
+      profile: {
+        type: "string",
+        description: "阶段模板名：default / local-only / magpie-only（start 可选）",
+      },
+      useWorktree: { type: "boolean", description: "是否默认启用独立 git worktree 隔离（默认 true）" },
+      baseRef: { type: "string", description: "worktree 起点 Git 引用（默认 HEAD）" },
+      maxRounds: { type: "number", description: "自动审阅返修最大轮次（默认 5）" },
+      gateMode: {
+        type: "string",
+        enum: ["bot-auto", "human"],
+        description: "关口模式：bot-auto（默认，常规关口项目 bot 可答）或 human（仅主人拍板）",
+      },
+      maxBotAutoGateRounds: { type: "number", description: "项目 bot 自主续修额度（默认 3）" },
+      skillMode: {
+        type: "string",
+        enum: ["replace", "append"],
+        description: "阶段双轨技能合并模式：replace（默认）或 append",
+      },
+      skills: {
+        type: "object",
+        description: "按阶段覆盖技能配置（{ research/backend/frontend/review/summary: string[] | { available?, required? } }）",
+      },
+      skipFrontend: { type: "boolean", description: "是否跳过前端阶段（默认 false）" },
+      skipBackend: { type: "boolean", description: "是否跳过后端阶段（默认 false）" },
+      gateId: { type: "string", description: "当前打开的关口 ID（answer_gate 必填）" },
+      choice: {
+        type: "string",
+        enum: [
+          "summarize",
+          "fix-all",
+          "instruct-frontend",
+          "instruct-backend",
+          "instruct-contract",
+          "stop",
+          "retry",
+          "continue",
+          "provide-input",
+        ],
+        description: "关口决策动作（answer_gate 必填）",
+      },
+      reason: { type: "string", description: "决策理由或返修指示（instruct-* 必填）" },
+    },
+    required: ["action"],
+  },
+};
+
+export const TEDCUB_WORKFLOW_SUBMIT_REVIEW_TOOL: McpToolDefinition = {
+  name: "tedcub_workflow_submit_review",
+  description:
+    "工作流审阅阶段专用提交工具：提交结构化代码审阅结论（WorkflowReviewOutput）。在完成对前后端 worktree diff、测试与接口契约的独立审阅后必须调用此工具提交结构化 findings。",
+  inputSchema: {
+    type: "object",
+    properties: {
+      verdict: {
+        type: "string",
+        enum: ["PASS", "PASS_WITH_NOTES", "CHANGES_REQUESTED"],
+        description: "审阅结论：存在任意 P0/P1 必须为 CHANGES_REQUESTED",
+      },
+      summary: { type: "string", description: "本轮审阅总体结论" },
+      contractCheck: { type: "string", description: "接口契约一致性核对结论" },
+      requiredChecks: {
+        type: "array",
+        items: { type: "string" },
+        description: "本轮核查或要求复跑的验证命令清单",
+      },
+      findings: {
+        type: "array",
+        description: "结构化缺陷与建议清单",
+        items: {
+          type: "object",
+          properties: {
+            severity: { type: "string", enum: ["P0", "P1", "P2"] },
+            owner: { type: "string", enum: ["frontend", "backend", "contract"] },
+            location: { type: "string", description: "文件路径:行号或符号名" },
+            problem: { type: "string", description: "具体影响、复现或代码证据" },
+            suggestion: { type: "string", description: "最小修复建议与针对性复验方式" },
+            category: {
+              type: "string",
+              enum: ["core_blocker", "regression", "edge_case_nitpick"],
+            },
+            introducedInRound: { type: "boolean" },
+          },
+          required: ["severity", "owner", "location", "problem", "suggestion"],
+        },
+      },
+    },
+    required: ["verdict", "summary", "contractCheck", "findings", "requiredChecks"],
+  },
+};
+
+export async function executeWorkflowTool(
+  kernel: SopKernel,
+  roomId: string | undefined,
+  args: Record<string, unknown>,
+  host: WorkflowToolHost,
+): Promise<{ ok: boolean; text: string }> {
+  const action = String(args.action || "").trim();
+  const callerRoom = roomId ? kernel.getRoom(roomId) : null;
+  const projectRoomId =
+    callerRoom?.subRoomOrigin === "workflow" && callerRoom.workflowMeta?.projectRoomId
+      ? callerRoom.workflowMeta.projectRoomId
+      : roomId || "";
+
+  if (action === "list") {
+    const res = host.listRuns(projectRoomId || undefined);
+    return { ok: res.ok, text: res.summary };
+  }
+
+  if (action === "status") {
+    const runId = String(args.runId || "").trim();
+    if (!runId) return { ok: false, text: "缺少必填参数 runId。" };
+    const res = host.getRunStatus(runId);
+    return { ok: res.ok, text: res.summary };
+  }
+
+  if (action === "start") {
+    if (!projectRoomId) {
+      return { ok: false, text: "无法确定所属项目母房 roomId，无法启动工作流。" };
+    }
+    const projectRoot = String(args.projectRoot || "").trim();
+    const task = String(args.task || "").trim();
+    if (!projectRoot || !task) {
+      return { ok: false, text: "启动工作流必须提供 projectRoot 与 task。" };
+    }
+    const res = await host.startRun({
+      projectRoomId,
+      projectRoot,
+      task,
+      constraints: typeof args.constraints === "string" ? args.constraints : undefined,
+      proposalId: typeof args.proposalId === "string" ? args.proposalId : undefined,
+      profile: typeof args.profile === "string" ? args.profile : undefined,
+      useWorktree: typeof args.useWorktree === "boolean" ? args.useWorktree : undefined,
+      baseRef: typeof args.baseRef === "string" ? args.baseRef : undefined,
+      maxRounds: typeof args.maxRounds === "number" ? args.maxRounds : undefined,
+      gateMode:
+        args.gateMode === "human" || args.gateMode === "bot-auto" ? args.gateMode : undefined,
+      maxBotAutoGateRounds:
+        typeof args.maxBotAutoGateRounds === "number" ? args.maxBotAutoGateRounds : undefined,
+      skillMode:
+        args.skillMode === "replace" || args.skillMode === "append" ? args.skillMode : undefined,
+      skills:
+        args.skills && typeof args.skills === "object" && !Array.isArray(args.skills)
+          ? (args.skills as Partial<Record<WorkflowStageId, WorkflowStageSkillsInput>>)
+          : undefined,
+      skipFrontend: typeof args.skipFrontend === "boolean" ? args.skipFrontend : undefined,
+      skipBackend: typeof args.skipBackend === "boolean" ? args.skipBackend : undefined,
+    });
+    return { ok: res.ok, text: res.ok ? res.message : res.error || res.message };
+  }
+
+  if (action === "answer_gate") {
+    const runId = String(args.runId || "").trim();
+    const gateId = String(args.gateId || "").trim();
+    const choice = String(args.choice || "").trim() as WorkflowGateChoice;
+    if (!runId || !gateId || !choice) {
+      return { ok: false, text: "answer_gate 必须提供 runId、gateId 与 choice。" };
+    }
+    // Security invariant: tool-layer calls ALWAYS enforce decidedBy="project-bot".
+    const res = await host.answerGate({
+      runId,
+      gateId,
+      choice,
+      decidedBy: "project-bot",
+      reason: typeof args.reason === "string" ? args.reason : undefined,
+    });
+    return { ok: res.ok, text: res.message };
+  }
+
+  if (action === "stop") {
+    const runId = String(args.runId || "").trim();
+    if (!runId) return { ok: false, text: "stop 必须提供 runId。" };
+    const res = await host.stopRun(
+      runId,
+      typeof args.reason === "string" ? args.reason : undefined,
+    );
+    return { ok: res.ok, text: res.message };
+  }
+
+  return { ok: false, text: `不支持的 tedcub_workflow action：${action || "(空)"}` };
+}
+
+export async function executeWorkflowSubmitReviewTool(
+  roomId: string | undefined,
+  args: Record<string, unknown>,
+  host: WorkflowToolHost,
+): Promise<{ ok: boolean; text: string }> {
+  if (!roomId) {
+    return { ok: false, text: "缺少当前审阅子房 roomId，无法提交结构化审阅。" };
+  }
+  const res = await host.submitReview({ roomId, payload: args });
+  return { ok: res.ok, text: res.message };
+}

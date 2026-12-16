@@ -4,6 +4,8 @@ import { AlertTriangle, EyeOff, FolderOpen, RotateCcw, Users } from "lucide-reac
 import { Toaster, toast } from "sonner";
 import {
   api,
+  isHiddenChildSubRoom,
+  isWorkflowSubRoom,
   type ApprovalDecision,
   type ChatAttachment,
   type ChatMessage,
@@ -26,6 +28,7 @@ import {
   type TrailEntry,
   type TurnTrace,
   type VirtualRoom,
+  type WorkflowRunState,
 } from "./api";
 import { ActivityRail } from "./components/ActivityRail";
 import { ChatInfoSheet } from "./components/ChatInfoSheet";
@@ -139,6 +142,12 @@ import {
   IOS_SIMULATOR_TAB_ID,
   IosSimulatorTab,
 } from "./plugins/ios-simulator";
+import {
+  createWorkflowBoardTab,
+  WORKFLOW_BOARD_PLUGIN_ID,
+  WorkflowBoardTab,
+} from "./plugins/workflow-board";
+import type { WorkflowStageLivePatch } from "./plugins/workflow-board/WorkflowBoardTab";
 import {
   DEFAULT_FONT_SCALE,
   formatChatBodyFontPx,
@@ -480,6 +489,12 @@ export default function App() {
     Record<string, SquadLiveFlowSnapshot>
   >({});
   const [pausedSquadRecord, setPausedSquadRecord] = useState<SquadDispatchRunRecord | null>(null);
+
+  // Native Multi-Stage Workflow Runner state (authoritative backend runs + live stage telemetry)
+  const [workflowRuns, setWorkflowRuns] = useState<WorkflowRunState[]>([]);
+  const [workflowLiveStageByKey, setWorkflowLiveStageByKey] = useState<
+    Record<string, WorkflowStageLivePatch>
+  >({});
 
   // Clean WeChat-style dialogs (restored from persisted workspace state on refresh)
   const [profilePersona, setProfilePersona] = useState<Persona | null>(null);
@@ -913,7 +928,7 @@ export default function App() {
     setUiPlugins((prev) => {
       const next = { ...prev, [id]: !prev[id] };
       saveUiPluginStates(next);
-      if (!next[id] && (id === "squad-board" || id === "scheduler")) {
+      if (!next[id] && (id === "squad-board" || id === "workflow-board" || id === "scheduler")) {
         setRightPaneTabs((prevTabs) => {
           const remaining = prevTabs.filter((t) => t.pluginId !== id);
           if (remaining.length === 0) {
@@ -1643,6 +1658,64 @@ export default function App() {
       },
     });
   }, [lanReady, invalidateRoomMessagesCache, loadRoomMessages, appendSystemNotice]);
+
+  const refreshWorkflowRuns = useCallback(async () => {
+    try {
+      const res = await api.listWorkflowRuns();
+      if (Array.isArray(res.runs)) {
+        setWorkflowRuns(res.runs);
+      }
+    } catch {
+      // ignore transient network errors
+    }
+  }, []);
+
+  // Subscribe to backend-authoritative Multi-Stage Workflow Runner SSE
+  useEffect(() => {
+    if (!lanReady) return;
+    void refreshWorkflowRuns();
+    return api.subscribeWorkflowEvents({
+      onEvent: (ev) => {
+        if (ev.type === "workflow_snapshot") {
+          setWorkflowRuns(ev.runs);
+          return;
+        }
+        if (ev.type === "workflow_run_updated") {
+          setWorkflowRuns((prev) => {
+            const idx = prev.findIndex((r) => r.runId === ev.run.runId);
+            if (idx === -1) return [ev.run, ...prev];
+            const next = prev.slice();
+            next[idx] = ev.run;
+            return next;
+          });
+          return;
+        }
+        if (ev.type === "workflow_stage_live") {
+          setWorkflowLiveStageByKey((prev) => ({
+            ...prev,
+            [`${ev.runId}:${ev.stage}`]: {
+              runId: ev.runId,
+              stage: ev.stage,
+              subRoomId: ev.subRoomId,
+              status: ev.status,
+              liveText: ev.liveText,
+              activeStepTitle: ev.activeStepTitle,
+              startedAt: ev.startedAt,
+            },
+          }));
+          return;
+        }
+        if (
+          ev.type === "workflow_gate_opened" ||
+          ev.type === "workflow_gate_resolved" ||
+          ev.type === "workflow_review_recorded" ||
+          ev.type === "workflow_terminal"
+        ) {
+          void refreshWorkflowRuns();
+        }
+      },
+    });
+  }, [lanReady, refreshWorkflowRuns]);
 
   // Sync unified squad pipeline live snapshots & paused micro-control state
   useEffect(() => {
@@ -5535,6 +5608,28 @@ export default function App() {
     [uiPlugins, activeRoomId, rooms, selectedRoom, language],
   );
 
+  const handleOpenWorkflowBoard = useCallback(
+    (targetRoomId?: string) => {
+      if (!uiPlugins["workflow-board"]) return;
+      const refRoom =
+        (targetRoomId ? rooms.find((r) => r.id === targetRoomId) : null) || selectedRoom;
+      const tab = createWorkflowBoardTab(refRoom, language);
+      setRightPaneTabs((prev) => {
+        const idx = prev.findIndex((t) => t.id === tab.id);
+        if (idx >= 0) {
+          const copy = [...prev];
+          copy[idx] = { ...copy[idx], title: tab.title, subtitle: tab.subtitle };
+          return copy;
+        }
+        return [...prev, tab];
+      });
+      setActiveRightTabId(tab.id);
+      setRightPaneRevealSeq((n) => n + 1);
+      setRightPaneOpen(true);
+    },
+    [uiPlugins, rooms, selectedRoom, language],
+  );
+
   const handleOpenScheduler = useCallback(
     (opts?: { mode?: ScheduledTaskMode; roomId?: string; taskId?: string }) => {
       if (!uiPlugins.scheduler) return;
@@ -6302,6 +6397,41 @@ export default function App() {
               : undefined,
       });
     }
+    if (uiPlugins["workflow-board"] && selectedRoom) {
+      const targetProjId =
+        isWorkflowSubRoom(selectedRoom) && selectedRoom.parentGroupId
+          ? selectedRoom.parentGroupId
+          : selectedRoom.id;
+      const projRuns = workflowRuns.filter((r) => r.projectRoomId === targetProjId);
+      const hasHumanGate = projRuns.some(
+        (r) =>
+          (r.status === "waiting_gate" && r.activeGate?.humanOnly) ||
+          r.status === "awaiting_final_review",
+      );
+      const activeCount = projRuns.filter(
+        (r) =>
+          r.status === "running" ||
+          r.status === "waiting_gate" ||
+          r.status === "awaiting_final_review" ||
+          r.status === "paused",
+      ).length;
+      items.push({
+        pluginId: WORKFLOW_BOARD_PLUGIN_ID,
+        title: isEn ? "Workflow" : "研发工作流",
+        subtitle: isEn
+          ? "5-stage pipeline, worktrees & review gates"
+          : "5 阶段流水线 · 审阅返修与总审",
+        badge: hasHumanGate
+          ? isEn
+            ? "Action needed"
+            : "待拍板"
+          : activeCount > 0
+            ? isEn
+              ? `${activeCount} active`
+              : `${activeCount} 进行中`
+            : undefined,
+      });
+    }
     if (uiPlugins.scheduler) {
       const unreadExp = scheduleIndicator?.unreadExpiredCount ?? 0;
       const todayTotal = scheduleIndicator?.todayCount ?? 0;
@@ -6343,6 +6473,7 @@ export default function App() {
     language,
     scheduleIndicator,
     iosSimStatus,
+    workflowRuns,
   ]);
 
   const handleToggleArtifactDrawer = useCallback(() => {
@@ -6453,6 +6584,11 @@ export default function App() {
   const observeReturnGroup = useMemo<{ id: string; name: string } | null>(() => {
     if (draftMode || !selectedRoom || selectedRoom.kind === "group" || selectedRoom.personas.length > 1) {
       return null;
+    }
+    // Workflow stage sub-rooms may hang under either a `direct` project room or a `group` room.
+    if (isWorkflowSubRoom(selectedRoom) && selectedRoom.parentGroupId) {
+      const parent = rooms.find((r) => r.id === selectedRoom.parentGroupId && !r.archived);
+      if (parent) return { id: parent.id, name: parent.name };
     }
     const activeGroups = rooms.filter(
       (r) => !r.archived && (r.kind === "group" || r.personas.length > 1),
@@ -6747,8 +6883,24 @@ export default function App() {
         : undefined;
       merged[squadGroupId] = subState === "waiting_approval" ? "waiting_approval" : "typing";
     }
+    // Multi-run workflow status aggregation onto project mother room (highest priority wins)
+    for (const run of workflowRuns) {
+      const pid = run.projectRoomId;
+      if (!pid) continue;
+      const needsHuman =
+        (run.status === "waiting_gate" && Boolean(run.activeGate?.humanOnly)) ||
+        run.status === "awaiting_final_review";
+      if (needsHuman) {
+        merged[pid] = "waiting_approval";
+      } else if (
+        (run.status === "running" || run.status === "waiting_gate") &&
+        merged[pid] !== "waiting_approval"
+      ) {
+        merged[pid] = "typing";
+      }
+    }
     return merged;
-  }, [liveRoomTurnStatuses, backgroundRunningRoomIds, rooms, liveSquadFlowsByGroup]);
+  }, [liveRoomTurnStatuses, backgroundRunningRoomIds, rooms, liveSquadFlowsByGroup, workflowRuns]);
 
   const typingRoomIds = useMemo(() => {
     const ids = new Set<string>(backgroundRunningRoomIds);
@@ -6849,16 +7001,12 @@ export default function App() {
   );
 
   const attentionRooms = useMemo(() => {
-    const existingGroupIds = new Set(
-      rooms.filter((r) => r.kind === "group" && !r.archived).map((r) => r.id),
-    );
+    const activeParentIds = new Set(rooms.filter((r) => !r.archived).map((r) => r.id));
     return rooms
       .filter((room) => {
         if (room.archived) return false;
-        const isHiddenSubRoom =
-          room.kind === "direct" &&
-          Boolean(room.parentGroupId) &&
-          existingGroupIds.has(room.parentGroupId!);
+        if (isWorkflowSubRoom(room)) return false;
+        const isHiddenSubRoom = isHiddenChildSubRoom(room, activeParentIds);
         const st = roomStatusMap[room.id];
         if (isHiddenSubRoom) {
           return st === "waiting_approval";
@@ -6900,6 +7048,7 @@ export default function App() {
     handleJumpToSearchMessage,
     handleOpenChatInfo,
     handleOpenSquadBoard,
+    handleOpenWorkflowBoard,
     handleOpenScheduler,
     handleOpenIosSimulator,
     handleToggleSchedulerFromRail,
@@ -6919,6 +7068,7 @@ export default function App() {
     handleJumpToSearchMessage,
     handleOpenChatInfo,
     handleOpenSquadBoard,
+    handleOpenWorkflowBoard,
     handleOpenScheduler,
     handleOpenIosSimulator,
     handleToggleSchedulerFromRail,
@@ -7040,6 +7190,8 @@ export default function App() {
       cur.handleOpenChatInfo();
     } else if (pluginId === SQUAD_BOARD_PLUGIN_ID) {
       cur.handleOpenSquadBoard(cur.selectedRoomId);
+    } else if (pluginId === WORKFLOW_BOARD_PLUGIN_ID) {
+      cur.handleOpenWorkflowBoard(cur.selectedRoomId);
     } else if (pluginId === SCHEDULER_PLUGIN_ID) {
       cur.handleOpenScheduler();
     } else if (pluginId === IOS_SIMULATOR_PLUGIN_ID) {
@@ -7635,6 +7787,20 @@ export default function App() {
                           />
                         );
                       }
+                      if (tab.pluginId === WORKFLOW_BOARD_PLUGIN_ID && uiPlugins["workflow-board"]) {
+                        return (
+                          <WorkflowBoardTab
+                            activeRoom={selectedRoom}
+                            allRooms={rooms}
+                            workflowRuns={workflowRuns}
+                            liveStageByKey={workflowLiveStageByKey}
+                            onOpenStageSubRoom={(subRoomId) => handleSelectRoom(subRoomId)}
+                            onRefreshRuns={refreshWorkflowRuns}
+                            onRoomsUpdated={(nextRooms) => setRooms(nextRooms)}
+                            onNotice={(msg) => appendSystemNotice(msg, selectedRoom?.id)}
+                          />
+                        );
+                      }
                       if (tab.pluginId === SCHEDULER_PLUGIN_ID && uiPlugins.scheduler) {
                         return (
                           <SchedulerTab
@@ -7779,9 +7945,12 @@ export default function App() {
           loadComposerDraftForKey(restoredRoom.id);
           void loadRoomMessages(restoredRoom.id);
         }}
-        activeChatCount={
-          rooms.filter((r) => !r.archived && (!r.parentGroupId || r.kind === "group")).length
-        }
+        activeChatCount={(() => {
+          const activeParentIds = new Set(rooms.filter((r) => !r.archived).map((r) => r.id));
+          return rooms.filter(
+            (r) => !r.archived && !isWorkflowSubRoom(r) && !isHiddenChildSubRoom(r, activeParentIds),
+          ).length;
+        })()}
         onAllChatsCleared={(updatedRooms, updatedPersonas) => {
           if (sending || reviewRunning) {
             detachForegroundTurnToBackground();

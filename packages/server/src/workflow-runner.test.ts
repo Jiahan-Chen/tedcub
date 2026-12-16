@@ -1,0 +1,920 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { SopKernel, isHiddenChildSubRoom, WORKFLOW_STAGE_MARKER } from "@chat-sop/sop-kernel";
+import type { WorkflowModelCandidate, WorkflowRunState, WorkflowStageId } from "@chat-sop/sop-kernel";
+import { buildCliInvocation } from "@chat-sop/harness-pi";
+import {
+  ProviderConcurrencyGate,
+  loadOrInitWorkflowProfiles,
+  resolveConcurrencyBucket,
+  MAGPIE_DEFAULT_BASE_URL,
+} from "./workflow-profiles.js";
+import {
+  extractReviewJsonFromText,
+  validateAndNormalizeReviewOutput,
+} from "./workflow-review.js";
+import { WorkflowRunStore, parseYaml, serializeYaml } from "./workflow-store.js";
+import { WorkflowRunner } from "./workflow-runner.js";
+import { scanOverlappingWorktreeFiles } from "./workflow-worktree.js";
+import { SquadPipelineRunner } from "./squad-runner.js";
+
+function makeTempDir(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function makeKernel(dataDir: string): SopKernel {
+  return new SopKernel({
+    dataDir,
+    rolloverSoftTokenLimit: 200_000,
+    rolloverWindowTurns: 8,
+  });
+}
+
+function initSandboxGitRepo(rootDir: string): void {
+  fs.mkdirSync(path.join(rootDir, "backend"), { recursive: true });
+  fs.mkdirSync(path.join(rootDir, "frontend"), { recursive: true });
+  fs.writeFileSync(
+    path.join(rootDir, "backend", "math.js"),
+    "export function add(a, b) { return a - b; }\n",
+    "utf8",
+  );
+  fs.writeFileSync(
+    path.join(rootDir, "frontend", "view.js"),
+    "export function renderTitle(name) { return `Hello ${name}`; }\n",
+    "utf8",
+  );
+  fs.writeFileSync(path.join(rootDir, "shared.txt"), "initial\n", "utf8");
+
+  execFileSync("git", ["init", "-b", "main"], { cwd: rootDir, stdio: "pipe" });
+  execFileSync("git", ["config", "user.name", "Tedcub Test"], { cwd: rootDir, stdio: "pipe" });
+  execFileSync("git", ["config", "user.email", "test@tedcub.local"], { cwd: rootDir, stdio: "pipe" });
+  execFileSync("git", ["add", "."], { cwd: rootDir, stdio: "pipe" });
+  execFileSync("git", ["commit", "-m", "init sandbox repo"], { cwd: rootDir, stdio: "pipe" });
+}
+
+function gitStdout(cwd: string, args: string[]): string {
+  return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+
+test("workflow-review enforces blockingCount & verdict consistency and rejects invalid format", () => {
+  // 1. Claims PASS while containing a P1 finding -> must force verdict=CHANGES_REQUESTED & blockingCount=1
+  const coerced = validateAndNormalizeReviewOutput({
+    verdict: "PASS",
+    summary: "Found a bug in backend",
+    contractCheck: "Backend add() violates contract",
+    requiredChecks: ["node --test"],
+    findings: [
+      {
+        severity: "P1",
+        owner: "backend",
+        category: "core_blocker",
+        location: "backend/math.js:1",
+        problem: "add() subtracts instead of adding",
+        suggestion: "Change a - b to a + b",
+        introducedInRound: true,
+      },
+    ],
+  });
+  assert.equal(coerced.ok, true);
+  if (coerced.ok) {
+    assert.equal(coerced.output.verdict, "CHANGES_REQUESTED");
+    assert.equal(coerced.verdictAdjusted, true);
+    assert.equal(coerced.blockingCount, 1);
+    assert.equal(coerced.output.findings.length, 1);
+    assert.equal(coerced.output.findings[0].introducedInRound, true);
+  }
+
+  // 2. Only P2 finding with PASS_WITH_NOTES -> blockingCount=0, noteCount=1
+  const withNotes = validateAndNormalizeReviewOutput({
+    verdict: "PASS_WITH_NOTES",
+    summary: "Minor style nit",
+    contractCheck: "All contracts satisfied",
+    requiredChecks: ["npm run typecheck"],
+    findings: [
+      {
+        severity: "P2",
+        owner: "frontend",
+        category: "edge_case_nitpick",
+        location: "frontend/view.js:1",
+        problem: "Consider const",
+        suggestion: "Optional cleanup",
+      },
+    ],
+  });
+  assert.equal(withNotes.ok, true);
+  if (withNotes.ok) {
+    assert.equal(withNotes.output.verdict, "PASS_WITH_NOTES");
+    assert.equal(withNotes.blockingCount, 0);
+    assert.equal(withNotes.noteCount, 1);
+  }
+
+  // 3. Malformed payload must NEVER downgrade to PASS
+  const invalid = validateAndNormalizeReviewOutput({ verdict: "UNKNOWN", summary: "" });
+  assert.equal(invalid.ok, false);
+
+  // 4. Fallback JSON extraction from fenced block
+  const extracted = extractReviewJsonFromText(
+    'Here is my review.\n```json:workflow-review\n{"verdict":"PASS","summary":"LGTM","contractCheck":"Aligned","findings":[],"requiredChecks":["npm test"]}\n```\n',
+  );
+  assert.ok(extracted && typeof extracted === "object");
+  const validated = validateAndNormalizeReviewOutput(extracted);
+  assert.equal(validated.ok, true);
+});
+
+test("workflow-profiles defaults map local-only & magpie-only to Magpie openai-compatible and gate concurrency", async () => {
+  const dataDir = makeTempDir("tedcub-wf-profiles-");
+  try {
+    const profilesFile = loadOrInitWorkflowProfiles(dataDir);
+    assert.ok(fs.existsSync(path.join(dataDir, "workflow-profiles.json")));
+    assert.equal(profilesFile.profiles["local-only"].stages.backend.primary.mode, "openai-compatible");
+    assert.equal(
+      profilesFile.profiles["local-only"].stages.backend.primary.baseUrl,
+      MAGPIE_DEFAULT_BASE_URL,
+    );
+    assert.equal(profilesFile.profiles["magpie-only"].stages.research.primary.mode, "openai-compatible");
+    assert.equal(
+      profilesFile.profiles["magpie-only"].stages.research.primary.baseUrl,
+      MAGPIE_DEFAULT_BASE_URL,
+    );
+    assert.equal(profilesFile.concurrencyLimits?.["claude-cli"], 1);
+    assert.equal(profilesFile.concurrencyLimits?.["codex-cli"], 1);
+    assert.equal(profilesFile.concurrencyLimits?.["gemini-cli"], 1);
+    assert.equal(profilesFile.concurrencyLimits?.["local-model"], 1);
+    assert.equal(profilesFile.concurrencyLimits?.["openai-compatible"], 4);
+
+    assert.equal(
+      resolveConcurrencyBucket({ mode: "openai-compatible", model: "local-model/local-current" }),
+      "local-model",
+    );
+    assert.equal(
+      resolveConcurrencyBucket({ mode: "openai-compatible", model: "xiaomi/mimo-v2.6-pro" }),
+      "openai-compatible",
+    );
+
+    // Concurrency gate enforces strict cap=1 for local-model while queuing second waiter
+    const gate = new ProviderConcurrencyGate(profilesFile.concurrencyLimits);
+    let active = 0;
+    let peak = 0;
+    let observedQueue = 0;
+    const events: string[] = [];
+
+    const runSlot = async (label: string) => {
+      const release = await gate.acquire(
+        { mode: "openai-compatible", model: "local-model/local-current" },
+        {
+          onQueued: (info) => {
+            if (info.position > observedQueue) observedQueue = info.position;
+          },
+        },
+      );
+      active += 1;
+      peak = Math.max(peak, active);
+      events.push(`start:${label}`);
+      await new Promise((r) => setTimeout(r, 40));
+      events.push(`end:${label}`);
+      active -= 1;
+      release();
+    };
+
+    await Promise.all([runSlot("A"), runSlot("B"), runSlot("C")]);
+    assert.equal(peak, 1, "local-model concurrency must never exceed 1");
+    assert.ok(observedQueue >= 1, "subsequent tasks must wait in queue");
+    assert.deepEqual(events, ["start:A", "end:A", "start:B", "end:B", "start:C", "end:C"]);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("buildCliInvocation wires non-interactive permissions, effort, and MCP for claude-cli and codex-cli", () => {
+  const claude = buildCliInvocation("claude-cli", {
+    model: "claude-opus-4-6",
+    prompt: "review code",
+    effort: "high",
+    authPreset: "workspace",
+    mcpConfigPath: "/tmp/tedcub-mcp.json",
+    rawSessionId: "sess_123",
+  });
+  assert.ok(claude.args.includes("--effort"));
+  assert.equal(claude.args[claude.args.indexOf("--effort") + 1], "high");
+  assert.equal(claude.args[claude.args.indexOf("--permission-mode") + 1], "acceptEdits");
+  assert.equal(claude.args[claude.args.indexOf("--mcp-config") + 1], "/tmp/tedcub-mcp.json");
+  assert.equal(claude.args[claude.args.indexOf("--resume") + 1], "sess_123");
+
+  const claudeRo = buildCliInvocation("claude-cli", {
+    prompt: "research",
+    authPreset: "readonly",
+  });
+  assert.equal(claudeRo.args[claudeRo.args.indexOf("--permission-mode") + 1], "plan");
+
+  const codex = buildCliInvocation("codex-cli", {
+    model: "gpt-5.4",
+    prompt: "implement backend",
+    effort: "max",
+    authPreset: "workspace",
+    mcpServers: [
+      {
+        name: "tedcub-memory",
+        type: "http",
+        url: "http://127.0.0.1:3789/api/mcp/bridge",
+        headers: [{ name: "X-Tedcub-Room", value: "room_1" }],
+      },
+    ],
+  });
+  assert.ok(codex.args.includes("-s"));
+  assert.equal(codex.args[codex.args.indexOf("-s") + 1], "workspace-write");
+  assert.ok(codex.args.includes('approval_policy="never"'));
+  assert.ok(codex.args.includes('model_reasoning_effort="xhigh"'));
+  assert.ok(
+    codex.args.some((a) => a.includes('mcp_servers.tedcub-memory.url="http://127.0.0.1:3789/api/mcp/bridge"')),
+  );
+  assert.ok(
+    codex.args.some((a) => a.includes('mcp_servers.tedcub-memory.http_headers={ "X-Tedcub-Room" = "room_1" }')),
+  );
+
+  const codexResumeRo = buildCliInvocation("codex-cli", {
+    prompt: "re-review",
+    rawSessionId: "thread_abc",
+    authPreset: "readonly",
+  });
+  assert.equal(codexResumeRo.args[0], "exec");
+  assert.equal(codexResumeRo.args[1], "resume");
+  assert.equal(codexResumeRo.args[2], "thread_abc");
+  assert.ok(codexResumeRo.args.includes('sandbox_mode="read-only"'));
+});
+
+test("YAML roundtrip and run.yaml restart recovery preserve waiting_gate/awaiting_final_review and pause running", () => {
+  const dataDir = makeTempDir("tedcub-wf-store-");
+  try {
+    const sample = {
+      str: "hello\nworld: #test",
+      empty: "",
+      boolT: true,
+      boolF: false,
+      nil: null,
+      num: 42,
+      nested: { arr: [{ a: 1, b: "two" }, { a: 2, b: "" }] },
+    };
+    const yaml = serializeYaml(sample);
+    const parsed = parseYaml(yaml);
+    assert.deepEqual(parsed, sample);
+
+    const store = new WorkflowRunStore(dataDir);
+    const makeRun = (runId: string, status: WorkflowRunState["status"]): WorkflowRunState => ({
+      schemaVersion: 1,
+      runId,
+      revision: 1,
+      projectSlug: "demo",
+      projectRoomId: "room_proj",
+      projectRoot: "/tmp/demo",
+      task: "test task",
+      profileName: "default",
+      status,
+      currentStage: status === "running" ? "dev" : null,
+      currentRound: 1,
+      autoRoundsUsed: 0,
+      createdAt: "2026-12-16T10:00:00.000Z",
+      updatedAt: "2026-12-16T10:00:00.000Z",
+      options: {
+        useWorktree: true,
+        baseRef: "HEAD",
+        maxRounds: 5,
+        gateMode: "human",
+        skipFrontend: false,
+        skipBackend: false,
+      },
+      worktrees: { backend: null, frontend: null },
+      stages: {
+        research: { status: "done", activeSubRoomId: null, supersededSubRoomIds: [], attempts: [], latestOutputExcerpt: null },
+        backend: { status: status === "running" ? "running" : "done", activeSubRoomId: null, supersededSubRoomIds: [], attempts: [], latestOutputExcerpt: null },
+        frontend: { status: "done", activeSubRoomId: null, supersededSubRoomIds: [], attempts: [], latestOutputExcerpt: null },
+        review: { status: "done", activeSubRoomId: null, supersededSubRoomIds: [], attempts: [], latestOutputExcerpt: null },
+        summary: { status: status === "awaiting_final_review" ? "done" : "pending", activeSubRoomId: null, supersededSubRoomIds: [], attempts: [], latestOutputExcerpt: null },
+      },
+      reviews: [],
+      activeGate:
+        status === "waiting_gate"
+          ? {
+              gateId: "gate_1",
+              round: 1,
+              reason: "review_passed",
+              humanOnly: true,
+              recommendedChoice: "summarize",
+              allowedChoices: ["summarize", "stop"],
+              summary: "Approve summary?",
+              blockingCount: 0,
+              noteCount: 0,
+              openedAt: "2026-12-16T10:00:00.000Z",
+            }
+          : null,
+      gateDecisions: [],
+      finalReview: {
+        summarySubRoomId: null,
+        summaryExcerpt: null,
+        overlappingFiles: [],
+        finalizedBy: null,
+        finalizedAt: null,
+      },
+    });
+
+    store.saveRun(makeRun("wf_run_running", "running"));
+    store.saveRun(makeRun("wf_run_gate", "waiting_gate"));
+    store.saveRun(makeRun("wf_run_final", "awaiting_final_review"));
+
+    // Fresh store simulates process restart
+    const storeAfterRestart = new WorkflowRunStore(dataDir);
+    const { runs: recovered, interruptedRunIds } = storeAfterRestart.loadAllRunsForStartupRecovery();
+    const byId = new Map(recovered.map((r) => [r.runId, r]));
+
+    assert.deepEqual(interruptedRunIds, ["wf_run_running"]);
+    assert.equal(byId.get("wf_run_running")?.status, "paused");
+    assert.equal(byId.get("wf_run_running")?.pauseReason, "server_restarted_mid_stage");
+    assert.equal(byId.get("wf_run_running")?.stages.backend.status, "pending");
+
+    assert.equal(byId.get("wf_run_gate")?.status, "waiting_gate");
+    assert.equal(byId.get("wf_run_gate")?.activeGate?.gateId, "gate_1");
+
+    assert.equal(byId.get("wf_run_final")?.status, "awaiting_final_review");
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("isHiddenChildSubRoom hides workflow sub-rooms for direct & group parent rooms and SquadPipelineRunner ignores workflow rooms", async () => {
+  const dataDir = makeTempDir("tedcub-wf-squad-iso-");
+  try {
+    const kernel = makeKernel(dataDir);
+    const directParent = kernel.createRoom({
+      name: "tedcub · 项目 bot",
+      kind: "direct",
+    });
+    const groupParent = kernel.createRoom({
+      name: "研发协作群",
+      kind: "group",
+    });
+    const wfChild = kernel.createWorkflowStageSubRoom({
+      projectRoomId: directParent.id,
+      runId: "wf_abc",
+      stage: "backend",
+      attempt: 1,
+      title: "[后端] wf_abc",
+      role: "后端开发",
+      systemPrompt: "后端开发阶段",
+      authState: {
+        preset: "workspace",
+        allowedDirectories: [dataDir],
+        updatedAt: new Date().toISOString(),
+      },
+    });
+    const squadPersona = kernel.createPersona({
+      name: "分线搭档 A",
+      avatar: "🤖",
+      role: "研发",
+      bio: "",
+      systemPrompt: "分线搭档",
+    });
+    const squadChild = kernel.ensureDirectRoomForPersona(squadPersona.id, groupParent.id);
+
+    const activeParentIds = new Set([directParent.id, groupParent.id]);
+    assert.equal(isHiddenChildSubRoom(directParent, activeParentIds), false);
+    assert.equal(isHiddenChildSubRoom(groupParent, activeParentIds), false);
+    assert.equal(isHiddenChildSubRoom(wfChild, activeParentIds), true);
+    assert.equal(isHiddenChildSubRoom(squadChild, activeParentIds), true);
+
+    // Even if parent is missing from activeParentIds, workflow sub-rooms stay hidden
+    assert.equal(isHiddenChildSubRoom(wfChild, new Set()), true);
+    assert.ok(wfChild.personas[0]?.systemPrompt.includes(WORKFLOW_STAGE_MARKER));
+
+    // SquadPipelineRunner must never stop/touch workflow sub-rooms
+    const squadRunner = new SquadPipelineRunner({
+      kernel,
+      engine: {} as any,
+      activeTurnHub: {
+        isActive: () => false,
+        getStatus: () => null,
+        abort: () => false,
+        subscribeGlobalStatus: () => () => {},
+      } as any,
+    });
+    const stopRes = await squadRunner.stopFlowByRoom(wfChild.id, "member");
+    assert.equal(stopRes.stopped, false, "SquadPipelineRunner.stop must ignore workflow sub-rooms");
+    assert.equal(stopRes.groupRoomId, null);
+
+    // Workflow sub-room remains untouched and unarchived
+    const afterWf = kernel.getRoom(wfChild.id);
+    assert.equal(Boolean(afterWf?.archived), false);
+    assert.equal(afterWf?.subRoomOrigin, "workflow");
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("End-to-end 5-stage pipeline: worktree isolation, review->same-subroom repair, overlap scan, humanOnly 403 gate, restart recovery, archive & cleanup", async () => {
+  const dataDir = makeTempDir("tedcub-wf-e2e-data-");
+  const repoDir = makeTempDir("tedcub-wf-e2e-repo-");
+  const worktreeBaseDir = makeTempDir("tedcub-wf-e2e-wt-");
+
+  try {
+    initSandboxGitRepo(repoDir);
+    const initialCommit = gitStdout(repoDir, ["rev-parse", "HEAD"]);
+    const kernel = makeKernel(dataDir);
+    const projectRoom = kernel.createRoom({
+      name: "sandbox · 项目 bot",
+      kind: "direct",
+    });
+
+    const stageSubRooms = new Map<string, string[]>();
+    let backendCalls = 0;
+    let reviewCalls = 0;
+    const observedCwds = new Map<WorkflowStageId, string>();
+
+    let runner!: WorkflowRunner;
+    runner = new WorkflowRunner({
+      kernel,
+      dataDir,
+      worktreeBaseDir,
+      getEnabledModes: () => new Set(["openai-compatible", "claude-cli", "codex-cli", "gemini-cli"]),
+      executeTurn: async (req): Promise<{ ok: boolean; text: string }> => {
+        const list = stageSubRooms.get(req.stage) || [];
+        list.push(req.subRoomId);
+        stageSubRooms.set(req.stage, list);
+        observedCwds.set(req.stage, req.cwd);
+
+        // Append assistant output into stage sub-room to verify history preservation
+        kernel.recordRoomMessage(req.subRoomId, {
+          role: "user",
+          content: `[stage=${req.stage}] ${req.prompt.slice(0, 120)}`,
+        });
+
+        let text = "";
+        if (req.stage === "research") {
+          assert.equal(req.authPreset, "readonly");
+          text = "Research contract: fix backend/math.js add(a,b) -> a+b and update frontend/view.js.";
+        } else if (req.stage === "backend") {
+          backendCalls += 1;
+          assert.equal(req.authPreset, "workspace");
+          assert.notEqual(req.cwd, repoDir, "backend must execute inside isolated worktree, not main repo");
+          if (backendCalls === 1) {
+            // Deliberately introduce/keep P1 bug on round 1 + touch shared.txt to verify overlap detection
+            fs.writeFileSync(
+              path.join(req.cwd, "backend", "math.js"),
+              "export function add(a, b) { return a - b; } // still buggy\n",
+              "utf8",
+            );
+            fs.writeFileSync(path.join(req.cwd, "shared.txt"), "backend change\n", "utf8");
+            text = "Backend round 1 complete (bug still present).";
+          } else {
+            // Repair on round 2 inside the SAME sub-room and SAME worktree
+            fs.writeFileSync(
+              path.join(req.cwd, "backend", "math.js"),
+              "export function add(a, b) { return a + b; }\n",
+              "utf8",
+            );
+            text = "Backend repaired add(a, b) -> a + b.";
+          }
+        } else if (req.stage === "frontend") {
+          assert.equal(req.authPreset, "workspace");
+          assert.notEqual(req.cwd, repoDir, "frontend must execute inside isolated worktree, not main repo");
+          fs.writeFileSync(
+            path.join(req.cwd, "frontend", "view.js"),
+            "export function renderTitle(name) { return `Welcome ${name}`; }\n",
+            "utf8",
+          );
+          fs.writeFileSync(path.join(req.cwd, "shared.txt"), "frontend change\n", "utf8");
+          text = "Frontend view updated.";
+        } else if (req.stage === "review") {
+          reviewCalls += 1;
+          assert.equal(req.authPreset, "readonly");
+          if (reviewCalls === 1) {
+            // Submit structured review via tool host channel (P1 bug in backend)
+            const submitRes = await runner.submitStructuredReview(
+              req.subRoomId,
+              {
+                verdict: "CHANGES_REQUESTED",
+                summary: "Round 1: backend/math.js still subtracts instead of adding",
+                contractCheck: "Backend math.add breaks contract",
+                requiredChecks: ["node --test"],
+                findings: [
+                  {
+                    severity: "P1",
+                    owner: "backend",
+                    category: "core_blocker",
+                    location: "backend/math.js:1",
+                    problem: "add(a, b) returns a - b",
+                    suggestion: "Return a + b",
+                    introducedInRound: true,
+                  },
+                ],
+              },
+            );
+            assert.equal(submitRes.ok, true);
+            text = "Submitted structured review via tool: CHANGES_REQUESTED (1 P1).";
+          } else {
+            // Round 2: verify fix landed in backend worktree and pass via fenced JSON fallback
+            const backendWt = runner.getRun(req.runId)?.worktrees.backend?.path;
+            assert.ok(backendWt);
+            const content = fs.readFileSync(path.join(backendWt, "backend", "math.js"), "utf8");
+            assert.ok(content.includes("return a + b;"), "backend fix must exist before round 2 review");
+            text = [
+              "Round 2 review passed.",
+              "```json:workflow-review",
+              JSON.stringify({
+                verdict: "PASS_WITH_NOTES",
+                summary: "Fix verified, minor note only",
+                contractCheck: "All contracts aligned",
+                requiredChecks: ["node --test"],
+                findings: [
+                  {
+                    severity: "P2",
+                    owner: "frontend",
+                    category: "edge_case_nitpick",
+                    location: "frontend/view.js:1",
+                    problem: "Optional JSDoc",
+                    suggestion: "Optional",
+                    introducedInRound: false,
+                  },
+                ],
+              }),
+              "```",
+            ].join("\n");
+          }
+        } else if (req.stage === "summary") {
+          assert.equal(req.authPreset, "readonly");
+          text = "Final Summary: backend math fixed, frontend updated, shared.txt overlap flagged for human merge.";
+        }
+
+        kernel.recordRoomMessage(req.subRoomId, {
+          role: "assistant",
+          content: text,
+        });
+        return { ok: true, text };
+      },
+    });
+
+    // Start run in human gate mode
+    const started = await runner.startRun({
+      projectRoomId: projectRoom.id,
+      projectRoot: repoDir,
+      task: "Fix math.js add bug and update greeting",
+      profile: "magpie-only",
+      useWorktree: true,
+      gateMode: "human",
+      maxRounds: 5,
+    });
+
+    const atGate = await runner.waitForSettled(started.runId, 15_000);
+    assert.ok(atGate);
+    assert.equal(atGate.status, "waiting_gate", "Should pause at human gate after review passes");
+    assert.equal(atGate.activeGate?.humanOnly, true);
+    assert.equal(atGate.reviews.length, 2);
+    assert.equal(atGate.reviews[0].verdict, "CHANGES_REQUESTED");
+    assert.equal(atGate.reviews[0].blockingCount, 1);
+    assert.equal(atGate.reviews[1].verdict, "PASS_WITH_NOTES");
+    assert.equal(atGate.reviews[1].blockingCount, 0);
+
+    // Criterion #4: same backend & review subRoomId reused across repair loop (no new room created!)
+    const backendRoomIds = stageSubRooms.get("backend") || [];
+    assert.equal(backendRoomIds.length, 2);
+    assert.equal(backendRoomIds[0], backendRoomIds[1], "Repair must continue in exact same backend sub-room");
+    const reviewRoomIds = stageSubRooms.get("review") || [];
+    assert.equal(reviewRoomIds.length, 2);
+    assert.equal(reviewRoomIds[0], reviewRoomIds[1], "Re-review must continue in exact same review sub-room");
+
+    // Criterion #4: Main workspace untouched & zero auto commits
+    assert.equal(gitStdout(repoDir, ["status", "--porcelain"]), "", "Main repo must remain clean");
+    assert.equal(gitStdout(repoDir, ["rev-parse", "HEAD"]), initialCommit, "No git commit allowed in main repo");
+    assert.equal(
+      gitStdout(atGate.worktrees.backend!.path, ["rev-parse", "HEAD"]),
+      initialCommit,
+      "No git commit allowed in backend worktree",
+    );
+    assert.equal(
+      gitStdout(atGate.worktrees.frontend!.path, ["rev-parse", "HEAD"]),
+      initialCommit,
+      "No git commit allowed in frontend worktree",
+    );
+
+    // Criterion #2: All created stage sub-rooms are hidden from main sidebar
+    const allRooms = kernel.listRooms();
+    const activeParentIds = new Set(allRooms.filter((r) => !r.parentGroupId).map((r) => r.id));
+    const visibleSidebarRooms = allRooms.filter((r) => !isHiddenChildSubRoom(r, activeParentIds));
+    assert.deepEqual(
+      visibleSidebarRooms.map((r) => r.id),
+      [projectRoom.id],
+      "Zero workflow sub-room leaks in left sidebar",
+    );
+
+    // Criterion #6: humanOnly gate rejects project-bot with 403 via tedcub_workflow tool
+    const toolHost = runner.createToolHost();
+    const botReject = await toolHost.answerGate({
+      runId: started.runId,
+      gateId: atGate.activeGate!.gateId,
+      choice: "summarize",
+      decidedBy: "project-bot",
+    });
+    assert.equal(botReject.ok, false);
+    assert.equal(botReject.statusCode, 403);
+
+    // Human approves entering summary
+    const humanOk = await runner.answerGate({
+      runId: started.runId,
+      gateId: atGate.activeGate!.gateId,
+      choice: "summarize",
+      decidedBy: "human",
+    });
+    assert.equal(humanOk.ok, true);
+
+    const atFinal = await runner.waitForSettled(started.runId, 15_000);
+    assert.ok(atFinal);
+    assert.equal(atFinal.status, "awaiting_final_review");
+    assert.ok(
+      atFinal.finalReview.overlappingFiles.includes("shared.txt"),
+      "Overlap scanner must detect shared.txt touched by both backend and frontend",
+    );
+    assert.ok(
+      !atFinal.finalReview.overlappingFiles.some((f) => f.startsWith("hared.txt")),
+      "Porcelain parser must not strip first character of modified file paths",
+    );
+    assert.ok(atFinal.finalReview.summaryExcerpt?.includes("Final Summary"));
+
+    // Criterion #6: Simulated server restart recovers full state from run.yaml
+    const runnerAfterRestart = new WorkflowRunner({
+      kernel,
+      dataDir,
+      worktreeBaseDir,
+      getEnabledModes: () => new Set(["openai-compatible"]),
+    });
+    const recoveredRun = runnerAfterRestart.getRun(started.runId);
+    assert.ok(recoveredRun);
+    assert.equal(recoveredRun.status, "awaiting_final_review");
+    assert.equal(recoveredRun.reviews.length, 2);
+    assert.deepEqual(recoveredRun.finalReview.overlappingFiles, atFinal.finalReview.overlappingFiles);
+    assert.equal(recoveredRun.stages.summary.status, "done");
+
+    // Criterion #7: Worktrees & stage sub-rooms preserved before finalization
+    assert.ok(fs.existsSync(recoveredRun.worktrees.backend!.path));
+    assert.ok(fs.existsSync(recoveredRun.worktrees.frontend!.path));
+
+    // Mark done -> archives all stage sub-rooms
+    const doneRes = await runnerAfterRestart.finalizeRun({
+      runId: started.runId,
+      action: "mark_done",
+    });
+    assert.equal(doneRes.ok, true);
+    assert.equal(doneRes.run?.status, "done");
+    const runSubRooms = kernel.listWorkflowSubRoomsForRun(started.runId);
+    assert.ok(runSubRooms.length >= 5);
+    assert.ok(runSubRooms.every((r) => r.archived === true), "All stage sub-rooms must be archived on mark_done");
+
+    // Cleanup worktrees without force -> 409 requiresConfirmation due to uncommitted edits
+    const cleanupGuard = await runnerAfterRestart.finalizeRun({
+      runId: started.runId,
+      action: "cleanup_worktrees",
+      force: false,
+    });
+    assert.equal(cleanupGuard.ok, false);
+    assert.equal(cleanupGuard.statusCode, 409);
+    assert.equal(cleanupGuard.requiresConfirmation, true);
+
+    // Cleanup worktrees with force=true -> safely removed from git worktree list
+    const cleanupOk = await runnerAfterRestart.finalizeRun({
+      runId: started.runId,
+      action: "cleanup_worktrees",
+      force: true,
+    });
+    assert.equal(cleanupOk.ok, true);
+    const wtList = gitStdout(repoDir, ["worktree", "list"]);
+    assert.ok(!wtList.includes(started.runId), "Worktrees must be removed from git worktree list");
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(worktreeBaseDir, { recursive: true, force: true });
+  }
+});
+
+test("Model candidate failover marks attempt 1 sub-room superseded and succeeds on attempt 2 replacement sub-room", async () => {
+  const dataDir = makeTempDir("tedcub-wf-failover-data-");
+  const repoDir = makeTempDir("tedcub-wf-failover-repo-");
+  const worktreeBaseDir = makeTempDir("tedcub-wf-failover-wt-");
+
+  try {
+    initSandboxGitRepo(repoDir);
+    // Write custom profile with broken primary for research and working fallback[0]
+    const profiles = loadOrInitWorkflowProfiles(dataDir);
+    profiles.profiles["failover-test"] = {
+      description: "Test primary failover",
+      stages: {
+        research: {
+          primary: { mode: "openai-compatible", model: "broken/nonexistent-model" },
+          fallbacks: [{ mode: "openai-compatible", model: "xiaomi/mimo-v2.6-pro" }],
+          sameModelRetries: 0,
+          authPreset: "readonly",
+        },
+        backend: {
+          primary: { mode: "openai-compatible", model: "xiaomi/mimo-v2.6-pro" },
+          fallbacks: [],
+          sameModelRetries: 0,
+          authPreset: "workspace",
+        },
+        frontend: {
+          primary: { mode: "openai-compatible", model: "xiaomi/mimo-v2.6-pro" },
+          fallbacks: [],
+          sameModelRetries: 0,
+          authPreset: "workspace",
+        },
+        review: {
+          primary: { mode: "openai-compatible", model: "xiaomi/mimo-v2.6-pro" },
+          fallbacks: [],
+          sameModelRetries: 0,
+          authPreset: "readonly",
+        },
+        summary: {
+          primary: { mode: "openai-compatible", model: "xiaomi/mimo-v2.6-pro" },
+          fallbacks: [],
+          sameModelRetries: 0,
+          authPreset: "readonly",
+        },
+      },
+    };
+    fs.writeFileSync(
+      path.join(dataDir, "workflow-profiles.json"),
+      JSON.stringify(profiles, null, 2),
+      "utf8",
+    );
+
+    const kernel = makeKernel(dataDir);
+    const projectRoom = kernel.createRoom({
+      name: "failover · 项目 bot",
+      kind: "direct",
+    });
+
+    const runner = new WorkflowRunner({
+      kernel,
+      dataDir,
+      worktreeBaseDir,
+      getEnabledModes: () => new Set(["openai-compatible"]),
+      executeTurn: async (req) => {
+        if (req.candidate.model === "broken/nonexistent-model") {
+          kernel.recordRoomMessage(req.subRoomId, {
+            role: "assistant",
+            content: "Error: model unavailable",
+          });
+          return { ok: false, text: "", error: "404 model broken/nonexistent-model unavailable" };
+        }
+        if (req.stage === "review") {
+          return {
+            ok: true,
+            text: '```json:workflow-review\n{"verdict":"PASS","summary":"OK","contractCheck":"Aligned","findings":[],"requiredChecks":["npm test"]}\n```',
+          };
+        }
+        return { ok: true, text: `${req.stage} ok via ${req.candidate.model}` };
+      },
+    });
+
+    const started = await runner.startRun({
+      projectRoomId: projectRoom.id,
+      projectRoot: repoDir,
+      task: "Test failover chain",
+      profile: "failover-test",
+      useWorktree: true,
+      skipFrontend: true,
+      gateMode: "human",
+    });
+
+    const settled = await runner.waitForSettled(started.runId, 15_000);
+    assert.ok(settled);
+    assert.equal(settled.status, "waiting_gate");
+
+    const researchStage = settled.stages.research;
+    assert.equal(researchStage.attempts.length, 2);
+    assert.equal(researchStage.attempts[0].attempt, 1);
+    assert.equal(researchStage.attempts[0].outcome, "superseded");
+    assert.equal(researchStage.attempts[0].model, "broken/nonexistent-model");
+    assert.equal(researchStage.attempts[1].attempt, 2);
+    assert.equal(researchStage.attempts[1].outcome, "ok");
+    assert.equal(researchStage.attempts[1].model, "xiaomi/mimo-v2.6-pro");
+    assert.notEqual(researchStage.attempts[0].subRoomId, researchStage.attempts[1].subRoomId);
+    assert.ok(researchStage.supersededSubRoomIds.includes(researchStage.attempts[0].subRoomId));
+
+    const attempt1Room = kernel.getRoom(researchStage.attempts[0].subRoomId);
+    const attempt2Room = kernel.getRoom(researchStage.attempts[1].subRoomId);
+    assert.equal(attempt1Room?.workflowMeta?.status, "superseded");
+    assert.equal(attempt2Room?.workflowMeta?.status, "active");
+    assert.ok(kernel.getSegmentMessages(attempt1Room!.id).messages.length >= 1, "Superseded room must retain history");
+
+    // Verify persisted in run.yaml
+    const reloaded = new WorkflowRunStore(dataDir).loadRun(started.projectSlug, started.runId);
+    assert.equal(reloaded?.stages.research.attempts.length, 2);
+
+    // Cleanup worktree
+    await runner.stopRun(started.runId, "test complete");
+    await runner.finalizeRun({ runId: started.runId, action: "cleanup_worktrees", force: true });
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(worktreeBaseDir, { recursive: true, force: true });
+  }
+});
+
+test("Multi-draft concurrent runs in same direct project room stay isolated and honor local-model concurrency cap", async () => {
+  const dataDir = makeTempDir("tedcub-wf-multi-data-");
+  const repoDir = makeTempDir("tedcub-wf-multi-repo-");
+  const worktreeBaseDir = makeTempDir("tedcub-wf-multi-wt-");
+
+  try {
+    initSandboxGitRepo(repoDir);
+    const kernel = makeKernel(dataDir);
+    const projectRoom = kernel.createRoom({
+      name: "multi-draft · 项目 bot",
+      kind: "direct",
+    });
+
+    let activeLocal = 0;
+    let peakLocal = 0;
+
+    const runner = new WorkflowRunner({
+      kernel,
+      dataDir,
+      worktreeBaseDir,
+      getEnabledModes: () => new Set(["openai-compatible"]),
+      executeTurn: async (req) => {
+        if (req.candidate.model.startsWith("local-model/")) {
+          activeLocal += 1;
+          peakLocal = Math.max(peakLocal, activeLocal);
+        }
+        await new Promise((r) => setTimeout(r, 25));
+        if (req.stage === "backend") {
+          fs.writeFileSync(
+            path.join(req.cwd, "backend", `${req.runId}.txt`),
+            `written by ${req.runId}\n`,
+            "utf8",
+          );
+        }
+        if (req.candidate.model.startsWith("local-model/")) {
+          activeLocal -= 1;
+        }
+        if (req.stage === "review") {
+          return {
+            ok: true,
+            text: '```json:workflow-review\n{"verdict":"PASS","summary":"Looks good","contractCheck":"Aligned","findings":[],"requiredChecks":["npm test"]}\n```',
+          };
+        }
+        return { ok: true, text: `done ${req.runId}/${req.stage}` };
+      },
+    });
+
+    const [runA, runB] = await Promise.all([
+      runner.startRun({
+        projectRoomId: projectRoom.id,
+        projectRoot: repoDir,
+        task: "Draft A",
+        profile: "local-only",
+        useWorktree: true,
+        skipFrontend: true,
+        gateMode: "human",
+      }),
+      runner.startRun({
+        projectRoomId: projectRoom.id,
+        projectRoot: repoDir,
+        task: "Draft B",
+        profile: "local-only",
+        useWorktree: true,
+        skipFrontend: true,
+        gateMode: "human",
+      }),
+    ]);
+
+    const [settledA, settledB] = await Promise.all([
+      runner.waitForSettled(runA.runId, 20_000),
+      runner.waitForSettled(runB.runId, 20_000),
+    ]);
+
+    assert.equal(settledA?.status, "waiting_gate");
+    assert.equal(settledB?.status, "waiting_gate");
+    assert.equal(peakLocal, 1, "local-model concurrency across concurrent runs must never exceed 1");
+    assert.notEqual(settledA?.worktrees.backend?.path, settledB?.worktrees.backend?.path);
+    assert.notEqual(settledA?.worktrees.backend?.branch, settledB?.worktrees.backend?.branch);
+    assert.ok(fs.existsSync(path.join(settledA!.worktrees.backend!.path, "backend", `${runA.runId}.txt`)));
+    assert.ok(!fs.existsSync(path.join(settledA!.worktrees.backend!.path, "backend", `${runB.runId}.txt`)));
+    assert.ok(fs.existsSync(path.join(settledB!.worktrees.backend!.path, "backend", `${runB.runId}.txt`)));
+
+    // Sidebar still shows only the single projectRoom
+    const allRooms = kernel.listRooms();
+    const activeParentIds = new Set(allRooms.filter((r) => !r.parentGroupId).map((r) => r.id));
+    const visible = allRooms.filter((r) => !isHiddenChildSubRoom(r, activeParentIds));
+    assert.deepEqual(visible.map((r) => r.id), [projectRoom.id]);
+
+    // Cleanup both runs
+    for (const id of [runA.runId, runB.runId]) {
+      await runner.stopRun(id, "cleanup");
+      await runner.finalizeRun({ runId: id, action: "cleanup_worktrees", force: true });
+    }
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(worktreeBaseDir, { recursive: true, force: true });
+  }
+});

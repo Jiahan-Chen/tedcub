@@ -88,6 +88,8 @@ export interface AgyCliRunOptions {
   /** Optional HTTP MCP servers appended into ACP session/new and session/resume (merges with host MCPs). */
   mcpServers?: AcpMcpServerConfig[];
   effort?: "low" | "medium" | "high" | "xhigh" | "max";
+  /** Optional room auth preset mapped to external CLI non-interactive permission/sandbox flags. */
+  authPreset?: "readonly" | "workspace" | "full-auto";
   transport?: "acp" | "stream-json";
   /** Legacy hard wall-clock timeout override (kept for short jobs like summary/tests). */
   timeoutMs?: number;

@@ -7,6 +7,7 @@
 export type UiPluginId =
   | "artifact-preview"
   | "squad-board"
+  | "workflow-board"
   | "scheduler"
   | "pi-capabilities"
   | "persona-mention";
@@ -35,6 +36,19 @@ export const BUILTIN_UI_PLUGINS: UiPluginDescriptor[] = [
       "Drafts multi-partner delegation plans, spawns group workspaces, and visualizes live task flow and member memory in the right sidebar.",
     descriptionZh:
       "支持主控角色拟定分线派单方案、自动拉群协同，并在右侧栏实时查看任务进度与成员记忆。",
+    defaultEnabled: true,
+  },
+  {
+    id: "workflow-board",
+    name: "Multi-Stage Engineering Workflow",
+    nameZh: "研发工作流看板",
+    version: "1.0.0",
+    layer: "ui-layer",
+    category: "preview",
+    description:
+      "Tracks multi-stage engineering pipelines (research, parallel worktree dev, structured review/repair loops, gates, and pre-commit review) per project room.",
+    descriptionZh:
+      "按项目母房追踪 5 阶段研发流水线（调研、前后端并行 worktree、结构化审阅与返修、关口决策与提交前总审），原生支持同项目多草案并发与阶段子房钻取。",
     defaultEnabled: true,
   },
   {
@@ -86,6 +100,7 @@ export function loadUiPluginStates(): UiPluginStateMap {
   const defaults: UiPluginStateMap = {
     "artifact-preview": true,
     "squad-board": true,
+    "workflow-board": true,
     scheduler: true,
     "pi-capabilities": true,
     "persona-mention": true,
@@ -103,6 +118,10 @@ export function loadUiPluginStates(): UiPluginStateMap {
         typeof parsed["squad-board"] === "boolean"
           ? parsed["squad-board"]
           : defaults["squad-board"],
+      "workflow-board":
+        typeof parsed["workflow-board"] === "boolean"
+          ? parsed["workflow-board"]
+          : defaults["workflow-board"],
       scheduler:
         typeof parsed.scheduler === "boolean"
           ? parsed.scheduler

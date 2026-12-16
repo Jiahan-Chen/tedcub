@@ -55,58 +55,65 @@ import {
   type RoomMessagesWindowOptions,
 } from "./storage.js";
 import { UpstreamSopCoreBridge } from "./upstream-core.js";
-import type {
-  AppLocale,
-  ChatArchiveStats,
-  ChatAttachment,
-  ChatDatasetRecord,
-  ChatMessage,
-  ContextStrategyConfig,
-  CreateScheduledTaskInput,
-  ConversationSummaryBaton,
-  ExecutionStep,
-  FileMutationRecord,
-  FileMutationSource,
-  GlobalMessageSearchResult,
-  InflightTurnRecord,
-  InteractivePromptPayload,
-  KernelConfig,
-  LogicalAsset,
-  ModelTokenOverride,
-  PagedDatasetResult,
-  PagedRoomMessagesResult,
-  PagedTrashResult,
-  PendingDispatchReport,
-  PendingSupervisorHandoffNotice,
-  Persona,
-  RewindMode,
-  RewindPreviewResult,
-  RewindResult,
-  RolloverEvent,
-  RoomAuthState,
-  RoomSquadState,
-  ScheduledTask,
-  ScheduledTaskPurpose,
-  ScheduledTaskSelfCheckMeta,
-  ScheduledTaskStatus,
-  SegmentBookmark,
-  SopActivationSummary,
-  SopBackpropResult,
-  SopGraphValidationResult,
-  SopRunState,
-  SopUpstreamUpdateCheck,
-  SquadDispatchRunRecord,
-  TaskPlanStep,
-  ToolGuardDecision,
-  TrailEntry,
-  TrailSign,
-  TrashCharacterItem,
-  UndoRewindResult,
-  UpdateScheduledTaskPatch,
-  UpstreamCoreStatus,
-  UsageSemantics,
-  VirtualRoom,
-  WorkingContext,
+import {
+  collectActiveParentRoomIds,
+  isHiddenChildSubRoom,
+  isWorkflowSubRoom,
+  WORKFLOW_STAGE_MARKER,
+  type AppLocale,
+  type ChatArchiveStats,
+  type ChatAttachment,
+  type ChatDatasetRecord,
+  type ChatMessage,
+  type ContextStrategyConfig,
+  type CreateScheduledTaskInput,
+  type ConversationSummaryBaton,
+  type ExecutionStep,
+  type FileMutationRecord,
+  type FileMutationSource,
+  type GlobalMessageSearchResult,
+  type InflightTurnRecord,
+  type InteractivePromptPayload,
+  type KernelConfig,
+  type LogicalAsset,
+  type ModelTokenOverride,
+  type PagedDatasetResult,
+  type PagedRoomMessagesResult,
+  type PagedTrashResult,
+  type PendingDispatchReport,
+  type PendingSupervisorHandoffNotice,
+  type Persona,
+  type RewindMode,
+  type RewindPreviewResult,
+  type RewindResult,
+  type RolloverEvent,
+  type RoomAuthState,
+  type RoomSquadState,
+  type ScheduledTask,
+  type ScheduledTaskPurpose,
+  type ScheduledTaskSelfCheckMeta,
+  type ScheduledTaskStatus,
+  type SegmentBookmark,
+  type SopActivationSummary,
+  type SopBackpropResult,
+  type SopGraphValidationResult,
+  type SopRunState,
+  type SopUpstreamUpdateCheck,
+  type SquadDispatchRunRecord,
+  type TaskPlanStep,
+  type ThinkingEffort,
+  type ToolGuardDecision,
+  type TrailEntry,
+  type TrailSign,
+  type TrashCharacterItem,
+  type UndoRewindResult,
+  type UpdateScheduledTaskPatch,
+  type UpstreamCoreStatus,
+  type UsageSemantics,
+  type VirtualRoom,
+  type WorkflowStageId,
+  type WorkflowSubRoomMeta,
+  type WorkingContext,
 } from "./types.js";
 
 const MAX_ROOM_ASSETS_LRU = 12;
@@ -1659,6 +1666,7 @@ export class SopKernel {
     const existing = allRooms.find(
       (r) =>
         r.kind === "direct" &&
+        r.subRoomOrigin !== "workflow" &&
         (r.primaryPersonaId === personaId || r.personas[0]?.id === personaId),
     );
 
@@ -1680,7 +1688,13 @@ export class SopKernel {
       if (parentGroupId && !options?.skipRepack) {
         const currentParentValid = Boolean(
           existing.parentGroupId &&
-            allRooms.some((r) => r.kind === "group" && r.id === existing.parentGroupId),
+            allRooms.some(
+              (r) =>
+                !r.archived &&
+                !r.deletedAt &&
+                r.id === existing.parentGroupId &&
+                (existing.subRoomOrigin === "workflow" || r.kind === "group"),
+            ),
         );
         const shouldRepack = options?.repackIfUnsetOnly
           ? !currentParentValid && !existing.archived && !existing.userInitiatedDirect
@@ -1743,6 +1757,185 @@ export class SopKernel {
     };
     this.storage.saveRoom(directRoom);
     return directRoom;
+  }
+
+  /**
+   * Creates an isolated workflow stage sub-room bound under a project parent room
+   * (supports both `kind: "direct"` project bot rooms and `kind: "group"` project rooms).
+   * Always sets `inContacts: false`, `userInitiatedDirect: false`, `subRoomOrigin: "workflow"`,
+   * and `WORKFLOW_STAGE_MARKER` so it never leaks into the main sidebar or collides with squad-runner.
+   */
+  createWorkflowStageSubRoom(input: {
+    projectRoomId: string;
+    runId: string;
+    stage: WorkflowStageId;
+    attempt: number;
+    title: string;
+    role: string;
+    systemPrompt: string;
+    avatar?: string;
+    authState: RoomAuthState;
+    worktreePath?: string;
+    worktreeBranch?: string;
+    assignedModel?: { mode: string; model: string; effort?: ThinkingEffort };
+  }): VirtualRoom {
+    const now = new Date().toISOString();
+    const personaId = makeId("persona_wf");
+    const markerPrompt = input.systemPrompt.includes(WORKFLOW_STAGE_MARKER)
+      ? input.systemPrompt
+      : `${WORKFLOW_STAGE_MARKER}\n${input.systemPrompt}`;
+    const persona: Persona = {
+      id: personaId,
+      name: input.title,
+      role: input.role,
+      bio: `工作流 ${input.runId} · ${input.stage} 阶段执行子房（第 ${input.attempt} 次尝试）`,
+      avatar: input.avatar || createRandomPixelAvatar(personaId),
+      accentColor: "#10b981",
+      systemPrompt: markerPrompt,
+      inContacts: false,
+      profileInitialized: true,
+    };
+
+    const segId = "seg_001";
+    const meta: WorkflowSubRoomMeta = {
+      runId: input.runId,
+      projectRoomId: input.projectRoomId,
+      stage: input.stage,
+      attempt: input.attempt,
+      status: "active",
+      worktreePath: input.worktreePath,
+      worktreeBranch: input.worktreeBranch,
+      assignedModel: input.assignedModel ? { ...input.assignedModel } : undefined,
+    };
+
+    const room: VirtualRoom = {
+      id: makeId("room_wf"),
+      kind: "direct",
+      primaryPersonaId: persona.id,
+      parentGroupId: input.projectRoomId,
+      subRoomOrigin: "workflow",
+      workflowMeta: meta,
+      userInitiatedDirect: false,
+      pinned: false,
+      archived: false,
+      preventSleep: false,
+      latestTopicSummary: input.role,
+      name: input.title,
+      description: persona.bio || input.role,
+      icon: persona.avatar,
+      personas: [persona],
+      activePersonaId: persona.id,
+      activeSegmentId: segId,
+      segments: [
+        {
+          segmentId: segId,
+          index: 1,
+          messageCount: 0,
+          estimatedTokens: 0,
+          startedAt: now,
+        },
+      ],
+      preferredLlm: input.assignedModel
+        ? {
+            mode: input.assignedModel.mode,
+            model: input.assignedModel.model,
+            effort: input.assignedModel.effort,
+          }
+        : undefined,
+      authState: {
+        ...input.authState,
+        updatedAt: input.authState.updatedAt || now,
+      },
+      runState: {
+        activeSopName: "workflow-stage.sop",
+        goal: input.title,
+        status: "running",
+        currentStep: "就绪",
+        steps: [],
+        lastDecision: "",
+        updatedAt: now,
+      },
+      assets: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.storage.saveRoom(room);
+    return room;
+  }
+
+  /** Updates metadata/preferredLlm/authState on an existing workflow stage sub-room safely. */
+  updateWorkflowSubRoom(
+    roomId: string,
+    patch: {
+      workflowMeta?: Partial<WorkflowSubRoomMeta>;
+      preferredLlm?: { mode: string; model: string; effort?: ThinkingEffort } | null;
+      authState?: RoomAuthState;
+      archived?: boolean;
+    },
+  ): VirtualRoom | null {
+    const room = this.storage.loadRoom(roomId);
+    if (!room || room.subRoomOrigin !== "workflow") return null;
+    const now = new Date().toISOString();
+    if (patch.workflowMeta && room.workflowMeta) {
+      room.workflowMeta = { ...room.workflowMeta, ...patch.workflowMeta };
+    }
+    if (patch.preferredLlm !== undefined) {
+      room.preferredLlm = patch.preferredLlm
+        ? {
+            mode: patch.preferredLlm.mode,
+            model: patch.preferredLlm.model,
+            effort: patch.preferredLlm.effort,
+          }
+        : undefined;
+    }
+    if (patch.authState) {
+      room.authState = { ...patch.authState, updatedAt: now };
+    }
+    if (typeof patch.archived === "boolean") {
+      room.archived = patch.archived;
+      room.archivedAt = patch.archived ? now : undefined;
+      if (patch.archived) {
+        room.pinned = false;
+        room.pinnedAt = undefined;
+      }
+    }
+    room.userInitiatedDirect = false;
+    room.updatedAt = now;
+    this.storage.saveRoom(room);
+    if (room.archived) {
+      this.purgeScheduledTasksForRoom(room.id);
+    }
+    return room;
+  }
+
+  /** Archives all workflow stage sub-rooms belonging to a specific workflow runId. */
+  archiveWorkflowSubRoomsForRun(runId: string): VirtualRoom[] {
+    const now = new Date().toISOString();
+    const allRooms = this.storage.listRooms();
+    const updated: VirtualRoom[] = [];
+    for (const r of allRooms) {
+      if (r.subRoomOrigin !== "workflow" || r.workflowMeta?.runId !== runId) continue;
+      r.archived = true;
+      r.archivedAt = now;
+      r.pinned = false;
+      r.pinnedAt = undefined;
+      r.userInitiatedDirect = false;
+      if (r.workflowMeta) {
+        r.workflowMeta = { ...r.workflowMeta, status: "archived" };
+      }
+      r.updatedAt = now;
+      this.storage.saveRoom(r);
+      this.purgeScheduledTasksForRoom(r.id);
+      updated.push(r);
+    }
+    return updated;
+  }
+
+  /** Lists all workflow stage sub-rooms belonging to a specific workflow runId. */
+  listWorkflowSubRoomsForRun(runId: string): VirtualRoom[] {
+    return this.storage
+      .listRooms()
+      .filter((r) => r.subRoomOrigin === "workflow" && r.workflowMeta?.runId === runId);
   }
 
   /**
@@ -1934,6 +2127,7 @@ export class SopKernel {
         ? this.getPersona(pid) || directRoom.personas.find((p) => p.id === pid)
         : undefined;
       const isUnregisteredTemp =
+        isWorkflowSubRoom(directRoom) ||
         persona?.inContacts === false ||
         Boolean(persona?.id.startsWith("persona_host_")) ||
         Boolean((persona?.systemPrompt || "").includes("<!-- tedcub:squad-delegate -->"));
@@ -1986,6 +2180,7 @@ export class SopKernel {
     const directRoom = allRooms.find(
       (r) =>
         r.kind === "direct" &&
+        r.subRoomOrigin !== "workflow" &&
         (r.primaryPersonaId === personaId || r.personas[0]?.id === personaId),
     );
     if (directRoom && directRoom.parentGroupId === roomId) {
@@ -2451,7 +2646,7 @@ export class SopKernel {
       activePersonaId?: string;
       personas?: Persona[];
       squadState?: RoomSquadState | null;
-      preferredLlm?: { mode: string; model: string } | null;
+      preferredLlm?: { mode: string; model: string; effort?: ThinkingEffort } | null;
       authState?: RoomAuthState | null;
       supervisorRoomId?: string | null;
       supervisorAssignedAt?: string | null;
@@ -2535,7 +2730,11 @@ export class SopKernel {
         const nextMode = patch.preferredLlm.mode?.trim();
         const nextModel = patch.preferredLlm.model?.trim();
         if (nextMode && nextModel) {
-          room.preferredLlm = { mode: nextMode, model: nextModel };
+          room.preferredLlm = {
+            mode: nextMode,
+            model: nextModel,
+            ...(patch.preferredLlm.effort ? { effort: patch.preferredLlm.effort } : {}),
+          };
         }
       }
     }
@@ -2926,6 +3125,7 @@ export class SopKernel {
     const excludedRoomIds = new Set<string>();
     const clearedTsByRoom = new Map<string, number>();
 
+    const { activeParentIds, activeGroupIds: unifiedActiveGroupIds } = collectActiveParentRoomIds(rooms);
     for (const r of rooms) {
       if (typeof r.clearedTs === "number" && Number.isFinite(r.clearedTs)) {
         clearedTsByRoom.set(r.id, r.clearedTs);
@@ -2937,7 +3137,7 @@ export class SopKernel {
         excludedRoomIds.add(r.id);
         continue;
       }
-      if (r.kind === "direct" && r.parentGroupId && activeGroupIds.has(r.parentGroupId)) {
+      if (isHiddenChildSubRoom(r, activeParentIds, unifiedActiveGroupIds)) {
         excludedRoomIds.add(r.id);
         continue;
       }
@@ -2947,7 +3147,8 @@ export class SopKernel {
         const isBackgroundGroupRole =
           Boolean(primary) &&
           (primary!.id.startsWith("persona_host_") ||
-            (primary!.systemPrompt || "").includes("<!-- tedcub:squad-delegate -->"));
+            (primary!.systemPrompt || "").includes("<!-- tedcub:squad-delegate -->") ||
+            (primary!.systemPrompt || "").includes(WORKFLOW_STAGE_MARKER));
         if (isBackgroundGroupRole && primary!.inContacts !== true) {
           if (activeGroupMemberIds.has(primary!.id) || !r.userInitiatedDirect) {
             excludedRoomIds.add(r.id);
@@ -4717,6 +4918,7 @@ export class SopKernel {
         continue;
       }
       if (r.kind !== "direct") continue;
+      if (isWorkflowSubRoom(r)) continue;
       if (r.parentGroupId && !r.userInitiatedDirect) continue;
       const primary = r.personas.find((p) => p.id === r.primaryPersonaId) || r.personas[0];
       if (!primary || memberIdSet.has(primary.id)) continue;

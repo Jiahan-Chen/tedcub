@@ -1,10 +1,11 @@
-import type {
-  ExecutionStep,
-  InteractivePromptPayload,
-  PendingApprovalRequest,
-  Persona,
-  TaskPlanStep,
-  VirtualRoom,
+import {
+  isWorkflowSubRoom,
+  type ExecutionStep,
+  type InteractivePromptPayload,
+  type PendingApprovalRequest,
+  type Persona,
+  type TaskPlanStep,
+  type VirtualRoom,
 } from "../../api";
 import type { RightPaneTab } from "../right-pane-tabs";
 
@@ -239,6 +240,7 @@ export function resolveExplicitMentionInGroupClient(
       continue;
     }
     if (r.kind !== "direct") continue;
+    if (isWorkflowSubRoom(r)) continue;
     if (r.parentGroupId && !r.userInitiatedDirect) continue;
     const primary = r.personas.find((p) => p.id === r.primaryPersonaId) || r.personas[0];
     if (!primary || memberIdSet.has(primary.id)) continue;
@@ -377,6 +379,7 @@ export function resolveSquadWorkflowTargetGroup(
   },
 ): VirtualRoom | null {
   if (!activeRoom) return null;
+  if (isWorkflowSubRoom(activeRoom)) return null;
   if (activeRoom.kind === "group" || activeRoom.personas.length > 1) {
     return activeRoom;
   }

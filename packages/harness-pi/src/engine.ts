@@ -28,6 +28,7 @@ import {
   type SopActivationSummary,
   type SopKernel,
   type TaskPlanStep,
+  type ThinkingEffort,
   type ToolTraceEvent,
   type TurnTrace,
   type VirtualRoom,
@@ -89,6 +90,7 @@ import {
   isExternalCliMode,
   type ProviderPluginId,
 } from "@chat-sop/provider-plugins";
+import type { WorkflowToolHost } from "./workflow-tool.js";
 import {
   processGuard,
   type ReconcileWhitelistResult,
@@ -160,6 +162,7 @@ export interface LlmRuntimeConfig {
   baseUrl: string;
   apiKey: string;
   model: string;
+  effort?: ThinkingEffort;
   nineRouterRunning?: boolean;
   zenGateRunning?: boolean;
   ollamaRunning?: boolean;
@@ -1323,7 +1326,11 @@ export class ChatSopEngine {
     };
   }
 
-  private buildRuntimeConfigForMode(mode: EngineMode, preferredModel?: string): LlmRuntimeConfig | null {
+  private buildRuntimeConfigForMode(
+    mode: EngineMode,
+    preferredModel?: string,
+    baseUrlOverride?: string,
+  ): LlmRuntimeConfig | null {
     const slot = this.moduleConfigs[mode];
     const desiredModel = preferredModel?.trim() || slot?.defaultModel || this.getDefaultModelForMode(mode);
 
@@ -1413,7 +1420,11 @@ export class ChatSopEngine {
     }
 
     if (mode === "openai-compatible") {
-      const baseUrl = (slot?.baseUrl ?? (this.llmConfig.mode === "openai-compatible" ? this.llmConfig.baseUrl : "")).trim();
+      const baseUrl = (
+        baseUrlOverride?.trim() ||
+        slot?.baseUrl ||
+        (this.llmConfig.mode === "openai-compatible" ? this.llmConfig.baseUrl : "")
+      ).trim();
       let apiKey = (slot?.apiKey ?? (this.llmConfig.mode === "openai-compatible" ? this.llmConfig.apiKey : "")).trim();
       if (!apiKey && this.isLoopbackUrl(baseUrl)) {
         apiKey = "local-no-key";
@@ -2415,12 +2426,14 @@ export class ChatSopEngine {
    */
   async resolveTurnLlmConfig(
     roomId?: string,
-    override?: { mode?: EngineMode; model?: string },
+    override?: { mode?: EngineMode; model?: string; baseUrl?: string; effort?: ThinkingEffort },
   ): Promise<LlmRuntimeConfig> {
     const room = roomId ? this.kernel.getRoom(roomId) : null;
     const roomPref = room?.preferredLlm;
     let targetMode: EngineMode = this.llmConfig.mode;
     let targetModel: string = this.llmConfig.model;
+    const targetEffort: ThinkingEffort | undefined = override?.effort ?? roomPref?.effort;
+    const targetBaseUrl: string | undefined = override?.baseUrl?.trim() || undefined;
 
     if (override?.mode) {
       targetMode = override.mode;
@@ -2445,13 +2458,13 @@ export class ChatSopEngine {
       await this.ensureGatewayModuleReady("ollama", { autoStart: true }).catch(() => false);
     }
 
-    const built = this.buildRuntimeConfigForMode(targetMode, targetModel);
-    if (built) return built;
+    const built = this.buildRuntimeConfigForMode(targetMode, targetModel, targetBaseUrl);
+    if (built) return targetEffort ? { ...built, effort: targetEffort } : built;
 
     // Graceful fallback to global default if the room's preferred gateway went offline
     const globalBuilt = this.buildRuntimeConfigForMode(this.llmConfig.mode, this.llmConfig.model);
-    if (globalBuilt) return globalBuilt;
-    return { ...this.llmConfig };
+    if (globalBuilt) return targetEffort ? { ...globalBuilt, effort: targetEffort } : globalBuilt;
+    return targetEffort ? { ...this.llmConfig, effort: targetEffort } : { ...this.llmConfig };
   }
 
   setLocalMcpEndpoint(endpoint: { url: string; authToken?: string } | null): void {
@@ -2470,6 +2483,16 @@ export class ChatSopEngine {
 
   getWorkspaceHost(): WorkspaceHost | null {
     return this.workspaceHost;
+  }
+
+  private workflowHost: WorkflowToolHost | null = null;
+
+  setWorkflowHost(host: WorkflowToolHost | null): void {
+    this.workflowHost = host;
+  }
+
+  getWorkflowHost(): WorkflowToolHost | null {
+    return this.workflowHost;
   }
 
   private runtimeHost: RuntimeHost | null = null;
@@ -3183,7 +3206,9 @@ export class ChatSopEngine {
       disabledContextPlugins?: string[];
       skipPersistUserMessage?: boolean;
       steerContinuation?: boolean;
-      llmOverride?: { mode?: EngineMode; model?: string };
+      llmOverride?: { mode?: EngineMode; model?: string; baseUrl?: string; effort?: ThinkingEffort };
+      /** Explicit working directory override (e.g. isolated git worktree for a workflow stage). */
+      cwdOverride?: string;
       initialAuthPreset?: PermissionProfilePreset;
     },
   ): Promise<SendMessageResult> {
@@ -3360,7 +3385,9 @@ export class ChatSopEngine {
       disabledContextPlugins?: string[];
       skipPersistUserMessage?: boolean;
       steerContinuation?: boolean;
-      llmOverride?: { mode?: EngineMode; model?: string };
+      llmOverride?: { mode?: EngineMode; model?: string; baseUrl?: string; effort?: ThinkingEffort };
+      /** Explicit working directory override (e.g. isolated git worktree for a workflow stage). */
+      cwdOverride?: string;
       initialAuthPreset?: PermissionProfilePreset;
       preserveRestoreOnAbort?: boolean;
       /** Set ONLY by the human chat routes. Gates `@`-mention read authorisation (never schedule / dispatch / pipeline turns). */
@@ -4363,7 +4390,9 @@ export class ChatSopEngine {
         },
       };
 
-      const resolvedTurnCwd = this.kernel.resolveDefaultWorkDir(roomId, userText);
+      const resolvedTurnCwd =
+        (options?.cwdOverride && options.cwdOverride.trim()) ||
+        this.kernel.resolveDefaultWorkDir(roomId, userText);
       const acpMcpServers = this.buildAcpMcpServers(roomId, context.persona.id);
       // Same emergency line as the between-turn segmenter, now enforced inside long agentic turns too.
       const ctxCfgForCli = this.kernel.getContextConfig();
@@ -4395,6 +4424,8 @@ export class ChatSopEngine {
                 existingSessionId: sessionIdOverride,
                 cwd: resolvedTurnCwd,
                 mcpServers: acpMcpServers,
+                effort: turnLlmConfig.effort,
+                authPreset: context.room.authState?.preset,
                 locale: turnLocale,
                 signal: turnSignal,
                 midTurnRolloverTokens: effectiveMidTurnLimit,
@@ -4406,6 +4437,9 @@ export class ChatSopEngine {
                 roomId,
                 existingSessionId: sessionIdOverride,
                 cwd: resolvedTurnCwd,
+                mcpServers: acpMcpServers,
+                effort: turnLlmConfig.effort,
+                authPreset: context.room.authState?.preset,
                 locale: turnLocale,
                 signal: turnSignal,
                 midTurnRolloverTokens: effectiveMidTurnLimit,
@@ -4853,6 +4887,8 @@ export class ChatSopEngine {
             iosSimulatorPlugin: this.iosSimulatorPlugin || undefined,
             coreCapabilities: this.coreCapabilities || undefined,
             workspaceHost: this.workspaceHost || undefined,
+            workflowHost: this.workflowHost || undefined,
+            cwdOverride: options?.cwdOverride,
             runtimeHost: this.runtimeHost || undefined,
           }),
           messages: toPiHistory(
@@ -6377,7 +6413,9 @@ export class ChatSopEngine {
       disabledContextPlugins?: string[];
       skipPersistUserMessage?: boolean;
       steerContinuation?: boolean;
-      llmOverride?: { mode?: EngineMode; model?: string };
+      llmOverride?: { mode?: EngineMode; model?: string; baseUrl?: string; effort?: ThinkingEffort };
+      /** Explicit working directory override (e.g. isolated git worktree for a workflow stage). */
+      cwdOverride?: string;
       initialAuthPreset?: PermissionProfilePreset;
       origin?: "user";
       userMessageMeta?: Record<string, unknown>;

@@ -13,6 +13,7 @@ import {
 import { normalizeInteractivePromptPayload } from "./interactive-prompt-parser.js";
 import { normalizePlanPayload } from "./plan-parser.js";
 import type { WorkspaceHost } from "./workspace-tool.js";
+import type { WorkflowToolHost } from "./workflow-tool.js";
 import type { RuntimeHost } from "./host-tools.js";
 import type { IosSimulatorPluginManager } from "./ios-simulator-plugin.js";
 import type { CoreCapabilitiesManager } from "./core-capabilities.js";
@@ -31,6 +32,8 @@ const SURFACE_LABELS: Record<string, string> = {
   tedcub_sop_update_run: "更新 SOP 运行账本",
   tedcub_schedule: "定时提醒与后台复查",
   tedcub_workspace: "主管工作区管理",
+  tedcub_workflow: "研发工作流编排",
+  tedcub_workflow_submit_review: "提交结构化审阅结论",
   tedcub_restart_core: "安全重启内核",
   tedcub_ios_sim_device: "iOS 模拟器设备管理",
   tedcub_ios_sim_control: "iOS 模拟器交互控制",
@@ -39,7 +42,7 @@ const SURFACE_LABELS: Record<string, string> = {
   tedcub_desktop_control: "电脑桌面操控",
 };
 /** "chat" tier keeps only the lightest surface tools. */
-const CHAT_SURFACE = new Set(["tedcub_search_chat_history", "tedcub_update_sop_state"]);
+const CHAT_SURFACE = new Set(["tedcub_search_chat_history", "tedcub_update_sop_state", "tedcub_workflow"]);
 /** Surface tools only worth their schema tokens on the "full" tier (audits / SOP hub writes). */
 const FULL_ONLY_SURFACE = new Set([
   "tedcub_query_chat_dataset",
@@ -172,6 +175,10 @@ export interface NativeSopToolHooks {
   coreCapabilities?: CoreCapabilitiesManager;
   /** Host callbacks for the manager-only tedcub_workspace tool (absent → tool never exists). */
   workspaceHost?: WorkspaceHost;
+  /** Host callbacks for workflow-runner tools (tedcub_workflow / tedcub_workflow_submit_review). */
+  workflowHost?: WorkflowToolHost;
+  /** Explicit working directory override (e.g. workflow stage git worktree path). */
+  cwdOverride?: string;
   /** Host runtime callbacks for registry host tools (e.g. tedcub_restart_core). */
   runtimeHost?: RuntimeHost;
 }
@@ -218,6 +225,10 @@ export function createNativeSopTools(
   roomId: string,
   hooks?: NativeSopToolHooks,
 ): AgentTool<any>[] {
+  const resolveEffectiveBaseDir = (): string =>
+    (hooks?.cwdOverride && hooks.cwdOverride.trim()) ||
+    kernel.resolveDefaultWorkDir(roomId) ||
+    os.homedir();
   const askUserQuestionTool: AgentTool<typeof AskUserQuestionSchema> = {
     name: "ask_user_question",
     label: "向用户发起选项/确认提问",
@@ -346,7 +357,7 @@ export function createNativeSopTools(
     description: "读取已授权目录内的本地文件内容，用于检查、分析或二次编辑文件。",
     parameters: ReadFileSchema,
     execute: async (_id, params: Static<typeof ReadFileSchema>) => {
-      const absPath = expandLocalPath(params.path, kernel.resolveDefaultWorkDir(roomId));
+      const absPath = expandLocalPath(params.path, resolveEffectiveBaseDir());
       if (!fs.existsSync(absPath)) {
         return {
           content: [{ type: "text", text: `文件不存在：${absPath}` }],
@@ -378,7 +389,7 @@ export function createNativeSopTools(
       "在已授权目录中新建或覆写本地文件（自动创建父目录），成功后自动登记为当前会话的可预览产物。",
     parameters: WriteFileSchema,
     execute: async (_id, params: Static<typeof WriteFileSchema>) => {
-      const absPath = expandLocalPath(params.path, kernel.resolveDefaultWorkDir(roomId));
+      const absPath = expandLocalPath(params.path, resolveEffectiveBaseDir());
       const preMutation = kernel.captureFilePreImage(roomId, absPath, "builtin", "write_file");
       fs.mkdirSync(path.dirname(absPath), { recursive: true });
       fs.writeFileSync(absPath, params.content, "utf8");
@@ -409,7 +420,7 @@ export function createNativeSopTools(
     description: "在已授权的本地文件中精确查找 target 片段并替换为 replacement。",
     parameters: EditFileSchema,
     execute: async (_id, params: Static<typeof EditFileSchema>) => {
-      const absPath = expandLocalPath(params.path, kernel.resolveDefaultWorkDir(roomId));
+      const absPath = expandLocalPath(params.path, resolveEffectiveBaseDir());
       if (!fs.existsSync(absPath)) {
         return {
           content: [{ type: "text", text: `编辑失败，文件不存在：${absPath}` }],
@@ -457,7 +468,7 @@ export function createNativeSopTools(
     description: "列出已授权本地目录下的文件和子目录清单。",
     parameters: ListDirSchema,
     execute: async (_id, params: Static<typeof ListDirSchema>) => {
-      const absPath = expandLocalPath(params.path, kernel.resolveDefaultWorkDir(roomId));
+      const absPath = expandLocalPath(params.path, resolveEffectiveBaseDir());
       if (!fs.existsSync(absPath)) {
         return {
           content: [{ type: "text", text: `目录不存在：${absPath}` }],
@@ -489,7 +500,7 @@ export function createNativeSopTools(
       "在本机执行一条 shell 命令（受授权闸门、敏感路径防火墙与危险命令黑名单约束），返回退出码与输出尾部。用于跑构建、测试、脚本、git 查询等；单次默认 120s 上限（最大 600s），更久的渲染/构建请用 `node \"$TEDCUB_DETACH_SCRIPT\" --log <日志> -- <命令>` 脱离启动后配合 tedcub_schedule(purpose=\"self_check\") 复查。严禁自行杀掉或重启 Tedcub（后端改动请调 tedcub_restart_core）。",
     parameters: RunCommandSchema,
     execute: async (_id, params: Static<typeof RunCommandSchema>, signal?: AbortSignal) => {
-      const baseDir = kernel.resolveDefaultWorkDir(roomId) || os.homedir();
+      const baseDir = resolveEffectiveBaseDir();
       const cwd = params.cwd ? expandLocalPath(params.cwd, baseDir) : baseDir;
       const timeoutMs = Math.min(Math.max(params.timeoutSeconds ?? 120, 5), 600) * 1000;
       const isWin = process.platform === "win32";
@@ -564,6 +575,7 @@ export function createNativeSopTools(
     iosSimulatorPlugin: hooks?.iosSimulatorPlugin ?? null,
     coreCapabilities: hooks?.coreCapabilities ?? null,
     workspaceHost: hooks?.workspaceHost ?? null,
+    workflowHost: hooks?.workflowHost ?? null,
     runtimeHost: hooks?.runtimeHost ?? null,
   };
   const enableScheduler = hooks?.enableScheduler !== false;

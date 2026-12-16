@@ -415,6 +415,10 @@ export interface VirtualRoom {
   primaryPersonaId?: string;
   /** When a direct persona chat is packed into a Semantic Packing Group, points to that group's room id. */
   parentGroupId?: string;
+  /** Origin of an auto-spawned hidden child sub-room ("squad" vs "workflow"). */
+  subRoomOrigin?: SubRoomOrigin;
+  /** Metadata for a workflow-runner stage sub-room (persisted inside room_json, no schema migration). */
+  workflowMeta?: WorkflowSubRoomMeta;
   /** True when the user explicitly opened or chatted in this 1-on-1 room (keeps auto squad sub-rooms out of Sidebar). */
   userInitiatedDirect?: boolean;
   /** Current direct supervisor room id for an employee room (set on create/dispatch/handoff). */
@@ -447,6 +451,7 @@ export interface VirtualRoom {
   preferredLlm?: {
     mode: string;
     model: string;
+    effort?: ThinkingEffort;
   };
   /** Per-room persisted authorization policy & state-linked grants (overrides global new-chat default). */
   authState?: RoomAuthState;
@@ -739,6 +744,501 @@ export interface UndoRewindResult {
 }
 
 export const SQUAD_DELEGATE_MARKER = "<!-- tedcub:squad-delegate -->";
+export const WORKFLOW_STAGE_MARKER = "<!-- tedcub:workflow-stage -->";
+
+export type ThinkingEffort = "low" | "medium" | "high" | "xhigh" | "max";
+
+export type SubRoomOrigin = "squad" | "workflow";
+
+export type WorkflowStageId =
+  | "research"
+  | "backend"
+  | "frontend"
+  | "review"
+  | "summary";
+
+export interface WorkflowSubRoomMeta {
+  runId: string;
+  projectRoomId: string;
+  stage: WorkflowStageId;
+  /** 1-based; increments whenever a fallback model creates a replacement sub-room for the same stage. */
+  attempt: number;
+  status: "active" | "superseded" | "archived";
+  replacedByRoomId?: string;
+  worktreePath?: string;
+  worktreeBranch?: string;
+  assignedModel?: { mode: string; model: string; effort?: ThinkingEffort };
+}
+
+export interface WorkflowModelCandidate {
+  mode: string;
+  model: string;
+  baseUrl?: string;
+  effort?: ThinkingEffort;
+}
+
+export interface WorkflowStageTemplate {
+  primary: WorkflowModelCandidate;
+  fallbacks: WorkflowModelCandidate[];
+  sameModelRetries: number;
+  authPreset: RoomAuthPreset;
+  systemPrompt?: string;
+  /** Phase 2 dual-track skills mounting (`{ available?, required? }` or flat `string[]` treated as `required`). */
+  skills?: WorkflowStageSkillsInput;
+}
+
+export interface WorkflowProfileConfig {
+  description: string;
+  stages: Record<WorkflowStageId, WorkflowStageTemplate>;
+}
+
+export interface WorkflowProfilesFile {
+  schemaVersion: 1;
+  active: string;
+  concurrencyLimits?: Record<string, number>;
+  profiles: Record<string, WorkflowProfileConfig>;
+}
+
+export type FindingSeverity = "P0" | "P1" | "P2";
+export type FindingOwner = "frontend" | "backend" | "contract";
+export type FindingCategory = "core_blocker" | "regression" | "edge_case_nitpick";
+export type ReviewVerdict = "PASS" | "PASS_WITH_NOTES" | "CHANGES_REQUESTED";
+
+export interface WorkflowReviewFinding {
+  severity: FindingSeverity;
+  owner: FindingOwner;
+  location: string;
+  problem: string;
+  suggestion: string;
+  category?: FindingCategory;
+  introducedInRound?: boolean;
+}
+
+export interface WorkflowReviewOutput {
+  verdict: ReviewVerdict;
+  summary: string;
+  contractCheck: string;
+  findings: WorkflowReviewFinding[];
+  requiredChecks: string[];
+}
+
+export interface WorkflowReviewRecord extends WorkflowReviewOutput {
+  round: number;
+  subRoomId: string;
+  blockingCount: number;
+  noteCount: number;
+  recordedAt: string;
+}
+
+export type WorkflowGateChoice =
+  | "summarize"
+  | "fix-all"
+  | "instruct-frontend"
+  | "instruct-backend"
+  | "instruct-contract"
+  | "stop"
+  | "retry"
+  | "continue"
+  | "provide-input";
+
+export type WorkflowGateDecidedBy = "project-bot" | "human";
+
+export type WorkflowGateKind =
+  | "review"
+  | "switch"
+  | "handoff"
+  | "longtask-limit"
+  | "longtask-input"
+  | "error";
+
+export type WorkflowFindingEvolutionCategory = "real_regression" | "nitpick" | "unclassified";
+
+export type WorkflowEvolutionTrend =
+  | "passed"
+  | "nitpick_only"
+  | "regression_detected"
+  | "stagnant"
+  | "converging"
+  | "initial";
+
+export interface WorkflowNewFindingBreakdownItem {
+  owner: FindingOwner;
+  severity: FindingSeverity;
+  location: string;
+  problem: string;
+  category: WorkflowFindingEvolutionCategory;
+  reason: string;
+}
+
+export interface WorkflowRoundEvolution {
+  blockingCountsByRound: number[];
+  fixedFromPrevious: number | null;
+  uncertainMatching: boolean;
+  newlyIntroducedCount: number;
+  newlyIntroducedBreakdown: {
+    realRegressionCount: number;
+    nitpickCount: number;
+    unclassifiedCount: number;
+    items: WorkflowNewFindingBreakdownItem[];
+  };
+  allCurrentBlockersAreNitpick: boolean;
+  consecutiveRegressionRounds: number;
+  stagnantRounds: number;
+  trend: WorkflowEvolutionTrend;
+}
+
+export interface WorkflowGateAuthority {
+  gateMode: "bot-auto" | "human";
+  authority: WorkflowGateDecidedBy;
+  mustEscalateToHuman: boolean;
+  escalationReasons: string[];
+  allowedBotChoices: WorkflowGateChoice[];
+  recommendedAction: string;
+  recommendedReason: string;
+  botAutoGateRoundsUsed?: number;
+  maxBotAutoGateRounds?: number;
+  botAutoGateRoundsRemaining?: number;
+  botAutoHandoffRetriesUsed?: number;
+  maxBotAutoHandoffRetries?: number;
+  botAutoHandoffRetriesRemaining?: number;
+  botAutoLongTaskContinuesUsed?: number;
+  maxBotAutoLongTaskContinues?: number;
+  botAutoLongTaskContinuesRemaining?: number;
+}
+
+export interface WorkflowRejectedBotAnswer {
+  wait: string;
+  choice: string;
+  reason?: string;
+  cause: string[];
+  rejectedAt: string;
+}
+
+export type WorkflowSkillMode = "replace" | "append";
+export type WorkflowSkillTier = "required" | "available";
+
+export type WorkflowStageSkillsInput =
+  | string[]
+  | {
+      available?: string[];
+      required?: string[];
+    };
+
+export interface WorkflowResolvedSkill {
+  ref: string;
+  name: string;
+  description: string;
+  path: string;
+  sha256: string;
+  source: string;
+  tier: WorkflowSkillTier;
+}
+
+export type WorkflowResolvedSkillsByStage = Record<
+  WorkflowStageId,
+  {
+    required: WorkflowResolvedSkill[];
+    available: WorkflowResolvedSkill[];
+  }
+>;
+
+export interface WorkflowLongTaskRecord {
+  taskId: string;
+  runId: string;
+  stage: WorkflowStageId;
+  command: string;
+  cwd: string;
+  launchMode: "systemd-user" | "detached";
+  unitName?: string;
+  pid?: number;
+  wrapperPid?: number;
+  logPath: string;
+  metaPath: string;
+  status: "running" | "done" | "failed" | "stopped";
+  exitCode?: number | null;
+  ownedByRun: boolean;
+  processLostCount?: number;
+  processLostFirstSeenAt?: string | null;
+  startedAt: string;
+  completedAt?: string | null;
+  cleanupRequestedAt?: string | null;
+  summary?: string;
+}
+
+export interface WorkflowRetrospectiveResult {
+  status: "written" | "no_signal" | "no_target" | "degraded";
+  extractedCount: number;
+  writtenPaths: string[];
+  warning?: string;
+  createdAt: string;
+}
+
+export interface WorkflowGateState {
+  gateId: string;
+  baseGateId?: string;
+  gateKind?: WorkflowGateKind;
+  reopenAttempt?: number;
+  round: number;
+  reason: string;
+  humanOnly: boolean;
+  recommendedChoice: WorkflowGateChoice;
+  allowedChoices: WorkflowGateChoice[];
+  summary: string;
+  blockingCount: number;
+  noteCount: number;
+  openedAt: string;
+  extraAutoRepairUsed?: number;
+  evolution?: WorkflowRoundEvolution;
+  authority?: WorkflowGateAuthority;
+  rejectedBotAnswers?: WorkflowRejectedBotAnswer[];
+}
+
+export interface WorkflowGateDecision {
+  gateId: string;
+  gateKind?: WorkflowGateKind;
+  round: number;
+  choice: WorkflowGateChoice;
+  decidedBy: WorkflowGateDecidedBy;
+  reason?: string;
+  authority?: WorkflowGateDecidedBy;
+  mustEscalateToHuman?: boolean;
+  escalationReasons?: string[];
+  rejectedBotAnswers?: WorkflowRejectedBotAnswer[];
+  decidedAt: string;
+}
+
+export interface WorkflowStageAttempt {
+  attempt: number;
+  subRoomId: string;
+  mode: string;
+  model: string;
+  effort?: ThinkingEffort;
+  outcome: "running" | "ok" | "failed" | "superseded" | "aborted";
+  error: string | null;
+  startedAt: string;
+  completedAt: string | null;
+}
+
+export type WorkflowStageStatus =
+  | "pending"
+  | "running"
+  | "done"
+  | "skipped"
+  | "failed"
+  | "awaiting_repair";
+
+export interface WorkflowStageRuntimeState {
+  status: WorkflowStageStatus;
+  activeSubRoomId: string | null;
+  supersededSubRoomIds: string[];
+  attempts: WorkflowStageAttempt[];
+  latestOutputExcerpt: string | null;
+  contractVersion?: number;
+  queueReason?: string | null;
+}
+
+export interface WorkflowWorktreeInfo {
+  path: string;
+  branch: string;
+  baseCommit: string;
+  status: "active" | "cleaned" | "skipped";
+  skipReason?: string;
+}
+
+export interface WorkflowFinalReviewState {
+  summarySubRoomId: string | null;
+  summaryExcerpt: string | null;
+  overlappingFiles: string[];
+  finalizedBy: "human" | null;
+  finalizedAt: string | null;
+}
+
+export interface WorkflowRunOptions {
+  skipFrontend: boolean;
+  skipBackend: boolean;
+  useWorktree: boolean;
+  worktreeDegradedReason?: string;
+  baseRef: string;
+  maxRounds: number;
+  gateMode: "bot-auto" | "human";
+  /** Phase 2: bot-auto governance quotas (defaults: 3 / 2 / 2). */
+  maxBotAutoGateRounds?: number;
+  maxBotAutoHandoffRetries?: number;
+  maxBotAutoLongTaskContinues?: number;
+  /** Phase 2: stage dual-track skill merge mode and per-stage overrides. */
+  skillMode?: WorkflowSkillMode;
+  skills?: Partial<Record<WorkflowStageId, WorkflowStageSkillsInput>>;
+  /** Optional per-stage model candidate override for this single run. */
+  models?: Partial<Record<WorkflowStageId, WorkflowModelCandidate>>;
+}
+
+export type WorkflowRunStatus =
+  | "pending"
+  | "running"
+  | "waiting_gate"
+  | "awaiting_final_review"
+  | "paused"
+  | "done"
+  | "stopped"
+  | "failed";
+
+export type WorkflowCurrentStage =
+  | "research"
+  | "dev"
+  | "review"
+  | "repair"
+  | "summary"
+  | null;
+
+export interface WorkflowOperationalCounters {
+  botAutoHandoffRetriesUsed: number;
+  botAutoLongTaskContinuesUsed: number;
+}
+
+export interface WorkflowRunState {
+  schemaVersion: 1;
+  runId: string;
+  revision: number;
+  proposalId?: string;
+  projectRoomId: string;
+  projectSlug: string;
+  projectRoot: string;
+  profileName: string;
+  task: string;
+  constraints?: string;
+  options: WorkflowRunOptions;
+  status: WorkflowRunStatus;
+  pauseReason?: string | null;
+  currentStage: WorkflowCurrentStage;
+  currentRound: number;
+  autoRoundsUsed: number;
+  extraBotAutoRepairsUsed?: number;
+  operationalCounters?: WorkflowOperationalCounters;
+  resolvedSkills?: WorkflowResolvedSkillsByStage;
+  longTasks?: WorkflowLongTaskRecord[];
+  retrospective?: WorkflowRetrospectiveResult | null;
+  worktrees: {
+    backend: WorkflowWorktreeInfo | null;
+    frontend: WorkflowWorktreeInfo | null;
+  };
+  stages: Record<WorkflowStageId, WorkflowStageRuntimeState>;
+  reviews: WorkflowReviewRecord[];
+  activeGate: WorkflowGateState | null;
+  gateDecisions: WorkflowGateDecision[];
+  finalReview: WorkflowFinalReviewState;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type WorkflowStreamEvent =
+  | {
+      type: "workflow_snapshot";
+      revision: number;
+      runs: WorkflowRunState[];
+    }
+  | {
+      type: "workflow_run_updated";
+      revision: number;
+      runId: string;
+      projectRoomId: string;
+      run: WorkflowRunState;
+    }
+  | {
+      type: "workflow_stage_live";
+      runId: string;
+      projectRoomId: string;
+      stage: WorkflowStageId;
+      subRoomId: string;
+      status: "running" | "waiting_approval";
+      liveText?: string;
+      activeStepTitle?: string;
+      startedAt: number;
+    }
+  | {
+      type: "workflow_review_recorded";
+      revision: number;
+      runId: string;
+      projectRoomId: string;
+      round: number;
+      review: WorkflowReviewRecord;
+    }
+  | {
+      type: "workflow_gate_opened";
+      revision: number;
+      runId: string;
+      projectRoomId: string;
+      gate: WorkflowGateState;
+    }
+  | {
+      type: "workflow_gate_resolved";
+      revision: number;
+      runId: string;
+      projectRoomId: string;
+      gateId: string;
+      decision: WorkflowGateDecision;
+    }
+  | {
+      type: "workflow_terminal";
+      revision: number;
+      runId: string;
+      projectRoomId: string;
+      status: "awaiting_final_review" | "done" | "stopped" | "failed";
+      summaryExcerpt?: string;
+    };
+
+export function isWorkflowSubRoom(
+  room?: Pick<VirtualRoom, "subRoomOrigin" | "workflowMeta" | "personas" | "primaryPersonaId"> | null,
+): boolean {
+  if (!room) return false;
+  if (room.subRoomOrigin === "workflow" || Boolean(room.workflowMeta)) {
+    return true;
+  }
+  const personas = Array.isArray(room.personas) ? room.personas : [];
+  const primary = personas.find((p) => p.id === room.primaryPersonaId) || personas[0];
+  return Boolean(primary?.systemPrompt && primary.systemPrompt.includes(WORKFLOW_STAGE_MARKER));
+}
+
+export function collectActiveParentRoomIds(
+  rooms: ReadonlyArray<Pick<VirtualRoom, "id" | "kind" | "archived" | "deletedAt" | "subRoomOrigin" | "workflowMeta">>,
+): { activeParentIds: Set<string>; activeGroupIds: Set<string> } {
+  const activeParentIds = new Set<string>();
+  const activeGroupIds = new Set<string>();
+  for (const r of rooms) {
+    if (!r || r.archived || r.deletedAt) continue;
+    if (r.subRoomOrigin === "workflow" || r.workflowMeta) continue;
+    activeParentIds.add(r.id);
+    if (r.kind === "group") {
+      activeGroupIds.add(r.id);
+    }
+  }
+  return { activeParentIds, activeGroupIds };
+}
+
+/**
+ * Unified child sub-room visibility guard shared across kernel, server, and web-chat:
+ * - Workflow stage sub-rooms (`subRoomOrigin === "workflow"`) are hidden whenever their parent
+ *   project room (whether `kind: "direct"` or `kind: "group"`) is in `activeParentIds` (and remain
+ *   hidden even after drill-down inspection because workflow sub-rooms never escape to the sidebar).
+ * - Squad / group-packed direct sub-rooms preserve the existing `kind === "group"` parent semantics.
+ */
+export function isHiddenChildSubRoom(
+  room: Pick<
+    VirtualRoom,
+    "kind" | "parentGroupId" | "subRoomOrigin" | "workflowMeta" | "personas" | "primaryPersonaId" | "archived"
+  >,
+  activeParentIds: ReadonlySet<string>,
+  activeGroupIds?: ReadonlySet<string>,
+): boolean {
+  if (!room) return false;
+  if (isWorkflowSubRoom(room)) {
+    return true;
+  }
+  if ((room.kind || "direct") === "direct" && room.parentGroupId) {
+    const groupSet = activeGroupIds ?? activeParentIds;
+    return groupSet.has(room.parentGroupId);
+  }
+  return false;
+}
 
 export interface SquadDelegateSpec {
   name: string;

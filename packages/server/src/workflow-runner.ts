@@ -1,0 +1,2589 @@
+import crypto from "node:crypto";
+import path from "node:path";
+import {
+  type RoomAuthState,
+  type SopKernel,
+  type ThinkingEffort,
+  type VirtualRoom,
+  type WorkflowGateAuthority,
+  type WorkflowGateChoice,
+  type WorkflowGateDecidedBy,
+  type WorkflowGateDecision,
+  type WorkflowGateKind,
+  type WorkflowGateState,
+  type WorkflowLongTaskRecord,
+  type WorkflowModelCandidate,
+  type WorkflowProfilesFile,
+  type WorkflowReviewOutput,
+  type WorkflowReviewRecord,
+  type WorkflowRunState,
+  type WorkflowSkillMode,
+  type WorkflowStageAttempt,
+  type WorkflowStageId,
+  type WorkflowStageRuntimeState,
+  type WorkflowStageSkillsInput,
+  type WorkflowStreamEvent,
+} from "@chat-sop/sop-kernel";
+import type { ChatSopEngine, WorkflowToolHost } from "@chat-sop/harness-pi";
+import type { ActiveTurnHub } from "./active-turns.js";
+import {
+  analyzeRoundEvolution,
+  checkAndReopenOnBotOverreach,
+  DEFAULT_MAX_BOT_AUTO_GATE_ROUNDS,
+  DEFAULT_MAX_BOT_AUTO_HANDOFF_RETRIES,
+  DEFAULT_MAX_BOT_AUTO_LONG_TASK_CONTINUES,
+  evaluateHandoffGateAuthority,
+  evaluateLongTaskInputAuthority,
+  evaluateLongTaskLimitAuthority,
+  evaluateReviewGateAuthority,
+  evaluateSwitchGateAuthority,
+  normalizeQuotaCount,
+  renderEvolutionSummary,
+  runWorkflowRetrospective,
+} from "./workflow-governance.js";
+import {
+  cleanupOwnedLongTasks,
+  launchWorkflowLongTask,
+  probeWorkflowLongTask,
+} from "./workflow-longtask.js";
+import {
+  formatResolvedSkillsAudit,
+  injectStageSkillBlock,
+  renderStageSkillBlock,
+  resolveWorkflowStageSkills,
+  type SkillSearchDir,
+} from "./workflow-skills.js";
+import {
+  loadOrInitWorkflowProfiles,
+  ProviderConcurrencyGate,
+  resolveStageCandidateChain,
+  validateProfileAgainstEnabledModes,
+  WORKFLOW_STAGE_ORDER,
+} from "./workflow-profiles.js";
+import {
+  extractReviewJsonFromText,
+  formatReviewFindingsForRepair,
+  formatReviewHumanSummary,
+  validateAndNormalizeReviewOutput,
+} from "./workflow-review.js";
+import { sanitizeProjectSlug, WorkflowRunStore } from "./workflow-store.js";
+import {
+  buildWorktreeDiffDigest,
+  cleanupWorktreesForRun,
+  createStageWorktree,
+  listWorktreeChangedFiles,
+  probeGitRepository,
+  scanOverlappingWorktreeFiles,
+} from "./workflow-worktree.js";
+
+export interface WorkflowTurnExecutionRequest {
+  runId: string;
+  stage: WorkflowStageId;
+  subRoomId: string;
+  prompt: string;
+  cwd: string;
+  candidate: WorkflowModelCandidate;
+  authPreset: "readonly" | "workspace" | "full-auto";
+  signal: AbortSignal;
+  onLive?: (patch: {
+    status: "running" | "waiting_approval";
+    liveText?: string;
+    activeStepTitle?: string;
+  }) => void;
+}
+
+export interface WorkflowTurnExecutionResult {
+  ok: boolean;
+  text: string;
+  error?: string;
+  aborted?: boolean;
+}
+
+export interface WorkflowRunnerDeps {
+  kernel: SopKernel;
+  dataDir: string;
+  engine?: ChatSopEngine;
+  activeTurnHub?: ActiveTurnHub;
+  worktreeBaseDir?: string;
+  /** Optional Tedcub repo root for resolving built-in skills (`<tedcubRoot>/skills`). */
+  tedcubRoot?: string;
+  /** Optional override for skill search roots (primarily for unit tests). */
+  skillSearchDirs?: SkillSearchDir[];
+  /** Optional custom turn executor (used in unit/sandbox tests; defaults to `engine.sendMessage`). */
+  executeTurn?: (req: WorkflowTurnExecutionRequest) => Promise<WorkflowTurnExecutionResult>;
+  /** Optional enabled provider modes list for preflight validation. */
+  getEnabledModes?: () => ReadonlySet<string>;
+  /** Optional hook to notify UI/SSE when a room is created/updated/archived or receives messages. */
+  onRoomMutated?: (roomId: string, room?: VirtualRoom) => void;
+  onRoomMessagesUpdated?: (roomId: string, room?: VirtualRoom) => void;
+  /** Optional hook to wake the project bot for a single controlled turn on bot-auto gates. */
+  wakeProjectBotForGate?: (req: {
+    projectRoomId: string;
+    runId: string;
+    gate: WorkflowGateState;
+    prompt: string;
+  }) => void;
+}
+
+export interface StartWorkflowRunInput {
+  projectRoomId: string;
+  projectRoot: string;
+  task: string;
+  constraints?: string;
+  proposalId?: string;
+  profile?: string;
+  useWorktree?: boolean;
+  baseRef?: string;
+  maxRounds?: number;
+  gateMode?: "bot-auto" | "human";
+  maxBotAutoGateRounds?: number;
+  maxBotAutoHandoffRetries?: number;
+  maxBotAutoLongTaskContinues?: number;
+  skillMode?: WorkflowSkillMode;
+  skills?: Partial<Record<WorkflowStageId, WorkflowStageSkillsInput>>;
+  skipFrontend?: boolean;
+  skipBackend?: boolean;
+  models?: Partial<Record<WorkflowStageId, WorkflowModelCandidate>>;
+}
+
+export interface WorkflowStreamEnvelope {
+  id: number;
+  event: WorkflowStreamEvent;
+}
+
+export type WorkflowStreamSubscriber = (envelope: WorkflowStreamEnvelope) => void;
+
+const STAGE_LABEL_ZH: Record<WorkflowStageId, string> = {
+  research: "调研",
+  backend: "后端",
+  frontend: "前端",
+  review: "审阅",
+  summary: "总结",
+};
+
+const STAGE_ROLE_ZH: Record<WorkflowStageId, string> = {
+  research: "只读调研与接口契约设计",
+  backend: "后端隔离开发与单测验证",
+  frontend: "前端隔离开发与构建验证",
+  review: "独立只读代码审阅与契约核查",
+  summary: "提交前总审汇报整理",
+};
+
+const STAGE_SYSTEM_PROMPTS: Record<WorkflowStageId, string> = {
+  research:
+    "你是研发工作流的「前期调研」阶段执行者（只读模式）。只读取代码与文档，严禁修改文件或执行 git commit。请明确输出：1) 现状摸排与改动文件清单；2) 前后端接口契约（路径、方法、请求/响应字段、错误码）；3) 边界条件与验证命令。",
+  backend:
+    "你是研发工作流的「后端开发」阶段执行者。只能在分配给你的独立工作区内修改代码并运行后端测试。严禁执行 git commit、git merge、git push，也严禁改动主工作区或其他目录。",
+  frontend:
+    "你是研发工作流的「前端开发」阶段执行者。只能在分配给你的独立工作区内修改代码并运行前端类型检查/构建/测试。严禁执行 git commit、git merge、git push，也严禁改动主工作区或其他目录。",
+  review:
+    "你是研发工作流的「独立代码审阅」阶段执行者（只读模式）。严禁修改代码。请审阅前后端改动与接口契约，完成后必须调用 `tedcub_workflow_submit_review` 提交结构化审阅结论（或若工具不可用，在回复末尾输出一个合法的 ```json:workflow-review 代码块）。存在任意 P0/P1 时 verdict 必须为 CHANGES_REQUESTED。",
+  summary:
+    "你是研发工作流的「提交前总审总结」阶段执行者（只读模式）。严禁执行 git commit/merge/push。请整理一份人话三段式提交前总审报告，明确：改动摘要、各 worktree 路径与分支、验证结果、前后端文件重叠情况以及建议的合并顺序。",
+};
+
+const MAX_EVENT_BUFFER = 250;
+
+function makeRunId(): string {
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}`;
+  const rand = crypto.randomBytes(2).toString("hex");
+  return `wf_${stamp}_${rand}`;
+}
+
+function shortRunId(runId: string): string {
+  return runId.slice(-4);
+}
+
+function excerptText(text: string, max = 600): string {
+  const clean = (text || "").trim();
+  if (clean.length <= max) return clean;
+  return `${clean.slice(0, max)}…`;
+}
+
+function createEmptyStageState(): WorkflowStageRuntimeState {
+  return {
+    status: "pending",
+    activeSubRoomId: null,
+    supersededSubRoomIds: [],
+    attempts: [],
+    latestOutputExcerpt: null,
+    queueReason: null,
+  };
+}
+
+interface RunExecutionContext {
+  abortController: AbortController;
+  running: boolean;
+}
+
+export class WorkflowRunner {
+  private readonly deps: WorkflowRunnerDeps;
+  private readonly store: WorkflowRunStore;
+  private profilesFile: WorkflowProfilesFile;
+  private concurrencyGate: ProviderConcurrencyGate;
+  private readonly runs = new Map<string, WorkflowRunState>();
+  private readonly execContexts = new Map<string, RunExecutionContext>();
+  /** Pending tool-submitted review output keyed by review subRoomId. */
+  private readonly pendingSubmittedReviews = new Map<
+    string,
+    { raw: Record<string, unknown>; normalized: WorkflowReviewOutput; blockingCount: number; noteCount: number; changesRequestedWithoutBlockers: boolean }
+  >();
+  private readonly subscribers = new Set<WorkflowStreamSubscriber>();
+  private readonly eventBuffer: WorkflowStreamEnvelope[] = [];
+  private nextEventId = 1;
+  private globalRevision = 0;
+
+  constructor(deps: WorkflowRunnerDeps) {
+    this.deps = deps;
+    this.store = new WorkflowRunStore(deps.dataDir);
+    this.profilesFile = loadOrInitWorkflowProfiles(deps.dataDir);
+    this.concurrencyGate = new ProviderConcurrencyGate(this.profilesFile.concurrencyLimits);
+
+    const recovered = this.store.loadAllRunsForStartupRecovery();
+    for (const run of recovered.runs) {
+      this.runs.set(run.runId, run);
+      if (run.revision > this.globalRevision) {
+        this.globalRevision = run.revision;
+      }
+    }
+    if (recovered.interruptedRunIds.length > 0) {
+      for (const runId of recovered.interruptedRunIds) {
+        const run = this.runs.get(runId);
+        if (!run) continue;
+        this.postMotherRoomNotice(
+          run,
+          `工作流 ${run.runId} 因服务重启在「${run.currentStage || "执行中"}」阶段自动暂停。\n\n依据：已从 run.yaml 恢复完整状态，原有阶段子房与 worktree 现场保持不动。\n\n下一步：请在右侧「工作流」面板点击「恢复执行」继续，或点击「停止」保留现场。`,
+          "paused_after_restart",
+        );
+      }
+    }
+  }
+
+  getProfilesFile(): WorkflowProfilesFile {
+    this.profilesFile = loadOrInitWorkflowProfiles(this.deps.dataDir);
+    return this.profilesFile;
+  }
+
+  getConcurrencyGate(): ProviderConcurrencyGate {
+    return this.concurrencyGate;
+  }
+
+  getGlobalRevision(): number {
+    return this.globalRevision;
+  }
+
+  getRun(runId: string): WorkflowRunState | null {
+    const run = this.runs.get(runId);
+    return run ? structuredClone(run) : null;
+  }
+
+  listRuns(projectRoomId?: string): { revision: number; runs: WorkflowRunState[] } {
+    const list = Array.from(this.runs.values())
+      .filter((r) => !projectRoomId || r.projectRoomId === projectRoomId)
+      .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""))
+      .map((r) => structuredClone(r));
+    return { revision: this.globalRevision, runs: list };
+  }
+
+  subscribe(
+    fn: WorkflowStreamSubscriber,
+    options?: { lastEventId?: number; projectRoomId?: string },
+  ): () => void {
+    if (typeof options?.lastEventId === "number" && Number.isFinite(options.lastEventId)) {
+      const oldest = this.eventBuffer[0]?.id ?? this.nextEventId;
+      if (options.lastEventId < oldest - 1) {
+        const snap = this.listRuns(options.projectRoomId);
+        fn({
+          id: this.nextEventId - 1,
+          event: {
+            type: "workflow_snapshot",
+            revision: snap.revision,
+            runs: snap.runs,
+          },
+        });
+      } else {
+        for (const env of this.eventBuffer) {
+          if (env.id <= options.lastEventId) continue;
+          if (
+            options.projectRoomId &&
+            "projectRoomId" in env.event &&
+            env.event.projectRoomId !== options.projectRoomId
+          ) {
+            continue;
+          }
+          fn(env);
+        }
+      }
+    }
+    this.subscribers.add(fn);
+    return () => {
+      this.subscribers.delete(fn);
+    };
+  }
+
+  private emit(event: WorkflowStreamEvent): void {
+    const envelope: WorkflowStreamEnvelope = {
+      id: this.nextEventId++,
+      event,
+    };
+    this.eventBuffer.push(envelope);
+    if (this.eventBuffer.length > MAX_EVENT_BUFFER) {
+      this.eventBuffer.splice(0, this.eventBuffer.length - MAX_EVENT_BUFFER);
+    }
+    for (const sub of this.subscribers) {
+      try {
+        sub(envelope);
+      } catch {
+        // Isolate subscriber errors
+      }
+    }
+  }
+
+  private persistRun(run: WorkflowRunState, broadcastUpdate = true): void {
+    run.revision = (run.revision || 0) + 1;
+    run.updatedAt = new Date().toISOString();
+    if (run.revision > this.globalRevision) {
+      this.globalRevision = run.revision;
+    } else {
+      this.globalRevision += 1;
+    }
+    this.store.saveRun(run);
+    if (broadcastUpdate) {
+      this.emit({
+        type: "workflow_run_updated",
+        revision: this.globalRevision,
+        runId: run.runId,
+        projectRoomId: run.projectRoomId,
+        run: structuredClone(run),
+      });
+    }
+  }
+
+  private postMotherRoomNotice(run: WorkflowRunState, content: string, eventTag: string): void {
+    const motherRoom = this.deps.kernel.getRoom(run.projectRoomId);
+    if (!motherRoom) return;
+    try {
+      const rec = this.deps.kernel.recordRoomMessage(run.projectRoomId, {
+        role: "assistant",
+        personaId: motherRoom.activePersonaId || motherRoom.personas[0]?.id,
+        content,
+        meta: {
+          source: "workflow",
+          runId: run.runId,
+          workflowEvent: eventTag,
+        },
+      });
+      this.deps.onRoomMessagesUpdated?.(run.projectRoomId, rec.room);
+    } catch {
+      // Non-fatal notification failure
+    }
+  }
+
+  private hasActiveDirectWriteConflict(projectRoot: string, excludeRunId?: string): WorkflowRunState | null {
+    const abs = path.resolve(projectRoot);
+    for (const r of this.runs.values()) {
+      if (r.runId === excludeRunId) continue;
+      if (r.options.useWorktree) continue;
+      if (path.resolve(r.projectRoot) !== abs) continue;
+      if (
+        r.status === "pending" ||
+        r.status === "running" ||
+        r.status === "waiting_gate" ||
+        r.status === "paused"
+      ) {
+        return r;
+      }
+    }
+    return null;
+  }
+
+  async startRun(input: StartWorkflowRunInput): Promise<WorkflowRunState> {
+    const projectRoom = this.deps.kernel.getRoom(input.projectRoomId);
+    if (!projectRoom) {
+      throw new Error(`项目母房不存在：${input.projectRoomId}`);
+    }
+    if (projectRoom.subRoomOrigin === "workflow") {
+      throw new Error("不能在工作流阶段子房内再嵌套启动工作流，请在项目母房启动。");
+    }
+    const projectRoot = path.resolve(input.projectRoot.trim());
+    const task = input.task.trim();
+    if (!task) {
+      throw new Error("启动工作流必须提供非空的 task 描述。");
+    }
+
+    const profilesFile = this.getProfilesFile();
+    const profileName = (input.profile || profilesFile.active || "default").trim();
+    const profile = profilesFile.profiles[profileName];
+    if (!profile) {
+      throw new Error(
+        `未找到工作流模板「${profileName}」，可用模板：${Object.keys(profilesFile.profiles).join("、")}`,
+      );
+    }
+
+    const skipFrontend = Boolean(input.skipFrontend);
+    const skipBackend = Boolean(input.skipBackend);
+    if (skipFrontend && skipBackend) {
+      throw new Error("skipFrontend 与 skipBackend 不能同时为 true。");
+    }
+
+    if (this.deps.getEnabledModes) {
+      const enabled = this.deps.getEnabledModes();
+      const check = validateProfileAgainstEnabledModes(profileName, profile, enabled, {
+        skipFrontend,
+        skipBackend,
+        models: input.models,
+      });
+      if (!check.ok) {
+        throw new Error(check.error);
+      }
+    }
+
+    // Phase 2: resolve & validate dual-track stage skills deterministically BEFORE launching.
+    const { skillMode, resolvedSkills } = resolveWorkflowStageSkills({
+      profile,
+      profileName,
+      projectRoot,
+      skillMode: input.skillMode,
+      skills: input.skills,
+      tedcubRoot: this.deps.tedcubRoot,
+      searchDirs: this.deps.skillSearchDirs,
+    });
+
+    const baseRef = (input.baseRef || "HEAD").trim() || "HEAD";
+    let useWorktree = input.useWorktree !== false;
+    let worktreeDegradedReason: string | undefined;
+    let baseCommit = "";
+
+    if (useWorktree) {
+      const probe = await probeGitRepository(projectRoot, baseRef);
+      if (probe.isGit) {
+        baseCommit = probe.baseCommit;
+      } else {
+        useWorktree = false;
+        worktreeDegradedReason = probe.reason;
+      }
+    }
+
+    if (!useWorktree) {
+      const conflict = this.hasActiveDirectWriteConflict(projectRoot);
+      if (conflict) {
+        throw new Error(
+          `当前工作区 ${projectRoot} 已有非 worktree 活跃工作流 ${conflict.runId}（状态：${conflict.status}），为防止直接覆盖同一工作区已拒绝并发启动。请等待其结束、停止或启用 git worktree 模式。`,
+        );
+      }
+    }
+
+    const runId = makeRunId();
+    const projectSlug = sanitizeProjectSlug(path.basename(projectRoot) || projectRoom.name);
+    const now = new Date().toISOString();
+    const maxRounds =
+      typeof input.maxRounds === "number" && Number.isFinite(input.maxRounds) && input.maxRounds >= 0
+        ? Math.min(20, Math.floor(input.maxRounds))
+        : 5;
+
+    const maxBotAutoGateRounds = normalizeQuotaCount(
+      input.maxBotAutoGateRounds,
+      DEFAULT_MAX_BOT_AUTO_GATE_ROUNDS,
+    );
+    const maxBotAutoHandoffRetries = normalizeQuotaCount(
+      input.maxBotAutoHandoffRetries,
+      DEFAULT_MAX_BOT_AUTO_HANDOFF_RETRIES,
+    );
+    const maxBotAutoLongTaskContinues = normalizeQuotaCount(
+      input.maxBotAutoLongTaskContinues,
+      DEFAULT_MAX_BOT_AUTO_LONG_TASK_CONTINUES,
+    );
+
+    const run: WorkflowRunState = {
+      schemaVersion: 1,
+      runId,
+      revision: 0,
+      ...(input.proposalId ? { proposalId: input.proposalId.trim() } : {}),
+      projectRoomId: input.projectRoomId,
+      projectSlug,
+      projectRoot,
+      profileName,
+      task,
+      ...(input.constraints ? { constraints: input.constraints.trim() } : {}),
+      options: {
+        skipFrontend,
+        skipBackend,
+        useWorktree,
+        ...(worktreeDegradedReason ? { worktreeDegradedReason } : {}),
+        baseRef,
+        maxRounds,
+        gateMode: input.gateMode === "human" ? "human" : "bot-auto",
+        maxBotAutoGateRounds,
+        maxBotAutoHandoffRetries,
+        maxBotAutoLongTaskContinues,
+        skillMode,
+        ...(input.skills ? { skills: input.skills } : {}),
+        ...(input.models ? { models: input.models } : {}),
+      },
+      status: "running",
+      pauseReason: null,
+      currentStage: "research",
+      currentRound: 0,
+      autoRoundsUsed: 0,
+      extraBotAutoRepairsUsed: 0,
+      operationalCounters: {
+        botAutoHandoffRetriesUsed: 0,
+        botAutoLongTaskContinuesUsed: 0,
+      },
+      resolvedSkills,
+      longTasks: [],
+      retrospective: null,
+      worktrees: {
+        backend: null,
+        frontend: null,
+      },
+      stages: {
+        research: createEmptyStageState(),
+        backend: skipBackend
+          ? { ...createEmptyStageState(), status: "skipped" }
+          : createEmptyStageState(),
+        frontend: skipFrontend
+          ? { ...createEmptyStageState(), status: "skipped" }
+          : createEmptyStageState(),
+        review: createEmptyStageState(),
+        summary: createEmptyStageState(),
+      },
+      reviews: [],
+      activeGate: null,
+      gateDecisions: [],
+      finalReview: {
+        summarySubRoomId: null,
+        summaryExcerpt: null,
+        overlappingFiles: [],
+        finalizedBy: null,
+        finalizedAt: null,
+      },
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    if (useWorktree) {
+      try {
+        if (!skipBackend) {
+          run.worktrees.backend = await createStageWorktree({
+            projectRoot,
+            projectSlug,
+            runId,
+            role: "backend",
+            baseCommit,
+            worktreeBaseDir: this.deps.worktreeBaseDir,
+          });
+        }
+        if (!skipFrontend) {
+          run.worktrees.frontend = await createStageWorktree({
+            projectRoot,
+            projectSlug,
+            runId,
+            role: "frontend",
+            baseCommit,
+            worktreeBaseDir: this.deps.worktreeBaseDir,
+          });
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        run.status = "waiting_gate";
+        run.currentStage = null;
+        run.activeGate = {
+          gateId: `gate-wt-${runId.slice(-4)}`,
+          round: 0,
+          reason: `创建独立 git worktree 失败：${msg}`,
+          humanOnly: true,
+          recommendedChoice: "stop",
+          allowedChoices: ["stop"],
+          summary: `worktree 初始化异常：${msg}`,
+          blockingCount: 1,
+          noteCount: 0,
+          openedAt: new Date().toISOString(),
+        };
+        this.runs.set(run.runId, run);
+        this.persistRun(run);
+        this.emit({
+          type: "workflow_gate_opened",
+          revision: this.globalRevision,
+          runId: run.runId,
+          projectRoomId: run.projectRoomId,
+          gate: structuredClone(run.activeGate),
+        });
+        return structuredClone(run);
+      }
+    }
+
+    this.runs.set(run.runId, run);
+    this.persistRun(run);
+
+    this.launchPipelineLoop(run.runId, "research");
+    return structuredClone(run);
+  }
+
+  private launchPipelineLoop(
+    runId: string,
+    entryPoint:
+      | "research"
+      | "dev"
+      | "review"
+      | "summary"
+      | { kind: "repair"; owners: Array<"contract" | "backend" | "frontend">; instruction?: string; includeNotes?: boolean },
+  ): void {
+    const existing = this.execContexts.get(runId);
+    if (existing?.running) return;
+    const ctx: RunExecutionContext = {
+      abortController: new AbortController(),
+      running: true,
+    };
+    this.execContexts.set(runId, ctx);
+    void this.runPipeline(runId, entryPoint, ctx).finally(() => {
+      ctx.running = false;
+      if (this.execContexts.get(runId) === ctx) {
+        this.execContexts.delete(runId);
+      }
+    });
+  }
+
+  /** Wait helper primarily for deterministic tests and CLI tooling. */
+  async waitForSettled(runId: string, timeoutMs = 30_000): Promise<WorkflowRunState | null> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const run = this.runs.get(runId);
+      const ctx = this.execContexts.get(runId);
+      if (
+        run &&
+        !ctx?.running &&
+        (run.status === "waiting_gate" ||
+          run.status === "awaiting_final_review" ||
+          run.status === "paused" ||
+          run.status === "done" ||
+          run.status === "stopped" ||
+          run.status === "failed")
+      ) {
+        return structuredClone(run);
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    return this.getRun(runId);
+  }
+
+  private buildStageAuthState(run: WorkflowRunState, stage: WorkflowStageId): RoomAuthState {
+    const now = new Date().toISOString();
+    const wtDirs = [run.worktrees.backend?.path, run.worktrees.frontend?.path].filter(
+      (p): p is string => Boolean(p),
+    );
+    if (stage === "research" || stage === "review" || stage === "summary") {
+      return {
+        preset: "readonly",
+        capabilities: {
+          read: "allow",
+          edit: "deny",
+          bash: "allow",
+          web: "allow",
+          mcp: "allow",
+          external_directory: "deny",
+          orchestrate: "deny",
+        },
+        allowedDirectories: Array.from(new Set([run.projectRoot, ...wtDirs])),
+        autoBindFocusDir: false,
+        updatedAt: now,
+      };
+    }
+    const targetDir =
+      stage === "backend"
+        ? run.worktrees.backend?.path || run.projectRoot
+        : run.worktrees.frontend?.path || run.projectRoot;
+    return {
+      preset: "workspace",
+      capabilities: {
+        read: "allow",
+        edit: "allow",
+        bash: "allow",
+        web: "allow",
+        mcp: "allow",
+        external_directory: "deny",
+        orchestrate: "deny",
+      },
+      allowedDirectories: [targetDir],
+      autoBindFocusDir: false,
+      updatedAt: now,
+    };
+  }
+
+  private resolveStageCwd(run: WorkflowRunState, stage: WorkflowStageId): string {
+    if (stage === "backend" && run.worktrees.backend?.path) {
+      return run.worktrees.backend.path;
+    }
+    if (stage === "frontend" && run.worktrees.frontend?.path) {
+      return run.worktrees.frontend.path;
+    }
+    return run.projectRoot;
+  }
+
+  private resolveStageWorktreeBranch(run: WorkflowRunState, stage: WorkflowStageId): string | undefined {
+    if (stage === "backend") return run.worktrees.backend?.branch;
+    if (stage === "frontend") return run.worktrees.frontend?.branch;
+    return undefined;
+  }
+
+  private ensureOrAlignStageSubRoom(
+    run: WorkflowRunState,
+    stage: WorkflowStageId,
+    candidate: WorkflowModelCandidate,
+    attempt: number,
+    forceNew = false,
+  ): VirtualRoom {
+    const st = run.stages[stage];
+    const worktreePath = this.resolveStageCwd(run, stage);
+    const worktreeBranch = this.resolveStageWorktreeBranch(run, stage);
+    const authState = this.buildStageAuthState(run, stage);
+
+    if (!forceNew && st.activeSubRoomId) {
+      const existing = this.deps.kernel.getRoom(st.activeSubRoomId);
+      if (existing && existing.subRoomOrigin === "workflow" && !existing.archived) {
+        const drifted =
+          existing.preferredLlm?.mode !== candidate.mode ||
+          existing.preferredLlm?.model !== candidate.model ||
+          existing.preferredLlm?.effort !== candidate.effort ||
+          existing.workflowMeta?.worktreePath !== worktreePath;
+        if (drifted) {
+          const updated = this.deps.kernel.updateWorkflowSubRoom(existing.id, {
+            preferredLlm: { ...candidate },
+            authState,
+            workflowMeta: {
+              worktreePath,
+              worktreeBranch,
+              assignedModel: { ...candidate },
+            },
+          });
+          if (updated) {
+            this.deps.onRoomMutated?.(updated.id, updated);
+            return updated;
+          }
+        }
+        return existing;
+      }
+    }
+
+    const oldRoomId = st.activeSubRoomId;
+    const title = `[${STAGE_LABEL_ZH[stage]}] ${run.projectSlug} #${shortRunId(run.runId)}${attempt > 1 ? ` (接替#${attempt})` : ""}`;
+    const profiles = this.getProfilesFile();
+    const stageTmpl = profiles.profiles[run.profileName]?.stages[stage];
+    const systemPrompt = [STAGE_SYSTEM_PROMPTS[stage], stageTmpl?.systemPrompt]
+      .filter(Boolean)
+      .join("\n\n");
+
+    const created = this.deps.kernel.createWorkflowStageSubRoom({
+      projectRoomId: run.projectRoomId,
+      runId: run.runId,
+      stage,
+      attempt,
+      title,
+      role: STAGE_ROLE_ZH[stage],
+      systemPrompt,
+      authState,
+      worktreePath,
+      worktreeBranch,
+      assignedModel: { ...candidate },
+    });
+
+    if (oldRoomId && oldRoomId !== created.id) {
+      const superseded = this.deps.kernel.updateWorkflowSubRoom(oldRoomId, {
+        workflowMeta: {
+          status: "superseded",
+          replacedByRoomId: created.id,
+        },
+      });
+      if (!st.supersededSubRoomIds.includes(oldRoomId)) {
+        st.supersededSubRoomIds.push(oldRoomId);
+      }
+      if (superseded) {
+        this.deps.onRoomMutated?.(superseded.id, superseded);
+      }
+    }
+
+    st.activeSubRoomId = created.id;
+    this.deps.onRoomMutated?.(created.id, created);
+    return created;
+  }
+
+  private async runEngineTurn(req: WorkflowTurnExecutionRequest): Promise<WorkflowTurnExecutionResult> {
+    if (this.deps.executeTurn) {
+      return await this.deps.executeTurn(req);
+    }
+    if (!this.deps.engine) {
+      return { ok: false, text: "", error: "ChatSopEngine 未配置" };
+    }
+    const hubRun = this.deps.activeTurnHub
+      ? this.deps.activeTurnHub.createRun(
+          req.subRoomId,
+          req.prompt,
+          undefined,
+          req.candidate.model || req.candidate.mode,
+          { source: "dispatch" },
+        )
+      : null;
+    try {
+      const res = await this.deps.engine.sendMessage(
+        req.subRoomId,
+        req.prompt,
+        (ev) => {
+          if (hubRun) {
+            this.deps.activeTurnHub?.pushEvent(hubRun, ev);
+          }
+          if (ev.type === "status") {
+            req.onLive?.({ status: "running", activeStepTitle: ev.text });
+          } else if (ev.type === "delta") {
+            req.onLive?.({ status: "running", liveText: ev.text });
+          } else if (ev.type === "step_upsert" && ev.step.state === "active") {
+            req.onLive?.({ status: "running", activeStepTitle: ev.step.title });
+          } else if (ev.type === "interactive_prompt") {
+            req.onLive?.({ status: "waiting_approval", activeStepTitle: "等待交互确认" });
+          }
+        },
+        {
+          signal: req.signal,
+          cwdOverride: req.cwd,
+          llmOverride: {
+            mode: req.candidate.mode as never,
+            model: req.candidate.model,
+            ...(req.candidate.baseUrl ? { baseUrl: req.candidate.baseUrl } : {}),
+            effort: req.candidate.effort,
+          },
+          initialAuthPreset: req.authPreset,
+        },
+      );
+      if (res.aborted) {
+        return { ok: false, text: res.assistantMessage?.content || "", aborted: true, error: "aborted" };
+      }
+      return {
+        ok: true,
+        text: res.assistantMessage?.content || "",
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (hubRun) {
+        this.deps.activeTurnHub?.failRun(hubRun, msg);
+      }
+      return {
+        ok: false,
+        text: "",
+        error: msg,
+      };
+    } finally {
+      if (hubRun) {
+        this.deps.activeTurnHub?.markRunSettled(hubRun);
+      }
+    }
+  }
+
+  /**
+   * Executes one stage turn with candidate-chain failover, same-model retries,
+   * attempt+1 replacement sub-room handoff, and per-provider concurrency gating.
+   */
+  private async executeStageWithFailover(
+    run: WorkflowRunState,
+    stage: WorkflowStageId,
+    prompt: string,
+    ctx: RunExecutionContext,
+    options?: {
+      /** Optional validator for structured outputs (e.g., review stage). */
+      validateResult?: (
+        subRoomId: string,
+        text: string,
+      ) => Promise<
+        | { ok: true; value: unknown }
+        | { ok: false; correctionPrompt?: string; error: string }
+      >;
+    },
+  ): Promise<{ ok: true; subRoomId: string; text: string; validated?: unknown } | { ok: false; error: string; aborted?: boolean }> {
+    const profiles = this.getProfilesFile();
+    const profile = profiles.profiles[run.profileName] || profiles.profiles.default;
+    const { template, candidates } = resolveStageCandidateChain(profile, stage, run.options.models);
+    const st = run.stages[stage];
+
+    if (candidates.length === 0) {
+      st.status = "failed";
+      this.persistRun(run);
+      return { ok: false, error: `阶段 ${stage} 没有配置任何可用候选模型` };
+    }
+
+    st.status = "running";
+    st.queueReason = null;
+    this.persistRun(run);
+
+    // If stage already has an active sub-room with a working candidate, keep that candidate first for continuation.
+    const orderedCandidates = [...candidates];
+    if (st.activeSubRoomId) {
+      const existingRoom = this.deps.kernel.getRoom(st.activeSubRoomId);
+      const assigned = existingRoom?.workflowMeta?.assignedModel;
+      if (assigned) {
+        const idx = orderedCandidates.findIndex(
+          (c) => c.mode === assigned.mode && c.model === assigned.model,
+        );
+        if (idx > 0) {
+          const [chosen] = orderedCandidates.splice(idx, 1);
+          orderedCandidates.unshift(chosen);
+        }
+      }
+    }
+
+    let lastError = "未知错误";
+    let switchedCandidate = false;
+
+    for (let cIdx = 0; cIdx < orderedCandidates.length; cIdx += 1) {
+      if (ctx.abortController.signal.aborted) {
+        return { ok: false, error: "已手动停止", aborted: true };
+      }
+
+      const candidate = orderedCandidates[cIdx];
+      const maxSameTries = Math.max(0, template.sameModelRetries || 0) + 1;
+
+      for (let sameTry = 0; sameTry < maxSameTries; sameTry += 1) {
+        if (ctx.abortController.signal.aborted) {
+          return { ok: false, error: "已手动停止", aborted: true };
+        }
+
+        const hadActiveSubRoom = Boolean(st.activeSubRoomId);
+        const isReplacement = switchedCandidate && sameTry === 0;
+        const nextAttemptNum =
+          isReplacement || !hadActiveSubRoom
+            ? st.attempts.length + 1
+            : Math.max(1, st.attempts[st.attempts.length - 1]?.attempt || 1);
+
+        const subRoom = this.ensureOrAlignStageSubRoom(
+          run,
+          stage,
+          candidate,
+          nextAttemptNum,
+          isReplacement,
+        );
+        const cwd = this.resolveStageCwd(run, stage);
+        const attemptRecord: WorkflowStageAttempt = {
+          attempt: nextAttemptNum,
+          subRoomId: subRoom.id,
+          mode: candidate.mode,
+          model: candidate.model,
+          ...(candidate.effort ? { effort: candidate.effort } : {}),
+          outcome: "running",
+          error: null,
+          startedAt: new Date().toISOString(),
+          completedAt: null,
+        };
+        st.attempts.push(attemptRecord);
+        this.persistRun(run);
+
+        let effectivePrompt = prompt;
+        if (isReplacement) {
+          const prevExcerpt = st.latestOutputExcerpt || "（原阶段尚无有效文本输出）";
+          const latestReview = run.reviews[run.reviews.length - 1];
+          effectivePrompt = [
+            `【接替子房上下文交接（第 ${nextAttemptNum} 次尝试）】`,
+            `上一候选模型因故障未能完成本阶段，你已接替继续，工作区保持在：${cwd}`,
+            `上一尝试摘要：${prevExcerpt}`,
+            latestReview
+              ? `最新审阅摘要（第 ${latestReview.round} 轮）：${latestReview.summary}`
+              : "",
+            `---`,
+            prompt,
+          ]
+            .filter(Boolean)
+            .join("\n\n");
+        }
+        // Phase 2 dual-track skills: inject on fresh sub-room or replacement sub-room; never duplicate on continuation.
+        if (!hadActiveSubRoom || isReplacement) {
+          const skillBlock = renderStageSkillBlock(stage, run.resolvedSkills?.[stage]);
+          if (skillBlock) {
+            effectivePrompt = injectStageSkillBlock(effectivePrompt, skillBlock);
+          }
+        }
+
+        let releaseSlot: (() => void) | null = null;
+        try {
+          releaseSlot = await this.concurrencyGate.acquire(candidate, {
+            signal: ctx.abortController.signal,
+            onQueued: (info) => {
+              st.queueReason = info.reason;
+              this.persistRun(run);
+              this.emit({
+                type: "workflow_stage_live",
+                runId: run.runId,
+                projectRoomId: run.projectRoomId,
+                stage,
+                subRoomId: subRoom.id,
+                status: "running",
+                activeStepTitle: info.reason,
+                startedAt: Date.now(),
+              });
+            },
+          });
+        } catch (err) {
+          attemptRecord.outcome = "aborted";
+          attemptRecord.error = err instanceof Error ? err.message : String(err);
+          attemptRecord.completedAt = new Date().toISOString();
+          st.queueReason = null;
+          this.persistRun(run);
+          return { ok: false, error: "已手动停止", aborted: true };
+        }
+
+        if (st.queueReason) {
+          st.queueReason = null;
+          this.persistRun(run);
+        }
+
+        const liveStartedAt = Date.now();
+        this.emit({
+          type: "workflow_stage_live",
+          runId: run.runId,
+          projectRoomId: run.projectRoomId,
+          stage,
+          subRoomId: subRoom.id,
+          status: "running",
+          activeStepTitle: `${STAGE_LABEL_ZH[stage]}执行中（${candidate.mode}/${candidate.model}）`,
+          startedAt: liveStartedAt,
+        });
+
+        let turnRes: WorkflowTurnExecutionResult;
+        try {
+          turnRes = await this.runEngineTurn({
+            runId: run.runId,
+            stage,
+            subRoomId: subRoom.id,
+            prompt: effectivePrompt,
+            cwd,
+            candidate,
+            authPreset: template.authPreset,
+            signal: ctx.abortController.signal,
+            onLive: (patch) => {
+              this.emit({
+                type: "workflow_stage_live",
+                runId: run.runId,
+                projectRoomId: run.projectRoomId,
+                stage,
+                subRoomId: subRoom.id,
+                status: patch.status,
+                liveText: patch.liveText,
+                activeStepTitle: patch.activeStepTitle,
+                startedAt: liveStartedAt,
+              });
+            },
+          });
+
+          if (turnRes.aborted || ctx.abortController.signal.aborted) {
+            attemptRecord.outcome = "aborted";
+            attemptRecord.error = turnRes.error || "已手动停止";
+            attemptRecord.completedAt = new Date().toISOString();
+            this.persistRun(run);
+            return { ok: false, error: "已手动停止", aborted: true };
+          }
+
+          if (turnRes.ok && options?.validateResult) {
+            let check = await options.validateResult(subRoom.id, turnRes.text);
+            if (!check.ok && check.correctionPrompt) {
+              // At most 1 format-correction continuation in the SAME review sub-room; NEVER downgrade to PASS.
+              const retryRes = await this.runEngineTurn({
+                runId: run.runId,
+                stage,
+                subRoomId: subRoom.id,
+                prompt: check.correctionPrompt,
+                cwd,
+                candidate,
+                authPreset: template.authPreset,
+                signal: ctx.abortController.signal,
+              });
+              if (retryRes.aborted || ctx.abortController.signal.aborted) {
+                attemptRecord.outcome = "aborted";
+                attemptRecord.error = "已手动停止";
+                attemptRecord.completedAt = new Date().toISOString();
+                this.persistRun(run);
+                return { ok: false, error: "已手动停止", aborted: true };
+              }
+              if (retryRes.ok) {
+                turnRes = retryRes;
+                check = await options.validateResult(subRoom.id, retryRes.text);
+              } else {
+                check = { ok: false, error: retryRes.error || check.error };
+              }
+            }
+            if (!check.ok) {
+              turnRes = { ok: false, text: turnRes.text, error: check.error };
+            } else {
+              attemptRecord.outcome = "ok";
+              attemptRecord.completedAt = new Date().toISOString();
+              st.status = "done";
+              st.latestOutputExcerpt = excerptText(turnRes.text);
+              this.persistRun(run);
+              return { ok: true, subRoomId: subRoom.id, text: turnRes.text, validated: check.value };
+            }
+          } else if (turnRes.ok) {
+            attemptRecord.outcome = "ok";
+            attemptRecord.completedAt = new Date().toISOString();
+            st.status = "done";
+            st.latestOutputExcerpt = excerptText(turnRes.text);
+            this.persistRun(run);
+            return { ok: true, subRoomId: subRoom.id, text: turnRes.text };
+          }
+        } finally {
+          releaseSlot();
+        }
+
+        lastError = turnRes.error || "阶段执行失败";
+        const hasMoreCandidates = cIdx < orderedCandidates.length - 1;
+        const hasMoreSameRetries = sameTry < maxSameTries - 1;
+        attemptRecord.outcome = !hasMoreSameRetries && hasMoreCandidates ? "superseded" : "failed";
+        attemptRecord.error = lastError;
+        attemptRecord.completedAt = new Date().toISOString();
+        if (turnRes.text) {
+          st.latestOutputExcerpt = excerptText(turnRes.text);
+        }
+        this.persistRun(run);
+      }
+
+      switchedCandidate = true;
+    }
+
+    st.status = "failed";
+    this.persistRun(run);
+    return { ok: false, error: `阶段「${STAGE_LABEL_ZH[stage]}」候选模型链已全部耗尽：${lastError}` };
+  }
+
+  private openGate(run: WorkflowRunState, gate: WorkflowGateState): void {
+    run.status = "waiting_gate";
+    run.activeGate = gate;
+    this.persistRun(run);
+    this.emit({
+      type: "workflow_gate_opened",
+      revision: this.globalRevision,
+      runId: run.runId,
+      projectRoomId: run.projectRoomId,
+      gate: structuredClone(gate),
+    });
+
+    const ownerText = gate.humanOnly
+      ? "当前关口仅允许主人拍板，请在右侧「工作流」面板选择后续动作。"
+      : "当前为 bot-auto 关口，已通知项目 bot 自主判断，主人也可随时在右侧「工作流」面板接管。";
+    this.postMotherRoomNotice(
+      run,
+      `工作流 ${run.runId} 在第 ${gate.round} 轮打开关口（${gate.gateId}）。\n\n依据：${gate.reason}\n${gate.summary}\n\n下一步：${ownerText}`,
+      "gate_opened",
+    );
+
+    if (!gate.humanOnly && this.deps.wakeProjectBotForGate) {
+      const prompt = [
+        `[工作流关口唤醒] runId=${run.runId} gateId=${gate.gateId} round=${gate.round}`,
+        `原因：${gate.reason}`,
+        `审阅摘要：${gate.summary}`,
+        `推荐动作：${gate.recommendedChoice}；可选动作：${gate.allowedChoices.join(", ")}`,
+        `请调用 tedcub_workflow(action="answer_gate", runId="${run.runId}", gateId="${gate.gateId}", choice=..., reason=...) 做出决策。`,
+      ].join("\n");
+      this.deps.wakeProjectBotForGate({
+        projectRoomId: run.projectRoomId,
+        runId: run.runId,
+        gate: structuredClone(gate),
+        prompt,
+      });
+    }
+  }
+
+  private buildResearchPrompt(run: WorkflowRunState, contractRevisionNote?: string): string {
+    if (contractRevisionNote) {
+      return [
+        `【接口契约修订（v${(run.stages.research.contractVersion || 1) + 1}）】`,
+        `任务：${run.task}`,
+        `审阅或关口提出的契约问题：`,
+        contractRevisionNote,
+        `请只读核查代码库后，输出修订后的完整前后端接口契约与明确变更点（严禁修改文件）。`,
+      ].join("\n\n");
+    }
+    return [
+      `【工作流前期调研（只读）】`,
+      `项目目录：${run.projectRoot}`,
+      run.proposalId ? `关联提案：${run.proposalId}` : "",
+      `任务目标：${run.task}`,
+      run.constraints ? `附加约束：${run.constraints}` : "",
+      `请摸排现有代码结构并输出清晰的前后端接口契约、改动文件清单与验证命令（只读，不要修改任何代码）。`,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+  }
+
+  private buildDevPrompt(
+    run: WorkflowRunState,
+    role: "backend" | "frontend",
+    repairContext?: { review?: WorkflowReviewRecord; instruction?: string; includeNotes?: boolean; contractUpdated?: boolean },
+  ): string {
+    const cwd = this.resolveStageCwd(run, role);
+    const researchText = run.stages.research.latestOutputExcerpt || "（见调研子房）";
+    if (repairContext) {
+      const findingsBlock = repairContext.review
+        ? formatReviewFindingsForRepair(
+            repairContext.review,
+            repairContext.includeNotes ? "all" : role,
+            Boolean(repairContext.includeNotes),
+          )
+        : "";
+      return [
+        `【第 ${run.currentRound} 轮返修 · ${STAGE_LABEL_ZH[role]}】`,
+        `你的隔离工作区路径：${cwd}（只允许修改此目录，严禁 git commit / merge / push）`,
+        repairContext.contractUpdated ? `接口契约已更新至 v${run.stages.research.contractVersion}：\n${researchText}` : "",
+        findingsBlock ? `需要修复的审阅问题：\n${findingsBlock}` : "",
+        repairContext.instruction ? `定向指示：\n${repairContext.instruction}` : "",
+        `请在原工作区完成最小修复并复跑对应测试/构建，汇报修改文件与真实测试输出。`,
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+    }
+    return [
+      `【工作流开发阶段 · ${STAGE_LABEL_ZH[role]}】`,
+      `你的隔离工作区路径：${cwd}（只允许修改此目录，严禁改动主工作区或执行 git commit / merge / push）`,
+      `任务目标：${run.task}`,
+      run.constraints ? `附加约束：${run.constraints}` : "",
+      `前期调研与接口契约（v${run.stages.research.contractVersion || 1}）：\n${researchText}`,
+      `请完成本端实现与针对性测试，汇报改动文件与真实测试结果。`,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+  }
+
+  private async buildReviewPrompt(run: WorkflowRunState): Promise<string> {
+    const parts: string[] = [
+      `【独立代码审阅 · 第 ${run.currentRound} 轮（只读）】`,
+      `任务目标：${run.task}`,
+      `接口契约（v${run.stages.research.contractVersion || 1}）：\n${run.stages.research.latestOutputExcerpt || "（无）"}`,
+    ];
+
+    if (run.worktrees.backend?.status === "active") {
+      const digest = await buildWorktreeDiffDigest(run.worktrees.backend, 8000);
+      parts.push(
+        `后端 worktree：${run.worktrees.backend.path}（分支 ${run.worktrees.backend.branch}）\n改动文件：${digest.changedFiles.join(", ") || "（无改动）"}\nDiff 摘要：\n${digest.diffExcerpt || "（空）"}`,
+      );
+    } else if (!run.options.skipBackend) {
+      parts.push(`后端汇报摘要：\n${run.stages.backend.latestOutputExcerpt || "（无）"}`);
+    }
+
+    if (run.worktrees.frontend?.status === "active") {
+      const digest = await buildWorktreeDiffDigest(run.worktrees.frontend, 8000);
+      parts.push(
+        `前端 worktree：${run.worktrees.frontend.path}（分支 ${run.worktrees.frontend.branch}）\n改动文件：${digest.changedFiles.join(", ") || "（无改动）"}\nDiff 摘要：\n${digest.diffExcerpt || "（空）"}`,
+      );
+    } else if (!run.options.skipFrontend) {
+      parts.push(`前端汇报摘要：\n${run.stages.frontend.latestOutputExcerpt || "（无）"}`);
+    }
+
+    parts.push(
+      `请严格只读核查代码、契约与测试，完成后必须调用 \`tedcub_workflow_submit_review\` 提交结构化审阅结论（或若未挂载工具则在回复末段输出一个合法的 \`\`\`json:workflow-review 代码块）。字段要求：verdict ("PASS"|"PASS_WITH_NOTES"|"CHANGES_REQUESTED")、summary、contractCheck、findings[]（每项含 severity/owner/location/problem/suggestion）、requiredChecks[]。`,
+    );
+
+    return parts.join("\n\n");
+  }
+
+  private async buildSummaryPrompt(run: WorkflowRunState): Promise<string> {
+    const backendFiles =
+      run.worktrees.backend?.status === "active"
+        ? await listWorktreeChangedFiles(run.worktrees.backend.path, run.worktrees.backend.baseCommit)
+        : [];
+    const frontendFiles =
+      run.worktrees.frontend?.status === "active"
+        ? await listWorktreeChangedFiles(run.worktrees.frontend.path, run.worktrees.frontend.baseCommit)
+        : [];
+    const latestReview = run.reviews[run.reviews.length - 1];
+    const skillsAudit = formatResolvedSkillsAudit(run.resolvedSkills);
+    return [
+      `【最终总结 · 提交前总审（只读，严禁 git commit / merge / push）】`,
+      `runId：${run.runId} | 项目：${run.projectRoot}`,
+      `任务目标：${run.task}`,
+      run.worktrees.backend
+        ? `后端 worktree：${run.worktrees.backend.path}（分支 ${run.worktrees.backend.branch}，改动文件：${backendFiles.join(", ") || "无"}）`
+        : "",
+      run.worktrees.frontend
+        ? `前端 worktree：${run.worktrees.frontend.path}（分支 ${run.worktrees.frontend.branch}，改动文件：${frontendFiles.join(", ") || "无"}）`
+        : "",
+      `前后端重叠修改文件：${run.finalReview.overlappingFiles.length > 0 ? run.finalReview.overlappingFiles.join(", ") : "无重叠"}`,
+      skillsAudit,
+      latestReview ? `最新审阅结论：\n${formatReviewHumanSummary(latestReview)}` : "",
+      `请用人话三段式输出提交前总审汇报：一句话结论；改动摘要、worktree 路径/分支、验证结果与重叠文件说明；建议的合并顺序（默认先后端后前端）及需要主人拍板的事项。如有值得沉淀的工程教训，可在文末附「### 复盘候选信号」列表（无则写「无」）。`,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+  }
+
+  private async runPipeline(
+    runId: string,
+    entryPoint:
+      | "research"
+      | "dev"
+      | "review"
+      | "summary"
+      | { kind: "repair"; owners: Array<"contract" | "backend" | "frontend">; instruction?: string; includeNotes?: boolean },
+    ctx: RunExecutionContext,
+  ): Promise<void> {
+    const run = this.runs.get(runId);
+    if (!run) return;
+
+    const failToHumanGate = (reason: string) => {
+      this.openGate(run, {
+        gateId: `gate-err-r${run.currentRound}-${Date.now().toString(36).slice(-3)}`,
+        round: run.currentRound,
+        reason,
+        humanOnly: true,
+        recommendedChoice: "stop",
+        allowedChoices: [
+          "fix-all",
+          "instruct-backend",
+          "instruct-frontend",
+          "instruct-contract",
+          "summarize",
+          "stop",
+        ],
+        summary: reason,
+        blockingCount: 1,
+        noteCount: 0,
+        openedAt: new Date().toISOString(),
+      });
+    };
+
+    try {
+      // Phase 1: Research
+      if (entryPoint === "research") {
+        run.currentStage = "research";
+        this.persistRun(run);
+        const res = await this.executeStageWithFailover(
+          run,
+          "research",
+          this.buildResearchPrompt(run),
+          ctx,
+        );
+        if (!res.ok) {
+          if (!res.aborted) failToHumanGate(res.error);
+          return;
+        }
+        run.stages.research.contractVersion = (run.stages.research.contractVersion || 0) + 1;
+        this.persistRun(run);
+        this.postMotherRoomNotice(
+          run,
+          `工作流 ${run.runId} 已完成前期调研（接口契约 v${run.stages.research.contractVersion}）。\n\n依据：${run.stages.research.latestOutputExcerpt || "已产出调研结论"}\n\n下一步：自动进入前后端开发阶段。`,
+          "research_done",
+        );
+      }
+
+      // Phase 2: Dev (parallel when useWorktree=true, serial backend->frontend when useWorktree=false)
+      if (entryPoint === "research" || entryPoint === "dev") {
+        run.currentStage = "dev";
+        this.persistRun(run);
+        const devTasks: Array<() => Promise<{ role: "backend" | "frontend"; ok: boolean; error?: string; aborted?: boolean }>> = [];
+        if (!run.options.skipBackend) {
+          devTasks.push(async () => {
+            const r = await this.executeStageWithFailover(
+              run,
+              "backend",
+              this.buildDevPrompt(run, "backend"),
+              ctx,
+            );
+            return { role: "backend", ok: r.ok, error: r.ok ? undefined : r.error, aborted: !r.ok ? r.aborted : false };
+          });
+        }
+        if (!run.options.skipFrontend) {
+          devTasks.push(async () => {
+            const r = await this.executeStageWithFailover(
+              run,
+              "frontend",
+              this.buildDevPrompt(run, "frontend"),
+              ctx,
+            );
+            return { role: "frontend", ok: r.ok, error: r.ok ? undefined : r.error, aborted: !r.ok ? r.aborted : false };
+          });
+        }
+
+        const results = run.options.useWorktree
+          ? await Promise.all(devTasks.map((fn) => fn()))
+          : await (async () => {
+              const out: Array<{ role: "backend" | "frontend"; ok: boolean; error?: string; aborted?: boolean }> = [];
+              for (const fn of devTasks) {
+                const one = await fn();
+                out.push(one);
+                if (!one.ok) break;
+              }
+              return out;
+            })();
+
+        const failed = results.find((r) => !r.ok);
+        if (failed) {
+          if (!failed.aborted) {
+            failToHumanGate(failed.error || `${failed.role} 开发阶段失败`);
+          }
+          return;
+        }
+        this.postMotherRoomNotice(
+          run,
+          `工作流 ${run.runId} 已完成开发阶段（${run.options.useWorktree ? "独立 worktree 并行" : "工作区串行"}）。\n\n依据：${results.map((r) => `${STAGE_LABEL_ZH[r.role]}已完成`).join("、")}。\n\n下一步：自动进入第 ${run.currentRound} 轮独立代码审阅。`,
+          "dev_done",
+        );
+      }
+
+      // Optional explicit repair entry (from gate decision or finalize request_changes)
+      if (typeof entryPoint === "object" && entryPoint.kind === "repair") {
+        const latestReview = run.reviews[run.reviews.length - 1];
+        const repairOk = await this.runRepairRound(
+          run,
+          {
+            owners: entryPoint.owners,
+            review: latestReview,
+            instruction: entryPoint.instruction,
+            includeNotes: entryPoint.includeNotes,
+          },
+          ctx,
+        );
+        if (!repairOk.ok) {
+          if (!repairOk.aborted) failToHumanGate(repairOk.error || "定向返修失败");
+          return;
+        }
+      }
+
+      // Phase 3: Review <-> Auto-Repair Loop
+      if (entryPoint !== "summary") {
+        while (!ctx.abortController.signal.aborted) {
+          run.currentStage = "review";
+          this.persistRun(run);
+
+          const reviewPrompt = await this.buildReviewPrompt(run);
+          const reviewStageSubId = run.stages.review.activeSubRoomId;
+          if (reviewStageSubId) {
+            this.pendingSubmittedReviews.delete(reviewStageSubId);
+          }
+
+          const reviewRes = await this.executeStageWithFailover(run, "review", reviewPrompt, ctx, {
+            validateResult: async (subRoomId, text) => {
+              const fromTool = this.pendingSubmittedReviews.get(subRoomId);
+              if (fromTool) {
+                this.pendingSubmittedReviews.delete(subRoomId);
+                return { ok: true, value: fromTool };
+              }
+              const extracted = extractReviewJsonFromText(text);
+              if (!extracted) {
+                return {
+                  ok: false,
+                  error: "审阅阶段未调用 tedcub_workflow_submit_review，且未找到 ```json:workflow-review 代码块",
+                  correctionPrompt:
+                    "你上一条回复缺少合法的结构化审阅结果。请立即调用 `tedcub_workflow_submit_review` 提交，或在回复末尾输出一个合法的 ```json:workflow-review 代码块（必填字段：verdict, summary, contractCheck, findings[], requiredChecks[]）。",
+                };
+              }
+              const validated = validateAndNormalizeReviewOutput(extracted);
+              if (!validated.ok) {
+                return {
+                  ok: false,
+                  error: `审阅 JSON 校验失败：${validated.errors.join("；")}`,
+                  correctionPrompt: `你提交的结构化审阅 JSON 存在字段/枚举错误：\n- ${validated.errors.join("\n- ")}\n请立即修正并重新调用 \`tedcub_workflow_submit_review\`（或重新输出完整合法的 \`\`\`json:workflow-review 代码块）。`,
+                };
+              }
+              return {
+                ok: true,
+                value: {
+                  raw: extracted as Record<string, unknown>,
+                  normalized: validated.output,
+                  blockingCount: validated.blockingCount,
+                  noteCount: validated.noteCount,
+                  changesRequestedWithoutBlockers: validated.changesRequestedWithoutBlockers,
+                },
+              };
+            },
+          });
+
+          if (!reviewRes.ok) {
+            if (!reviewRes.aborted) {
+              failToHumanGate(`审阅阶段失败（严禁降级为 PASS）：${reviewRes.error}`);
+            }
+            return;
+          }
+
+          const parsed = reviewRes.validated as {
+            normalized: WorkflowReviewOutput;
+            blockingCount: number;
+            noteCount: number;
+            changesRequestedWithoutBlockers: boolean;
+          };
+
+          const reviewRecord: WorkflowReviewRecord = {
+            ...parsed.normalized,
+            round: run.currentRound,
+            subRoomId: reviewRes.subRoomId,
+            blockingCount: parsed.blockingCount,
+            noteCount: parsed.noteCount,
+            recordedAt: new Date().toISOString(),
+          };
+          run.reviews.push(reviewRecord);
+          this.persistRun(run);
+          this.emit({
+            type: "workflow_review_recorded",
+            revision: this.globalRevision,
+            runId: run.runId,
+            projectRoomId: run.projectRoomId,
+            round: reviewRecord.round,
+            review: structuredClone(reviewRecord),
+          });
+
+          // Phase 2: compute multi-round review evolution & governance authority
+          const evolution = analyzeRoundEvolution(run.reviews);
+          const maxBotAutoGateRounds = normalizeQuotaCount(
+            run.options.maxBotAutoGateRounds,
+            DEFAULT_MAX_BOT_AUTO_GATE_ROUNDS,
+          );
+          const botAutoGateRoundsUsed = run.extraBotAutoRepairsUsed || 0;
+
+          // Orphan P0/P1 check: findings targeting a skipped side cannot be auto-repaired silently.
+          const blockingFindings = reviewRecord.findings.filter(
+            (f) => f.severity === "P0" || f.severity === "P1",
+          );
+          const orphanBlockers = blockingFindings.filter(
+            (f) =>
+              (f.owner === "frontend" && run.options.skipFrontend) ||
+              (f.owner === "backend" && run.options.skipBackend),
+          );
+          if (orphanBlockers.length > 0) {
+            const authority = evaluateReviewGateAuthority({
+              gateMode: run.options.gateMode,
+              needsFix: true,
+              evolution,
+              botAutoGateRoundsUsed,
+              maxBotAutoGateRounds,
+            });
+            const gateId = `gate-orphan-r${run.currentRound}`;
+            this.openGate(run, {
+              gateId,
+              baseGateId: gateId,
+              gateKind: "review",
+              reopenAttempt: 0,
+              round: run.currentRound,
+              reason: `第 ${run.currentRound} 轮审阅发现 ${orphanBlockers.length} 条指向已跳过端的阻断问题（孤儿问题），需人工/项目 bot 介入`,
+              humanOnly: authority.mustEscalateToHuman,
+              recommendedChoice: "stop",
+              allowedChoices: [
+                "summarize",
+                "fix-all",
+                "instruct-backend",
+                "instruct-frontend",
+                "instruct-contract",
+                "stop",
+              ],
+              summary: `${formatReviewHumanSummary(reviewRecord)}\n\n${renderEvolutionSummary(evolution, authority)}`,
+              blockingCount: reviewRecord.blockingCount,
+              noteCount: reviewRecord.noteCount,
+              openedAt: new Date().toISOString(),
+              extraAutoRepairUsed: botAutoGateRoundsUsed,
+              evolution,
+              authority,
+            });
+            return;
+          }
+
+          // Case 1: blockingCount === 0 -> open gate
+          if (reviewRecord.blockingCount === 0) {
+            const authority = evaluateReviewGateAuthority({
+              gateMode: run.options.gateMode,
+              needsFix: false,
+              evolution,
+              botAutoGateRoundsUsed,
+              maxBotAutoGateRounds,
+            });
+            const gateId = `gate-r${run.currentRound}`;
+            const reason = parsed.changesRequestedWithoutBlockers
+              ? `第 ${run.currentRound} 轮审阅无 P0/P1 阻断（模型标记了 CHANGES_REQUESTED），按规则不自动返修，交由关口确认收口`
+              : `第 ${run.currentRound} 轮独立审阅通过（${reviewRecord.verdict}，P0/P1 为 0）`;
+            this.openGate(run, {
+              gateId,
+              baseGateId: gateId,
+              gateKind: "review",
+              reopenAttempt: 0,
+              round: run.currentRound,
+              reason,
+              humanOnly: authority.mustEscalateToHuman,
+              recommendedChoice: "summarize",
+              allowedChoices: [
+                "summarize",
+                "fix-all",
+                "instruct-frontend",
+                "instruct-backend",
+                "instruct-contract",
+                "stop",
+              ],
+              summary: `${formatReviewHumanSummary(reviewRecord)}\n\n${renderEvolutionSummary(evolution, authority)}`,
+              blockingCount: 0,
+              noteCount: reviewRecord.noteCount,
+              openedAt: new Date().toISOString(),
+              extraAutoRepairUsed: botAutoGateRoundsUsed,
+              evolution,
+              authority,
+            });
+            return;
+          }
+
+          // Phase 2 early escalation: consecutive regressions (>= 2) or nitpick-only blockers stop auto-repair loop early
+          if (
+            evolution.consecutiveRegressionRounds >= 2 ||
+            evolution.allCurrentBlockersAreNitpick
+          ) {
+            const authority = evaluateReviewGateAuthority({
+              gateMode: run.options.gateMode,
+              needsFix: true,
+              evolution,
+              botAutoGateRoundsUsed,
+              maxBotAutoGateRounds,
+            });
+            const gateId = `gate-r${run.currentRound}`;
+            const reason = evolution.allCurrentBlockersAreNitpick
+              ? `第 ${run.currentRound} 轮核心流程已通，剩余 ${reviewRecord.blockingCount} 项均为边角挑刺，停止空转返修并交由关口决定收口`
+              : `连续 ${evolution.consecutiveRegressionRounds} 轮返修引入新回归，触发硬停交由主人拍板`;
+            this.openGate(run, {
+              gateId,
+              baseGateId: gateId,
+              gateKind: "review",
+              reopenAttempt: 0,
+              round: run.currentRound,
+              reason,
+              humanOnly: authority.mustEscalateToHuman,
+              recommendedChoice: evolution.allCurrentBlockersAreNitpick ? "summarize" : "stop",
+              allowedChoices: [
+                "summarize",
+                "fix-all",
+                "instruct-frontend",
+                "instruct-backend",
+                "instruct-contract",
+                "stop",
+              ],
+              summary: `${formatReviewHumanSummary(reviewRecord)}\n\n${renderEvolutionSummary(evolution, authority)}`,
+              blockingCount: reviewRecord.blockingCount,
+              noteCount: reviewRecord.noteCount,
+              openedAt: new Date().toISOString(),
+              extraAutoRepairUsed: botAutoGateRoundsUsed,
+              evolution,
+              authority,
+            });
+            return;
+          }
+
+          // Case 2: blockingCount > 0 && autoRoundsUsed < maxRounds -> automatic same-subroom repair
+          if (run.autoRoundsUsed < run.options.maxRounds) {
+            run.autoRoundsUsed += 1;
+            run.currentRound += 1;
+            this.persistRun(run);
+
+            const owners = Array.from(
+              new Set(blockingFindings.map((f) => f.owner)),
+            ) as Array<"contract" | "backend" | "frontend">;
+
+            this.postMotherRoomNotice(
+              run,
+              `工作流 ${run.runId} 第 ${reviewRecord.round} 轮审阅发现 ${reviewRecord.blockingCount} 项阻断，已自动触发第 ${run.currentRound}/${run.options.maxRounds} 轮返修。\n\n依据：责任方 ${owners.join("、")}，摘要：${reviewRecord.summary}\n\n下一步：续接原阶段子房修复后自动进入复审。`,
+              "auto_repair_started",
+            );
+
+            const repairRes = await this.runRepairRound(
+              run,
+              { owners, review: reviewRecord },
+              ctx,
+            );
+            if (!repairRes.ok) {
+              if (!repairRes.aborted) {
+                failToHumanGate(repairRes.error || "自动返修阶段失败");
+              }
+              return;
+            }
+            continue;
+          }
+
+          // Case 3: maxRounds reached with blockers still open -> evaluate evolution & authority
+          const authority = evaluateReviewGateAuthority({
+            gateMode: run.options.gateMode,
+            needsFix: true,
+            evolution,
+            botAutoGateRoundsUsed,
+            maxBotAutoGateRounds,
+          });
+          const gateId = `gate-r${run.currentRound}`;
+          const recommendedChoice: WorkflowGateChoice = authority.mustEscalateToHuman
+            ? "stop"
+            : authority.recommendedAction === "summarize"
+              ? "summarize"
+              : authority.recommendedAction === "instruct-narrow"
+                ? blockingFindings[0]?.owner === "frontend"
+                  ? "instruct-frontend"
+                  : blockingFindings[0]?.owner === "contract"
+                    ? "instruct-contract"
+                    : "instruct-backend"
+                : "fix-all";
+          this.openGate(run, {
+            gateId,
+            baseGateId: gateId,
+            gateKind: "review",
+            reopenAttempt: 0,
+            round: run.currentRound,
+            reason: `已达到自动返修上限（${run.autoRoundsUsed}/${run.options.maxRounds} 轮），仍有 ${reviewRecord.blockingCount} 项 P0/P1 阻断未清零（${authority.recommendedReason}）`,
+            humanOnly: authority.mustEscalateToHuman,
+            recommendedChoice,
+            allowedChoices: [
+              "summarize",
+              "fix-all",
+              "instruct-frontend",
+              "instruct-backend",
+              "instruct-contract",
+              "stop",
+            ],
+            summary: `${formatReviewHumanSummary(reviewRecord)}\n\n${renderEvolutionSummary(evolution, authority)}`,
+            blockingCount: reviewRecord.blockingCount,
+            noteCount: reviewRecord.noteCount,
+            openedAt: new Date().toISOString(),
+            extraAutoRepairUsed: botAutoGateRoundsUsed,
+            evolution,
+            authority,
+          });
+          return;
+        }
+      }
+
+      // Phase 4: Summary -> awaiting_final_review (NEVER auto commit / merge / push)
+      if (ctx.abortController.signal.aborted) return;
+      run.currentStage = "summary";
+      run.finalReview.overlappingFiles = await scanOverlappingWorktreeFiles(
+        run.worktrees.backend,
+        run.worktrees.frontend,
+      );
+      this.persistRun(run);
+
+      const summaryPrompt = await this.buildSummaryPrompt(run);
+      const summaryRes = await this.executeStageWithFailover(run, "summary", summaryPrompt, ctx);
+      if (!summaryRes.ok) {
+        if (!summaryRes.aborted) {
+          failToHumanGate(`最终总结阶段失败：${summaryRes.error}`);
+        }
+        return;
+      }
+
+      run.status = "awaiting_final_review";
+      run.currentStage = null;
+      run.finalReview.summarySubRoomId = summaryRes.subRoomId;
+      run.finalReview.summaryExcerpt = excerptText(summaryRes.text, 1600);
+
+      // Phase 2 read-only retrospective: extract high-signal lessons draft (degrades gracefully, NEVER blocks).
+      const runDir = path.dirname(this.store.getRunFilePath(run.projectSlug, run.runId));
+      run.retrospective = runWorkflowRetrospective({
+        runId: run.runId,
+        projectRoot: run.projectRoot,
+        projectSlug: run.projectSlug,
+        runDir,
+        reviews: run.reviews,
+        gateDecisions: run.gateDecisions,
+        stages: run.stages,
+        summaryText: summaryRes.text,
+      });
+
+      this.persistRun(run);
+
+      this.emit({
+        type: "workflow_terminal",
+        revision: this.globalRevision,
+        runId: run.runId,
+        projectRoomId: run.projectRoomId,
+        status: "awaiting_final_review",
+        summaryExcerpt: run.finalReview.summaryExcerpt || undefined,
+      });
+
+      const overlapWarning =
+        run.finalReview.overlappingFiles.length > 0
+          ? `⚠️ 注意：前后端 worktree 存在重叠改动文件：${run.finalReview.overlappingFiles.join("、")}`
+          : "前后端 worktree 无重叠修改文件。";
+      this.postMotherRoomNotice(
+        run,
+        `工作流 ${run.runId} 已完成全部开发与独立审阅，现停在「提交前总审」等待主人拍板（未执行任何 git commit / merge / push）。\n\n依据：${run.finalReview.summaryExcerpt || "已生成总审报告"}\n${overlapWarning}\n\n下一步：请在右侧「工作流」面板复核详情后选择「标记总审完成」「追加返修指示」或「清理 worktree」。`,
+        "awaiting_final_review",
+      );
+    } catch (err) {
+      if (!ctx.abortController.signal.aborted) {
+        failToHumanGate(`工作流运行异常：${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  }
+
+  private async runRepairRound(
+    run: WorkflowRunState,
+    input: {
+      owners: Array<"contract" | "backend" | "frontend">;
+      review?: WorkflowReviewRecord;
+      instruction?: string;
+      includeNotes?: boolean;
+    },
+    ctx: RunExecutionContext,
+  ): Promise<{ ok: boolean; error?: string; aborted?: boolean }> {
+    run.currentStage = "repair";
+    this.persistRun(run);
+
+    let contractUpdated = false;
+    if (input.owners.includes("contract")) {
+      const contractNote = [
+        input.review ? formatReviewFindingsForRepair(input.review, "contract", Boolean(input.includeNotes)) : "",
+        input.instruction || "",
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+      const res = await this.executeStageWithFailover(
+        run,
+        "research",
+        this.buildResearchPrompt(run, contractNote || "请核对并修订前后端接口契约"),
+        ctx,
+      );
+      if (!res.ok) return { ok: false, error: res.error, aborted: res.aborted };
+      run.stages.research.contractVersion = (run.stages.research.contractVersion || 1) + 1;
+      contractUpdated = true;
+      this.persistRun(run);
+    }
+
+    const needBackend =
+      !run.options.skipBackend && (input.owners.includes("backend") || contractUpdated);
+    const needFrontend =
+      !run.options.skipFrontend && (input.owners.includes("frontend") || contractUpdated);
+
+    const repairTasks: Array<() => Promise<{ ok: boolean; error?: string; aborted?: boolean }>> = [];
+    if (needBackend) {
+      repairTasks.push(async () => {
+        run.stages.backend.status = "awaiting_repair";
+        this.persistRun(run);
+        const r = await this.executeStageWithFailover(
+          run,
+          "backend",
+          this.buildDevPrompt(run, "backend", {
+            review: input.review,
+            instruction: input.instruction,
+            includeNotes: input.includeNotes,
+            contractUpdated,
+          }),
+          ctx,
+        );
+        return { ok: r.ok, error: r.ok ? undefined : r.error, aborted: !r.ok ? r.aborted : false };
+      });
+    }
+    if (needFrontend) {
+      repairTasks.push(async () => {
+        run.stages.frontend.status = "awaiting_repair";
+        this.persistRun(run);
+        const r = await this.executeStageWithFailover(
+          run,
+          "frontend",
+          this.buildDevPrompt(run, "frontend", {
+            review: input.review,
+            instruction: input.instruction,
+            includeNotes: input.includeNotes,
+            contractUpdated,
+          }),
+          ctx,
+        );
+        return { ok: r.ok, error: r.ok ? undefined : r.error, aborted: !r.ok ? r.aborted : false };
+      });
+    }
+
+    if (repairTasks.length === 0) return { ok: true };
+
+    const results = run.options.useWorktree
+      ? await Promise.all(repairTasks.map((fn) => fn()))
+      : await (async () => {
+          const out: Array<{ ok: boolean; error?: string; aborted?: boolean }> = [];
+          for (const fn of repairTasks) {
+            const one = await fn();
+            out.push(one);
+            if (!one.ok) break;
+          }
+          return out;
+        })();
+
+    const failed = results.find((r) => !r.ok);
+    if (failed) return failed;
+    return { ok: true };
+  }
+
+  /** Called by `tedcub_workflow_submit_review` tool (both Pi Harness and external CLI over MCP). */
+  async submitStructuredReview(
+    roomId: string,
+    payload: Record<string, unknown>,
+  ): Promise<{ ok: boolean; message: string; normalized?: WorkflowReviewOutput }> {
+    const room = this.deps.kernel.getRoom(roomId);
+    if (!room || room.subRoomOrigin !== "workflow" || room.workflowMeta?.stage !== "review") {
+      return {
+        ok: false,
+        message: "当前房间不是工作流审阅阶段子房，无法调用 tedcub_workflow_submit_review。",
+      };
+    }
+    const validated = validateAndNormalizeReviewOutput(payload);
+    if (!validated.ok) {
+      return {
+        ok: false,
+        message: `结构化审阅校验失败，请修正后重试：\n- ${validated.errors.join("\n- ")}`,
+      };
+    }
+    this.pendingSubmittedReviews.set(roomId, {
+      raw: payload,
+      normalized: validated.output,
+      blockingCount: validated.blockingCount,
+      noteCount: validated.noteCount,
+      changesRequestedWithoutBlockers: validated.changesRequestedWithoutBlockers,
+    });
+    const adjustNote = validated.verdictAdjusted
+      ? "（检测到 P0/P1 阻断，已自动将 verdict 纠偏为 CHANGES_REQUESTED）"
+      : "";
+    return {
+      ok: true,
+      normalized: validated.output,
+      message: `已记录结构化审阅结论：verdict=${validated.output.verdict}，阻断 ${validated.blockingCount} 条，建议 ${validated.noteCount} 条${adjustNote}。`,
+    };
+  }
+
+  async answerGate(input: {
+    runId: string;
+    gateId: string;
+    choice: WorkflowGateChoice;
+    decidedBy: WorkflowGateDecidedBy;
+    reason?: string;
+  }): Promise<{ ok: boolean; statusCode: number; message: string; run?: WorkflowRunState }> {
+    const run = this.runs.get(input.runId);
+    if (!run) {
+      return { ok: false, statusCode: 404, message: `未找到工作流 run：${input.runId}` };
+    }
+    const gate = run.activeGate;
+    if (run.status !== "waiting_gate" || !gate) {
+      return { ok: false, statusCode: 409, message: `工作流 ${run.runId} 当前没有打开的关口。` };
+    }
+    const gateMatches =
+      gate.gateId === input.gateId ||
+      (input.decidedBy === "human" && Boolean(gate.baseGateId) && gate.baseGateId === input.gateId);
+    if (!gateMatches) {
+      return {
+        ok: false,
+        statusCode: 409,
+        message: `关口 ID 不匹配：当前为 ${gate.gateId}，收到 ${input.gateId}。`,
+      };
+    }
+    if (input.decidedBy === "project-bot") {
+      const overreach = checkAndReopenOnBotOverreach(gate, input.choice, input.reason);
+      if (overreach.rejected && overreach.reopenedGate) {
+        run.activeGate = overreach.reopenedGate;
+        this.persistRun(run);
+        this.emit({
+          type: "workflow_gate_opened",
+          revision: this.globalRevision,
+          runId: run.runId,
+          projectRoomId: run.projectRoomId,
+          gate: structuredClone(overreach.reopenedGate),
+        });
+        this.postMotherRoomNotice(
+          run,
+          overreach.humanMessage || `关口 ${overreach.reopenedGate.gateId} 已升级为主人专属拍板。`,
+          "gate_reopened_human",
+        );
+        return {
+          ok: false,
+          statusCode: 403,
+          message:
+            overreach.humanMessage ||
+            `权限拒绝：关口 ${gate.gateId} 已重开为 ${overreach.reopenedGate.gateId} 并锁定为主人专属。`,
+          run: structuredClone(run),
+        };
+      }
+    }
+    if (!gate.allowedChoices.includes(input.choice)) {
+      return {
+        ok: false,
+        statusCode: 400,
+        message: `关口动作非法：${input.choice}，允许值：${gate.allowedChoices.join(", ")}`,
+      };
+    }
+    if (
+      (input.choice === "instruct-frontend" ||
+        input.choice === "instruct-backend" ||
+        input.choice === "instruct-contract") &&
+      !(input.reason || "").trim()
+    ) {
+      return {
+        ok: false,
+        statusCode: 400,
+        message: `选择 ${input.choice} 时必须在 reason 中写明具体返修或修订指示。`,
+      };
+    }
+
+    const decision: WorkflowGateDecision = {
+      gateId: gate.gateId,
+      ...(gate.gateKind ? { gateKind: gate.gateKind } : {}),
+      round: gate.round,
+      choice: input.choice,
+      decidedBy: input.decidedBy,
+      ...(input.reason?.trim() ? { reason: input.reason.trim() } : {}),
+      ...(gate.authority ? { authority: gate.authority.authority } : {}),
+      ...(gate.authority ? { mustEscalateToHuman: gate.authority.mustEscalateToHuman } : {}),
+      ...(gate.authority?.escalationReasons?.length
+        ? { escalationReasons: [...gate.authority.escalationReasons] }
+        : {}),
+      ...(gate.rejectedBotAnswers?.length
+        ? { rejectedBotAnswers: structuredClone(gate.rejectedBotAnswers) }
+        : {}),
+      decidedAt: new Date().toISOString(),
+    };
+
+    run.gateDecisions.push(decision);
+    run.activeGate = null;
+
+    if (input.choice === "stop") {
+      // Phase 2: selectively clean up ONLY local long tasks launched & owned by this run; never touch external tasks.
+      let cleanupNote = "";
+      if (run.longTasks && run.longTasks.length > 0) {
+        const clean = await cleanupOwnedLongTasks(run.longTasks);
+        run.longTasks = clean.tasks;
+        if (clean.cleanedTaskIds.length > 0) {
+          cleanupNote = `；已清理本 run 自建长任务 ${clean.cleanedTaskIds.length} 个`;
+        }
+      }
+      run.status = "stopped";
+      run.currentStage = null;
+      this.persistRun(run);
+      this.emit({
+        type: "workflow_gate_resolved",
+        revision: this.globalRevision,
+        runId: run.runId,
+        projectRoomId: run.projectRoomId,
+        gateId: gate.gateId,
+        decision,
+      });
+      this.emit({
+        type: "workflow_terminal",
+        revision: this.globalRevision,
+        runId: run.runId,
+        projectRoomId: run.projectRoomId,
+        status: "stopped",
+      });
+      return {
+        ok: true,
+        statusCode: 200,
+        message: `关口已确认停止，所有阶段子房与 worktree 现场已完整保留${cleanupNote}。`,
+        run: structuredClone(run),
+      };
+    }
+
+    run.status = "running";
+    run.operationalCounters = run.operationalCounters || {
+      botAutoHandoffRetriesUsed: 0,
+      botAutoLongTaskContinuesUsed: 0,
+    };
+    if (input.decidedBy === "project-bot") {
+      if (
+        (gate.gateKind === "review" || !gate.gateKind) &&
+        (input.choice === "fix-all" ||
+          input.choice === "instruct-backend" ||
+          input.choice === "instruct-frontend" ||
+          input.choice === "instruct-contract")
+      ) {
+        run.extraBotAutoRepairsUsed = (run.extraBotAutoRepairsUsed || 0) + 1;
+      } else if (gate.gateKind === "handoff" && input.choice === "retry") {
+        run.operationalCounters.botAutoHandoffRetriesUsed += 1;
+      } else if (gate.gateKind === "longtask-limit" && input.choice === "continue") {
+        run.operationalCounters.botAutoLongTaskContinuesUsed += 1;
+      }
+    }
+
+    this.persistRun(run);
+    this.emit({
+      type: "workflow_gate_resolved",
+      revision: this.globalRevision,
+      runId: run.runId,
+      projectRoomId: run.projectRoomId,
+      gateId: gate.gateId,
+      decision,
+    });
+
+    if (input.choice === "summarize") {
+      this.launchPipelineLoop(run.runId, "summary");
+    } else if (input.choice === "fix-all") {
+      run.currentRound += 1;
+      this.persistRun(run);
+      const owners: Array<"contract" | "backend" | "frontend"> = [];
+      if (!run.options.skipBackend) owners.push("backend");
+      if (!run.options.skipFrontend) owners.push("frontend");
+      this.launchPipelineLoop(run.runId, {
+        kind: "repair",
+        owners,
+        instruction: decision.reason,
+        includeNotes: true,
+      });
+    } else if (input.choice === "instruct-backend") {
+      run.currentRound += 1;
+      this.persistRun(run);
+      this.launchPipelineLoop(run.runId, {
+        kind: "repair",
+        owners: ["backend"],
+        instruction: decision.reason,
+      });
+    } else if (input.choice === "instruct-frontend") {
+      run.currentRound += 1;
+      this.persistRun(run);
+      this.launchPipelineLoop(run.runId, {
+        kind: "repair",
+        owners: ["frontend"],
+        instruction: decision.reason,
+      });
+    } else if (input.choice === "instruct-contract") {
+      run.currentRound += 1;
+      this.persistRun(run);
+      this.launchPipelineLoop(run.runId, {
+        kind: "repair",
+        owners: ["contract"],
+        instruction: decision.reason,
+      });
+    }
+
+    return {
+      ok: true,
+      statusCode: 200,
+      message: `关口 ${gate.gateId} 已按「${input.choice}」推进。`,
+      run: structuredClone(run),
+    };
+  }
+
+  async resumeRun(runId: string): Promise<{ ok: boolean; statusCode: number; message: string; run?: WorkflowRunState }> {
+    const run = this.runs.get(runId);
+    if (!run) {
+      return { ok: false, statusCode: 404, message: `未找到工作流 run：${runId}` };
+    }
+    if (run.status !== "paused") {
+      return {
+        ok: false,
+        statusCode: 409,
+        message: `工作流 ${runId} 当前状态为 ${run.status}，仅 paused 状态支持恢复执行。`,
+      };
+    }
+    if (!run.options.useWorktree) {
+      const conflict = this.hasActiveDirectWriteConflict(run.projectRoot, run.runId);
+      if (conflict) {
+        return {
+          ok: false,
+          statusCode: 409,
+          message: `无法恢复：工作区正被非 worktree 工作流 ${conflict.runId} 占用。`,
+        };
+      }
+    }
+
+    run.status = "running";
+    run.pauseReason = null;
+    this.persistRun(run);
+
+    let entry: "research" | "dev" | "review" | "summary" = "research";
+    if (run.currentStage === "summary") {
+      entry = "summary";
+    } else if (run.currentStage === "review") {
+      entry = "review";
+    } else if (run.currentStage === "dev" || run.currentStage === "repair") {
+      entry = run.stages.research.status === "done" ? "dev" : "research";
+    } else if (run.stages.research.status === "done") {
+      entry = "dev";
+    }
+
+    this.launchPipelineLoop(run.runId, entry);
+    return {
+      ok: true,
+      statusCode: 200,
+      message: `工作流 ${runId} 已从「${entry}」阶段恢复执行。`,
+      run: structuredClone(run),
+    };
+  }
+
+  async stopRun(runId: string, reason?: string): Promise<{ ok: boolean; statusCode: number; message: string; run?: WorkflowRunState }> {
+    const run = this.runs.get(runId);
+    if (!run) {
+      return { ok: false, statusCode: 404, message: `未找到工作流 run：${runId}` };
+    }
+    const ctx = this.execContexts.get(runId);
+    if (ctx && !ctx.abortController.signal.aborted) {
+      ctx.abortController.abort(new Error(reason || "workflow_stopped_by_user"));
+    }
+    if (this.deps.engine) {
+      for (const stage of WORKFLOW_STAGE_ORDER) {
+        const subId = run.stages[stage].activeSubRoomId;
+        if (subId) {
+          this.deps.engine.abortRoomTurn(subId, reason || "workflow_stopped_by_user");
+        }
+      }
+    }
+
+    // Phase 2: clean up ONLY local long tasks launched & owned by this run; external tasks remain untouched.
+    let cleanedLongTaskCount = 0;
+    if (run.longTasks && run.longTasks.length > 0) {
+      const clean = await cleanupOwnedLongTasks(run.longTasks);
+      run.longTasks = clean.tasks;
+      cleanedLongTaskCount = clean.cleanedTaskIds.length;
+    }
+
+    run.status = "stopped";
+    run.currentStage = null;
+    run.activeGate = null;
+    run.pauseReason = reason || null;
+    for (const stage of WORKFLOW_STAGE_ORDER) {
+      if (run.stages[stage].status === "running") {
+        run.stages[stage].status = "pending";
+        run.stages[stage].queueReason = null;
+      }
+    }
+    this.persistRun(run);
+    this.emit({
+      type: "workflow_terminal",
+      revision: this.globalRevision,
+      runId: run.runId,
+      projectRoomId: run.projectRoomId,
+      status: "stopped",
+    });
+    return {
+      ok: true,
+      statusCode: 200,
+      message: `工作流 ${runId} 已停止，全部阶段子房与 worktree 现场已完整保留${cleanedLongTaskCount > 0 ? `（已清理自建长任务 ${cleanedLongTaskCount} 个）` : ""}。`,
+      run: structuredClone(run),
+    };
+  }
+
+  /** Phase 2: Launches an isolated workflow long task (`systemd-run --user` when available, else detached). */
+  async launchLongTask(input: {
+    runId: string;
+    stage: WorkflowStageId;
+    command: string;
+    taskId?: string;
+    cwd?: string;
+    forceDetached?: boolean;
+  }): Promise<{ ok: boolean; statusCode: number; message: string; task?: WorkflowLongTaskRecord; run?: WorkflowRunState }> {
+    const run = this.runs.get(input.runId);
+    if (!run) {
+      return { ok: false, statusCode: 404, message: `未找到工作流 run：${input.runId}` };
+    }
+    const cmd = input.command.trim();
+    if (!cmd) {
+      return { ok: false, statusCode: 400, message: "command 不能为空。" };
+    }
+    const cwd = input.cwd ? path.resolve(input.cwd) : this.resolveStageCwd(run, input.stage);
+    const runDir = path.dirname(this.store.getRunFilePath(run.projectSlug, run.runId));
+    const task = await launchWorkflowLongTask({
+      runId: run.runId,
+      stage: input.stage,
+      taskId: input.taskId,
+      command: cmd,
+      cwd,
+      runDir,
+      forceDetached: input.forceDetached,
+    });
+    run.longTasks = [...(run.longTasks || []), task];
+    this.persistRun(run);
+    return {
+      ok: true,
+      statusCode: 201,
+      message: `已在隔离环境（${task.launchMode}${task.unitName ? ` / ${task.unitName}` : ""}）启动长任务 ${task.taskId}。`,
+      task: structuredClone(task),
+      run: structuredClone(run),
+    };
+  }
+
+  /** Phase 2: Probes all long tasks registered under a run with bounded lost-process grace convergence. */
+  async probeRunLongTasks(
+    runId: string,
+    options?: { grace?: { minProbes: number; minMs: number }; nowMs?: number },
+  ): Promise<{ ok: boolean; statusCode: number; tasks: WorkflowLongTaskRecord[]; run?: WorkflowRunState }> {
+    const run = this.runs.get(runId);
+    if (!run) {
+      return { ok: false, statusCode: 404, tasks: [] };
+    }
+    const current = run.longTasks || [];
+    const nextList: WorkflowLongTaskRecord[] = [];
+    for (const task of current) {
+      nextList.push(await probeWorkflowLongTask(task, options));
+    }
+    run.longTasks = nextList;
+    this.persistRun(run);
+    return {
+      ok: true,
+      statusCode: 200,
+      tasks: structuredClone(nextList),
+      run: structuredClone(run),
+    };
+  }
+
+  /** Phase 2: Opens an operational gate (handoff / longtask-limit / switch / longtask-input) with machine-checked authority. */
+  openOperationalGate(input: {
+    runId: string;
+    gateKind: Extract<WorkflowGateKind, "handoff" | "longtask-limit" | "switch" | "longtask-input">;
+    gateId: string;
+    reason: string;
+    summary: string;
+    pending?: string[];
+    workspaceConflicts?: string[];
+    healthy?: boolean;
+    registrationError?: boolean;
+  }): { ok: boolean; statusCode: number; gate?: WorkflowGateState; run?: WorkflowRunState } {
+    const run = this.runs.get(input.runId);
+    if (!run) return { ok: false, statusCode: 404 };
+
+    const counters = run.operationalCounters || {
+      botAutoHandoffRetriesUsed: 0,
+      botAutoLongTaskContinuesUsed: 0,
+    };
+    let authority: WorkflowGateAuthority;
+    let allowedChoices: WorkflowGateChoice[];
+    let recommendedChoice: WorkflowGateChoice;
+
+    if (input.gateKind === "handoff") {
+      authority = evaluateHandoffGateAuthority({
+        gateMode: run.options.gateMode,
+        pending: input.pending ?? ["termination"],
+        workspaceConflicts: input.workspaceConflicts ?? [],
+        botAutoHandoffRetriesUsed: counters.botAutoHandoffRetriesUsed,
+        maxBotAutoHandoffRetries: normalizeQuotaCount(
+          run.options.maxBotAutoHandoffRetries,
+          DEFAULT_MAX_BOT_AUTO_HANDOFF_RETRIES,
+        ),
+      });
+      allowedChoices = ["retry", "stop"];
+      recommendedChoice = authority.mustEscalateToHuman ? "stop" : "retry";
+    } else if (input.gateKind === "longtask-limit") {
+      authority = evaluateLongTaskLimitAuthority({
+        gateMode: run.options.gateMode,
+        healthy: input.healthy ?? true,
+        registrationError: input.registrationError,
+        botAutoLongTaskContinuesUsed: counters.botAutoLongTaskContinuesUsed,
+        maxBotAutoLongTaskContinues: normalizeQuotaCount(
+          run.options.maxBotAutoLongTaskContinues,
+          DEFAULT_MAX_BOT_AUTO_LONG_TASK_CONTINUES,
+        ),
+      });
+      allowedChoices = ["continue", "stop"];
+      recommendedChoice = authority.mustEscalateToHuman ? "stop" : "continue";
+    } else if (input.gateKind === "switch") {
+      authority = evaluateSwitchGateAuthority(run.options.gateMode);
+      allowedChoices = ["retry", "stop"];
+      recommendedChoice = "stop";
+    } else {
+      authority = evaluateLongTaskInputAuthority(run.options.gateMode);
+      allowedChoices = ["provide-input", "stop"];
+      recommendedChoice = "provide-input";
+    }
+
+    const gate: WorkflowGateState = {
+      gateId: input.gateId,
+      baseGateId: input.gateId,
+      gateKind: input.gateKind,
+      reopenAttempt: 0,
+      round: run.currentRound,
+      reason: input.reason,
+      humanOnly: authority.mustEscalateToHuman,
+      recommendedChoice,
+      allowedChoices,
+      summary: input.summary,
+      blockingCount: 0,
+      noteCount: 0,
+      openedAt: new Date().toISOString(),
+      authority,
+    };
+    this.openGate(run, gate);
+    return { ok: true, statusCode: 200, gate: structuredClone(gate), run: structuredClone(run) };
+  }
+
+  async finalizeRun(input: {
+    runId: string;
+    action: "mark_done" | "request_changes" | "cleanup_worktrees";
+    instruction?: string;
+    force?: boolean;
+  }): Promise<{
+    ok: boolean;
+    statusCode: number;
+    message: string;
+    requiresConfirmation?: boolean;
+    warnings?: string[];
+    run?: WorkflowRunState;
+  }> {
+    const run = this.runs.get(input.runId);
+    if (!run) {
+      return { ok: false, statusCode: 404, message: `未找到工作流 run：${input.runId}` };
+    }
+
+    if (input.action === "mark_done") {
+      if (run.status !== "awaiting_final_review" && run.status !== "done") {
+        return {
+          ok: false,
+          statusCode: 409,
+          message: `仅 awaiting_final_review 状态支持标记总审完成（当前：${run.status}）。`,
+        };
+      }
+      run.status = "done";
+      run.currentStage = null;
+      run.finalReview.finalizedBy = "human";
+      run.finalReview.finalizedAt = new Date().toISOString();
+      const archivedRooms = this.deps.kernel.archiveWorkflowSubRoomsForRun(run.runId);
+      for (const r of archivedRooms) {
+        this.deps.onRoomMutated?.(r.id, r);
+      }
+      this.persistRun(run);
+      this.emit({
+        type: "workflow_terminal",
+        revision: this.globalRevision,
+        runId: run.runId,
+        projectRoomId: run.projectRoomId,
+        status: "done",
+        summaryExcerpt: run.finalReview.summaryExcerpt || undefined,
+      });
+      return {
+        ok: true,
+        statusCode: 200,
+        message: `工作流 ${run.runId} 已标记总审完成，并归档 ${archivedRooms.length} 个阶段子房（历史消息保留可只读回看）。`,
+        run: structuredClone(run),
+      };
+    }
+
+    if (input.action === "request_changes") {
+      if (run.status !== "awaiting_final_review") {
+        return {
+          ok: false,
+          statusCode: 409,
+          message: `仅 awaiting_final_review 状态支持追加返修（当前：${run.status}）。`,
+        };
+      }
+      const inst = (input.instruction || "").trim();
+      if (!inst) {
+        return { ok: false, statusCode: 400, message: "追加返修必须在 instruction 中写明修改要求。" };
+      }
+      run.status = "running";
+      run.currentRound += 1;
+      this.persistRun(run);
+      const owners: Array<"contract" | "backend" | "frontend"> = [];
+      if (!run.options.skipBackend) owners.push("backend");
+      if (!run.options.skipFrontend) owners.push("frontend");
+      this.launchPipelineLoop(run.runId, {
+        kind: "repair",
+        owners,
+        instruction: inst,
+        includeNotes: true,
+      });
+      return {
+        ok: true,
+        statusCode: 200,
+        message: `已按主人指示启动新一轮返修并重新进入独立审阅。`,
+        run: structuredClone(run),
+      };
+    }
+
+    if (input.action === "cleanup_worktrees") {
+      if (
+        run.status !== "awaiting_final_review" &&
+        run.status !== "done" &&
+        run.status !== "stopped" &&
+        run.status !== "failed"
+      ) {
+        return {
+          ok: false,
+          statusCode: 409,
+          message: `运行中/暂停/关口等待阶段禁止清理 worktree（当前状态：${run.status}）。`,
+        };
+      }
+      const res = await cleanupWorktreesForRun(run, { force: Boolean(input.force) });
+      if (res.requiresConfirmation) {
+        return {
+          ok: false,
+          statusCode: 409,
+          requiresConfirmation: true,
+          warnings: res.warnings,
+          message: `清理前安全校验发现未提交/未合并内容：${res.warnings.join("；")}。请确认已合并后再以 force=true 二次确认清理。`,
+          run: structuredClone(run),
+        };
+      }
+      if (!res.ok) {
+        return {
+          ok: false,
+          statusCode: 500,
+          warnings: res.warnings,
+          message: res.warnings.join("；") || "清理 worktree 失败",
+          run: structuredClone(run),
+        };
+      }
+      // If run was stopped/failed/done, ensure stage sub-rooms are archived when explicitly cleaned up.
+      if (run.status === "stopped" || run.status === "failed") {
+        const archived = this.deps.kernel.archiveWorkflowSubRoomsForRun(run.runId);
+        for (const r of archived) this.deps.onRoomMutated?.(r.id, r);
+      }
+      this.persistRun(run);
+      return {
+        ok: true,
+        statusCode: 200,
+        message:
+          res.removedRoles.length > 0
+            ? `已安全移除 ${res.removedRoles.join("、")} worktree。`
+            : "当前无需要清理的活跃 worktree。",
+        run: structuredClone(run),
+      };
+    }
+
+    return { ok: false, statusCode: 400, message: `未知 finalize action：${input.action}` };
+  }
+
+  /** Creates the `WorkflowToolHost` adapter mounted on both Pi Harness and `/api/mcp`. */
+  createToolHost(): WorkflowToolHost {
+    return {
+      startRun: async (req) => {
+        try {
+          const run = await this.startRun(req);
+          return {
+            ok: true,
+            runId: run.runId,
+            message: `已启动工作流 ${run.runId}（模板：${run.profileName}，模式：${run.options.useWorktree ? "独立 git worktree 并行" : "工作区串行"}，状态：${run.status}）。可在右侧「工作流」面板查看实时进度。`,
+          };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return { ok: false, message: msg, error: msg };
+        }
+      },
+      getRunStatus: (runId) => {
+        const run = this.getRun(runId);
+        if (!run) return { ok: false, summary: `未找到工作流 run：${runId}` };
+        const latestRev = run.reviews[run.reviews.length - 1];
+        const lines = [
+          `runId: ${run.runId} | 状态: ${run.status} | 模板: ${run.profileName} | 当前阶段: ${run.currentStage || "无"} | 轮次: ${run.currentRound}/${run.options.maxRounds}`,
+          `任务: ${run.task}`,
+          `阶段进度: ${WORKFLOW_STAGE_ORDER.map((s) => `${STAGE_LABEL_ZH[s]}=${run.stages[s].status}`).join(", ")}`,
+          latestRev
+            ? `最新审阅(第${latestRev.round}轮): ${latestRev.verdict} (阻断=${latestRev.blockingCount}, 建议=${latestRev.noteCount})`
+            : "审阅: 尚未完成首轮审阅",
+          run.activeGate
+            ? `打开关口: ${run.activeGate.gateId} (humanOnly=${run.activeGate.humanOnly}, 原因=${run.activeGate.reason})`
+            : "关口: 无",
+        ];
+        return { ok: true, summary: lines.join("\n"), data: run };
+      },
+      listRuns: (projectRoomId) => {
+        const { runs } = this.listRuns(projectRoomId);
+        if (runs.length === 0) {
+          return { ok: true, summary: "当前项目母房暂无工作流运行记录。", data: [] };
+        }
+        const summary = runs
+          .slice(0, 12)
+          .map(
+            (r) =>
+              `- ${r.runId} [${r.status}] (${r.profileName}, 第${r.currentRound}/${r.options.maxRounds}轮) ${r.task.slice(0, 60)}`,
+          )
+          .join("\n");
+        return { ok: true, summary, data: runs };
+      },
+      answerGate: async (req) => {
+        const res = await this.answerGate({
+          runId: req.runId,
+          gateId: req.gateId,
+          choice: req.choice,
+          decidedBy: "project-bot",
+          reason: req.reason,
+        });
+        return { ok: res.ok, statusCode: res.statusCode, message: res.message };
+      },
+      stopRun: async (runId, reason) => {
+        const res = await this.stopRun(runId, reason);
+        return { ok: res.ok, message: res.message };
+      },
+      submitReview: async ({ roomId, payload }) => {
+        return await this.submitStructuredReview(roomId, payload);
+      },
+    };
+  }
+}
