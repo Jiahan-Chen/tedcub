@@ -55,6 +55,7 @@ import {
 import { isExternalCliMode, type ProviderModuleConfig } from "@chat-sop/provider-plugins";
 import { LlmCatalog } from "./llm-catalog.js";
 import { QuotaMonitor, QuotaResetError } from "./quota-monitor.js";
+import { createConnectivityRoutes } from "./connectivity-routes.js";
 import { buildContextTelemetry } from "./context-telemetry.js";
 import { ActiveTurnHub, type ActiveTurnRun } from "./active-turns.js";
 import {
@@ -4137,6 +4138,8 @@ app.get("/api/llm/catalog", async (c) => {
   c.header("Cache-Control", "no-store");
   return c.json({ modules });
 });
+
+app.route("/api/connectivity", createConnectivityRoutes());
 
 app.get("/api/quotas", (c) => {
   c.header("Cache-Control", "no-store");

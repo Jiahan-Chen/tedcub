@@ -976,6 +976,69 @@ export interface GlobalTurnEventsHandlers {
   onTrafficLightUpdated?: (snapshot: TrafficLightSnapshot) => void;
 }
 
+export class ConnectivityApiError extends Error {
+  readonly status: number;
+  readonly missingRoute: boolean;
+
+  constructor(message: string, options: { status: number; missingRoute: boolean }) {
+    super(message);
+    this.name = "ConnectivityApiError";
+    this.status = options.status;
+    this.missingRoute = options.missingRoute;
+  }
+}
+
+function safeParseJsonObject(text: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function isHtmlPayload(res: Response, bodyText: string): boolean {
+  const contentType = res.headers.get("content-type") || "";
+  if (/text\/html/i.test(contentType)) return true;
+  return /^<!doctype\s+html\b|^<html\b/i.test(bodyText.trimStart());
+}
+
+async function throwConnectivityHttpError(res: Response): Promise<never> {
+  const errText = await res.text();
+  const parsed = safeParseJsonObject(errText);
+  if (res.status === 401 && parsed?.lanAuthRequired && typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("tedcub:lan-auth-required"));
+  }
+  const serverMessage = typeof parsed?.error === "string" && parsed.error.trim() ? parsed.error.trim() : null;
+  const plainTextMessage =
+    !serverMessage && errText.trim() && !isHtmlPayload(res, errText) ? errText.trim() : null;
+  const message = serverMessage || plainTextMessage || `HTTP ${res.status}`;
+  throw new ConnectivityApiError(message, {
+    status: res.status,
+    missingRoute: res.status === 404,
+  });
+}
+
+async function parseConnectivityJsonOk(res: Response): Promise<unknown> {
+  const text = await res.text();
+  if (isHtmlPayload(res, text)) {
+    throw new ConnectivityApiError("Connectivity endpoint unavailable", {
+      status: res.status,
+      missingRoute: true,
+    });
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new ConnectivityApiError(`Invalid JSON response (HTTP ${res.status})`, {
+      status: res.status,
+      missingRoute: false,
+    });
+  }
+}
+
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     cache: "no-store",
@@ -2207,6 +2270,64 @@ export const api = {
 
   /** Trigger a read-only quota refresh; the server coalesces concurrent calls (single-flight). */
   refreshQuotas: () => jsonFetch<unknown>("/api/quotas/refresh", { method: "POST", body: "{}" }),
+
+  /** Cached or initial zero-cost exit connectivity & region snapshot (parse with `parseConnectivitySnapshot`). */
+  getConnectivity: async (): Promise<unknown> => {
+    const res = await fetch("/api/connectivity", {
+      cache: "no-store",
+      headers: { "Content-Type": "application/json" },
+    });
+    if (!res.ok) {
+      return throwConnectivityHttpError(res);
+    }
+    return parseConnectivityJsonOk(res);
+  },
+
+  /** Trigger an active zero-cost connectivity re-check (single-flight + cooldown aware). */
+  refreshConnectivity: async (): Promise<{ payload: unknown; cooldown: boolean; retryAfterMs: number | null }> => {
+    const res = await fetch("/api/connectivity/refresh", {
+      method: "POST",
+      cache: "no-store",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    if (res.status === 429) {
+      const text = await res.text();
+      const parsed = safeParseJsonObject(text);
+      const retryHeader = res.headers.get("Retry-After");
+      const headerSec = retryHeader && /^\d+(\.\d+)?$/.test(retryHeader.trim()) ? Number(retryHeader.trim()) : null;
+      const bodyMs =
+        typeof parsed?.retryAfterMs === "number"
+          ? parsed.retryAfterMs
+          : typeof parsed?.cooldownRemainingMs === "number"
+            ? parsed.cooldownRemainingMs
+            : typeof parsed?.retryAfter === "number"
+              ? parsed.retryAfter * 1000
+              : null;
+      const retryAfterMs =
+        bodyMs !== null && Number.isFinite(bodyMs) && bodyMs > 0
+          ? Math.round(bodyMs)
+          : headerSec !== null && Number.isFinite(headerSec) && headerSec > 0
+            ? Math.round(headerSec * 1000)
+            : null;
+      return { payload: parsed?.snapshot ?? parsed, cooldown: true, retryAfterMs };
+    }
+    if (!res.ok) {
+      return throwConnectivityHttpError(res);
+    }
+    const payload = await parseConnectivityJsonOk(res);
+    const record = payload && typeof payload === "object" && !Array.isArray(payload)
+      ? (payload as Record<string, unknown>)
+      : null;
+    const retryAfterMs =
+      typeof record?.cooldownRemainingMs === "number" && record.cooldownRemainingMs > 0
+        ? Math.round(record.cooldownRemainingMs)
+        : typeof record?.retryAfterMs === "number" && record.retryAfterMs > 0
+          ? Math.round(record.retryAfterMs)
+          : null;
+    const cooldown = record?.cooldown === true || record?.throttled === true || retryAfterMs !== null;
+    return { payload, cooldown, retryAfterMs };
+  },
 
   /** Redeem one subscription reset card via Magpie and return the updated quota snapshot. */
   useQuotaResetCard: (payload: { targetKey: string; cardIndex?: number }) =>

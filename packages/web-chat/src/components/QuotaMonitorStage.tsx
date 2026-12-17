@@ -1,7 +1,24 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { AlertTriangle, CheckCircle2, CreditCard, Loader2, Menu, RefreshCw, RotateCcw, Timer, Wallet } from "lucide-react";
+import { AlertTriangle, CheckCircle2, CreditCard, Globe, Loader2, Menu, RefreshCw, RotateCcw, ShieldAlert, Timer, Wallet, WifiOff } from "lucide-react";
+import type { I18nKey } from "../i18n";
 import { useAppPreferences } from "../preferences";
 import { handleFramelessTopbarMouseDown } from "../shell-bridge";
+import { ProviderLogo } from "./ProviderLogo";
+import {
+  dismissConnectivityCooldown,
+  loadConnectivity,
+  refreshConnectivity,
+  useConnectivityStore,
+} from "../utils/connectivity-store";
+import {
+  connectivityHint,
+  connectivityStatusMeta,
+  connectivitySubStatusMeta,
+  formatLatencyMs,
+  formatProbeTooltip,
+  formatProviderRegionLabel,
+  type ConnectivityProviderView,
+} from "../utils/connectivity-view";
 import { loadQuotas, refreshQuotas, useQuotaResetCard, useQuotaStore } from "../utils/quota-store";
 import {
   QUOTA_PACE_TEXT,
@@ -28,6 +45,252 @@ import {
 
 interface QuotaMonitorStageProps {
   onToggleMobileSidebar?: () => void;
+}
+
+function ConnectivityCard({ item, isZh }: { item: ConnectivityProviderView; isZh: boolean }) {
+  const statusMeta = connectivityStatusMeta(item.status, isZh);
+  const apiMeta = connectivitySubStatusMeta(item.api.status, isZh);
+  const webMeta = connectivitySubStatusMeta(item.web.status, isZh);
+  const regionLabel = formatProviderRegionLabel(item, isZh);
+  const hint = connectivityHint(item, isZh);
+  const apiTooltip = formatProbeTooltip("API", item.api, isZh);
+  const webTooltip = formatProbeTooltip("Web", item.web, isZh);
+
+  return (
+    <article
+      aria-label={`${item.label} ${statusMeta.label}`}
+      className="flex flex-col rounded-xl border border-slate-200/80 bg-white px-3.5 py-3"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <ProviderLogo mode={item.logoMode} className="h-4 w-4 text-slate-800" />
+          <span className="truncate text-[12.5px] font-semibold text-slate-900">{item.label}</span>
+        </div>
+        <span
+          className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium ${statusMeta.badgeClass}`}
+        >
+          <span className={`h-1.5 w-1.5 rounded-full ${statusMeta.dotClass}`} aria-hidden="true" />
+          {statusMeta.label}
+        </span>
+      </div>
+
+      <div className="mt-2 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[10.5px]">
+        <span
+          className={`rounded-md bg-slate-100 px-1.5 py-0.5 font-medium ${
+            item.countryCode ? "text-slate-700" : "text-slate-500"
+          }`}
+        >
+          {regionLabel}
+        </span>
+        {item.colo && (
+          <span
+            className="rounded-md bg-slate-50 px-1.5 py-0.5 font-mono text-[10px] text-slate-500"
+            title={isZh ? `出口机房 ${item.colo}` : `Edge colo ${item.colo}`}
+          >
+            {item.colo}
+          </span>
+        )}
+        {item.maskedIp && (
+          <span className="font-mono text-[10px] text-slate-400 tabular-nums" title={isZh ? "脱敏出口 IP" : "Masked exit IP"}>
+            {item.maskedIp}
+          </span>
+        )}
+      </div>
+
+      <div className="mt-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 border-t border-slate-100 pt-2 text-[10.5px]">
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+          <span className={`inline-flex items-center gap-1 ${apiMeta.textClass}`} title={apiTooltip}>
+            <span className={`h-1.5 w-1.5 rounded-full ${apiMeta.dotClass}`} aria-hidden="true" />
+            <span>API {apiMeta.label}</span>
+          </span>
+          <span className={`inline-flex items-center gap-1 ${webMeta.textClass}`} title={webTooltip}>
+            <span className={`h-1.5 w-1.5 rounded-full ${webMeta.dotClass}`} aria-hidden="true" />
+            <span>Web {webMeta.label}</span>
+          </span>
+        </div>
+        <span className="shrink-0 font-mono text-[10px] text-slate-400 tabular-nums">
+          {formatLatencyMs(item.latencyMs)}
+        </span>
+      </div>
+
+      {hint && (
+        <div
+          className={`mt-2 flex items-start gap-1.5 rounded-lg border px-2 py-1.5 text-[10.5px] leading-snug ${statusMeta.hintBoxClass}`}
+        >
+          {item.status === "unreachable" ? (
+            <WifiOff className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
+          ) : item.status === "region_blocked" ? (
+            <ShieldAlert className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
+          ) : (
+            <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
+          )}
+          <span className="min-w-0 break-words">{hint}</span>
+        </div>
+      )}
+    </article>
+  );
+}
+
+function ConnectivitySection({
+  now,
+  isZh,
+  t,
+}: {
+  now: number;
+  isZh: boolean;
+  t: (key: I18nKey) => string;
+}) {
+  const { snapshot, loading, refreshing, error, cooldownRemainingMs, unavailable } = useConnectivityStore(true);
+  const busy = loading || refreshing || snapshot?.refreshing === true;
+  const initialLoading = loading && !snapshot;
+  const checkedAgo = formatRelativeAgo(snapshot?.checkedAt ?? null, now, isZh);
+  const cooldownSec = cooldownRemainingMs !== null ? Math.max(1, Math.ceil(cooldownRemainingMs / 1000)) : null;
+
+  return (
+    <section aria-labelledby="quota-connectivity" aria-busy={busy}>
+      <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+          <h2 id="quota-connectivity" className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-slate-900">
+            <Globe className="h-3.5 w-3.5 text-emerald-500" aria-hidden="true" />
+            {t("quotas.connectivity.title")}
+          </h2>
+          {checkedAgo && (
+            <span className="text-[11px] text-slate-400 tabular-nums">
+              {isZh ? `上次检测 ${checkedAgo}` : `Checked ${checkedAgo}`}
+            </span>
+          )}
+        </div>
+        <button
+          type="button"
+          onClick={() => void refreshConnectivity()}
+          disabled={busy || unavailable}
+          aria-label={busy ? t("quotas.connectivity.checking") : t("quotas.connectivity.recheck")}
+          className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-slate-200/90 bg-white px-2.5 text-[11px] font-medium text-slate-600 transition hover:bg-slate-50 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/40 disabled:opacity-50"
+        >
+          <RefreshCw className={`h-3 w-3 ${busy ? "animate-spin" : ""}`} aria-hidden="true" />
+          <span>{busy ? t("quotas.connectivity.checking") : t("quotas.connectivity.recheck")}</span>
+        </button>
+      </div>
+
+      {unavailable ? (
+        <div className="rounded-xl border border-slate-200/80 bg-slate-50/60 px-4 py-3 text-[11.5px] text-slate-500">
+          {t("quotas.connectivity.unavailable")}
+        </div>
+      ) : initialLoading ? (
+        <div role="status" aria-live="polite">
+          <span className="sr-only">{t("quotas.connectivity.loading")}</span>
+          <div className="grid grid-cols-3 gap-2.5 max-md:grid-cols-1">
+            {["openai", "anthropic", "google"].map((key) => (
+              <div
+                key={key}
+                className="animate-pulse rounded-xl border border-slate-200/80 bg-white px-3.5 py-3"
+                aria-hidden="true"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="h-4 w-16 rounded bg-slate-200/80" />
+                  <div className="h-4 w-14 rounded-full bg-slate-100" />
+                </div>
+                <div className="mt-2.5 flex items-center gap-1.5">
+                  <div className="h-4 w-16 rounded bg-slate-100" />
+                  <div className="h-4 w-20 rounded bg-slate-100" />
+                </div>
+                <div className="mt-2.5 flex items-center justify-between border-t border-slate-100 pt-2">
+                  <div className="h-3.5 w-24 rounded bg-slate-100" />
+                  <div className="h-3.5 w-10 rounded bg-slate-100" />
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : error && !snapshot ? (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50/60 px-4 py-3 text-[11.5px] text-amber-900"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" aria-hidden="true" />
+            <div className="min-w-0">
+              <div className="font-medium">{t("quotas.connectivity.loadFailed")}</div>
+              <div className="mt-0.5 text-[10.5px] text-amber-800">
+                {isZh ? "请检查本地服务连接状态后重试。" : "Please check the local server connection and try again."}
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadConnectivity()}
+            disabled={busy}
+            className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg border border-amber-300 bg-white px-2.5 text-[11px] font-medium text-amber-900 transition hover:bg-amber-100/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500/40 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3 w-3 ${busy ? "animate-spin" : ""}`} aria-hidden="true" />
+            {t("quotas.connectivity.retry")}
+          </button>
+        </div>
+      ) : !snapshot || snapshot.providers.length === 0 ? (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200/80 bg-slate-50/60 px-4 py-3 text-[11.5px] text-slate-500">
+          <span>{t("quotas.connectivity.empty")}</span>
+          <button
+            type="button"
+            onClick={() => void refreshConnectivity()}
+            disabled={busy}
+            className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 text-[11px] font-medium text-slate-700 transition hover:bg-slate-50 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3 w-3 ${busy ? "animate-spin" : ""}`} aria-hidden="true" />
+            {t("quotas.connectivity.recheck")}
+          </button>
+        </div>
+      ) : (
+        <div className="flex flex-col gap-2">
+          {error && (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2 text-[11px] text-amber-800"
+            >
+              <span>
+                {isZh
+                  ? "本次重新检测失败，下方保留上次检测结果。"
+                  : "Re-check failed; showing the last completed result."}
+              </span>
+              <button
+                type="button"
+                onClick={() => void refreshConnectivity()}
+                disabled={busy}
+                className="shrink-0 rounded-md border border-amber-300 bg-white px-2 py-0.5 text-[10.5px] font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-50"
+              >
+                {t("quotas.connectivity.retry")}
+              </button>
+            </div>
+          )}
+
+          {!error && cooldownSec !== null && (
+            <div
+              role="status"
+              className="flex items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-slate-50 px-3.5 py-1.5 text-[11px] text-slate-600"
+            >
+              <span>
+                {isZh
+                  ? `刚刚已完成检测，冷却中（约 ${cooldownSec} 秒后可重新检测）。`
+                  : `Checked just now — cooldown active (retry in ~${cooldownSec}s).`}
+              </span>
+              <button
+                type="button"
+                onClick={dismissConnectivityCooldown}
+                className="shrink-0 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium text-slate-500 hover:text-slate-800"
+              >
+                {isZh ? "关闭" : "Dismiss"}
+              </button>
+            </div>
+          )}
+
+          <div className="grid grid-cols-3 gap-2.5 max-md:grid-cols-1">
+            {snapshot.providers.map((item) => (
+              <ConnectivityCard key={item.provider} item={item} isZh={isZh} />
+            ))}
+          </div>
+        </div>
+      )}
+    </section>
+  );
 }
 
 function WindowCard({ item, now, isZh }: { item: QuotaItemView; now: number; isZh: boolean }) {
@@ -447,6 +710,8 @@ export const QuotaMonitorStage = React.memo(function QuotaMonitorStage({ onToggl
 
       <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5 max-md:px-4 max-md:py-4" aria-busy={loading || collecting}>
         <div className="mx-auto flex w-full max-w-[780px] flex-col gap-5">
+          <ConnectivitySection now={now} isZh={isZh} t={t} />
+
           {unavailable ? (
             <div className="rounded-2xl border border-slate-200/80 bg-slate-50/60 px-5 py-6 text-center text-[12px] text-slate-500">
               {t("quotas.unavailable")}
@@ -597,7 +862,7 @@ export const QuotaMonitorStage = React.memo(function QuotaMonitorStage({ onToggl
                     {isZh ? "没有读到 API 余额" : "No API balances reported"}
                   </div>
                 ) : (
-                  <div className="grid grid-cols-3 gap-2.5 max-md:grid-cols-1 max-lg:grid-cols-2">
+                  <div className="grid grid-cols-2 gap-2.5 max-md:grid-cols-1">
                     {grouped.balances.map((item) => (
                       <BalanceCard key={item.key} item={item} now={now} isZh={isZh} />
                     ))}
