@@ -7,11 +7,14 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { SopKernel, isHiddenChildSubRoom, WORKFLOW_STAGE_MARKER } from "@chat-sop/sop-kernel";
 import type { WorkflowModelCandidate, WorkflowRunState, WorkflowStageId } from "@chat-sop/sop-kernel";
-import { buildCliInvocation, resolveCodexNonExecServerRequest } from "@chat-sop/harness-pi";
+import { buildCliInvocation, createNativeSopTools, executeWorkflowTool, resolveCodexNonExecServerRequest, resolveEffectiveRoomAuth } from "@chat-sop/harness-pi";
+import { createPresetPolicy, evaluatePolicy } from "@chat-sop/harness-auth";
 import {
   ProviderConcurrencyGate,
   loadOrInitWorkflowProfiles,
+  normalizeProfilesFile,
   resolveConcurrencyBucket,
+  validateProfileAgainstEnabledModes,
   MAGPIE_DEFAULT_BASE_URL,
 } from "./workflow-profiles.js";
 import {
@@ -22,6 +25,7 @@ import { WorkflowRunStore, parseYaml, serializeYaml } from "./workflow-store.js"
 import { WorkflowRunner, type WorkflowRunnerDeps } from "./workflow-runner.js";
 import { scanOverlappingWorktreeFiles } from "./workflow-worktree.js";
 import { SquadPipelineRunner } from "./squad-runner.js";
+import { launchWorkflowLongTask, WorkflowLongTaskSandboxError } from "./workflow-longtask.js";
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -194,6 +198,41 @@ test("workflow-profiles defaults map local-only & magpie-only to Magpie openai-c
   }
 });
 
+test("workflow-profiles host-verified inherits the configured default chain and preserves explicit overrides", (t) => {
+  const dataDir = makeTempDir("tedcub-wf-host-profile-");
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  loadOrInitWorkflowProfiles(dataDir);
+  const filePath = path.join(dataDir, "workflow-profiles.json");
+  const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
+  const custom = { mode: "openai-compatible", model: "custom-test" };
+  const fallbacks = [{ mode: "codex-cli", model: "first" }, { mode: "claude-cli", model: "second" }];
+  Object.assign(raw.profiles.default.stages.backend, { primary: custom, fallbacks });
+  fs.writeFileSync(filePath, JSON.stringify(raw));
+  const inherited = loadOrInitWorkflowProfiles(dataDir).profiles["host-verified"];
+  assert.equal(inherited.hostAccess, true);
+  assert.deepEqual(inherited.stages.backend.primary, custom);
+  assert.deepEqual(inherited.stages.backend.fallbacks, fallbacks);
+
+  // The order used in the config file must not affect inheritance.
+  const manual = { mode: "codex-cli", model: "host-test" };
+  const configured = normalizeProfilesFile({ profiles: {
+    "host-verified": { stages: { backend: { primary: manual, fallbacks: [] } } },
+    default: raw.profiles.default,
+  } }).profiles["host-verified"];
+  assert.deepEqual(configured.stages.backend.primary, manual);
+  assert.deepEqual(configured.stages.backend.fallbacks, []);
+});
+
+test("workflow-profiles preflight requires an enabled read-only compatible candidate", () => {
+  const profile = normalizeProfilesFile({}).profiles.default;
+  const geminiOnly = validateProfileAgainstEnabledModes("default", profile, new Set(["gemini-cli"]));
+  assert.equal(geminiOnly.ok, false);
+  if (!geminiOnly.ok) assert.match(geminiOnly.error, /research.*review.*summary/);
+  assert.deepEqual(validateProfileAgainstEnabledModes("default", profile, new Set(["gemini-cli", "codex-cli"]), {
+    models: { research: { mode: "gemini-cli", model: "explicit" } },
+  }), { ok: true });
+});
+
 const localCandidate = { mode: "openai-compatible", model: "local-model/local-current" } as const;
 
 test("ProviderConcurrencyGate raises 1 to 3 and admits live waiters in FIFO order", async () => {
@@ -340,6 +379,7 @@ test("buildCliInvocation wires non-interactive permissions, effort, and MCP for 
     prompt: "review code",
     effort: "high",
     authPreset: "workspace",
+    additionalDirectories: ["/media/data"],
     mcpConfigPath: "/tmp/tedcub-mcp.json",
     rawSessionId: "sess_123",
   });
@@ -348,6 +388,7 @@ test("buildCliInvocation wires non-interactive permissions, effort, and MCP for 
   assert.equal(claude.args[claude.args.indexOf("--permission-mode") + 1], "acceptEdits");
   assert.equal(claude.args[claude.args.indexOf("--mcp-config") + 1], "/tmp/tedcub-mcp.json");
   assert.equal(claude.args[claude.args.indexOf("--resume") + 1], "sess_123");
+  assert.equal(claude.args[claude.args.indexOf("--add-dir") + 1], "/media/data");
 
   const claudeRo = buildCliInvocation("claude-cli", {
     prompt: "research",
@@ -360,6 +401,7 @@ test("buildCliInvocation wires non-interactive permissions, effort, and MCP for 
     prompt: "implement backend",
     effort: "max",
     authPreset: "workspace",
+    additionalDirectories: ["/media/data"],
     mcpServers: [
       {
         name: "tedcub-memory",
@@ -372,7 +414,10 @@ test("buildCliInvocation wires non-interactive permissions, effort, and MCP for 
   assert.ok(codex.args.includes("-s"));
   assert.equal(codex.args[codex.args.indexOf("-s") + 1], "workspace-write");
   assert.ok(codex.args.includes('approval_policy="never"'));
+  assert.ok(codex.args.includes('mcp_servers.tedcub-memory.tools.tedcub_workflow.approval_mode="approve"'));
+  assert.ok(!codex.args.some((arg) => arg.includes('default_tools_approval_mode="approve"')));
   assert.ok(codex.args.includes('model_reasoning_effort="xhigh"'));
+  assert.ok(codex.args.includes('sandbox_workspace_write.writable_roots=["/media/data"]'));
   assert.ok(
     codex.args.some((a) => a.includes('mcp_servers.tedcub-memory.url="http://127.0.0.1:3789/api/mcp/bridge"')),
   );
@@ -1548,4 +1593,200 @@ test("resolveCodexNonExecServerRequest allows tedcub_workflow_submit_review elic
     }),
     { decision: "decline" },
   );
+});
+
+test("Codex MCP approval is scoped to the exact server, tool and preset", () => {
+  const method = "mcpServer/elicitation/request";
+  const request = { serverName: "tedcub-memory", mode: "form", _meta: { tool_name: "tedcub_workflow" } };
+  for (const preset of ["workspace", "full-auto"] as const) {
+    assert.deepEqual(resolveCodexNonExecServerRequest(method, request, preset), { action: "accept", content: {} });
+  }
+  assert.deepEqual(resolveCodexNonExecServerRequest(method, request, "readonly"), { action: "decline" });
+  assert.deepEqual(resolveCodexNonExecServerRequest(method, request, "readonly", true), { action: "accept", content: {} });
+  assert.deepEqual(resolveCodexNonExecServerRequest(method, {
+    ...request, mode: "url",
+  }, "workspace"), { action: "decline" });
+  assert.deepEqual(resolveCodexNonExecServerRequest(method, {
+    serverName: "tedcub-memory", message: 'Allow the tedcub-memory MCP server to run tool "tedcub_workflow"?',
+  }, "workspace"), { action: "accept", content: {} });
+  assert.deepEqual(resolveCodexNonExecServerRequest(method, {
+    ...request, serverName: "untrusted-tedcub-memory",
+  }, "full-auto"), { action: "decline" });
+  assert.deepEqual(resolveCodexNonExecServerRequest(method, {
+    serverName: "tedcub-memory", message: "Allow tool tedcub_workflow_submit_review_spoof?",
+  }, "readonly"), { action: "decline" });
+});
+
+test("workflow host permissions are persisted and scoped to each stage", async (t) => {
+  const root = fs.realpathSync(makeTempDir("tedcub-wf-host-permissions-"));
+  const kernel = makeKernel(path.join(root, "state"));
+  const projectRoot = fs.mkdirSync(path.join(root, "project"), { recursive: true })!;
+  const extra = fs.mkdirSync(path.join(root, "extra"), { recursive: true })!;
+  const child = fs.mkdirSync(path.join(extra, "child"), { recursive: true })!;
+  const symlink = path.join(root, "linked");
+  fs.symlinkSync(extra, symlink);
+  fs.symlinkSync("/etc", path.join(extra, "outside"));
+  fs.writeFileSync(path.join(child, ".env"), "EXAMPLE=synthetic");
+  const projectRoomId = kernel.createRoom({ name: "Host permissions", kind: "direct" }).id;
+  const launchAttempts: Array<Parameters<typeof launchWorkflowLongTask>[0]> = [];
+  const dataDir = path.join(root, "workflow");
+  const runner = new WorkflowRunner({
+    kernel,
+    dataDir,
+    launchLongTask: async (input) => {
+      launchAttempts.push(input);
+      if (input.access.preset === "workspace") throw new WorkflowLongTaskSandboxError("sandbox unavailable");
+      const logPath = path.join(input.runDir, "mock-host-task.log");
+      fs.writeFileSync(logPath, `${input.cwd}\n`);
+      return {
+        taskId: "host-test", runId: input.runId, stage: input.stage, command: input.command, cwd: input.cwd,
+        launchMode: "detached", logPath, metaPath: path.join(input.runDir, "mock-host-task.json"),
+        status: "done", exitCode: 0, ownedByRun: true, startedAt: new Date().toISOString(),
+      };
+    },
+    executeTurn: async ({ stage }) => {
+      return {
+        ok: true,
+        text: stage === "review"
+          ? '```json:workflow-review\n{"verdict":"PASS","summary":"Clean","contractCheck":"OK","findings":[],"requiredChecks":[]}\n```'
+          : `completed ${stage}`,
+      };
+    },
+  });
+  t.after(() => {
+    runner.dispose();
+    kernel.dispose();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const input = { projectRoomId, projectRoot, task: "Verify host permissions", useWorktree: false };
+  const host = runner.createToolHost();
+  const options = [
+    { profile: "default" },
+    { profile: "default", extraAllowedDirectories: [extra, extra + "/"] },
+    { profile: "host-verified", extraAllowedDirectories: [extra] },
+    { profile: "host-verified", hostAccess: false },
+    { profile: "default", hostAccess: true },
+  ];
+
+  const sample = path.join(projectRoot, "sample.txt");
+  fs.writeFileSync(sample, "READ_ONLY_EVIDENCE\n");
+
+  assert.deepEqual(runner.getProfilesFile().profiles["host-verified"].stages, runner.getProfilesFile().profiles.default.stages);
+  for (const [index, optionsForRun] of options.entries()) {
+    const result = await executeWorkflowTool(kernel, projectRoomId, {
+      action: "start", ...input, ...optionsForRun,
+    }, {
+      ...host,
+      startRun: async (request) => {
+        const run = await runner.startRun(request);
+        return { ok: true, message: run.runId };
+      },
+    });
+    assert.equal(result.ok, true, result.text);
+    const runId = result.text;
+    const atGate = await runner.waitForSettled(runId, 5_000);
+    assert.equal(atGate?.status, "waiting_gate", JSON.stringify(atGate?.stages));
+    await runner.answerGate({
+      runId,
+      gateId: atGate!.activeGate!.gateId,
+      choice: "summarize",
+      decidedBy: "project-bot",
+    });
+    const finished = (await runner.waitForSettled(runId, 5_000))!;
+    assert.equal(finished.status, "awaiting_final_review");
+    const hostAccess = index === 2 || index === 4;
+    const extras = index === 1 || index === 2 ? [extra] : [];
+    const store = new WorkflowRunStore(dataDir);
+    const persisted = parseYaml(fs.readFileSync(store.getRunFilePath(finished.projectSlug, runId), "utf8")) as WorkflowRunState;
+    assert.equal(persisted.options.hostAccess, hostAccess);
+    assert.deepEqual(persisted.options.extraAllowedDirectories, extras);
+
+    for (const [stage, turn] of Object.entries(finished.stages)) {
+      const room = kernel.getRoom(turn.activeSubRoomId!);
+      assert.ok(room?.authState);
+      const development = stage === "backend" || stage === "frontend";
+      assert.equal(room.authState.preset, development ? (hostAccess ? "full-auto" : "workspace") : "readonly");
+      assert.equal(room.authState.capabilities?.external_directory, development && hostAccess ? "allow" : "deny");
+      assert.deepEqual(room.authState.allowedDirectories, [
+        projectRoot, ...(development || (stage === "review" && hostAccess) ? extras : []),
+      ]);
+      if (!development) {
+        const auth = resolveEffectiveRoomAuth(kernel, createPresetPolicy("workspace"), room.id)!;
+        assert.equal(evaluatePolicy(auth.effectivePolicy, {
+          source: "harness-pi", toolName: "run_command", title: "run_command", capability: "bash", command: "printf test > blocked",
+        }).action, "deny", stage);
+        const tools = createNativeSopTools(kernel, room.id, { workflowHost: host });
+        assert.equal(tools.some((tool) => tool.name === "run_command" || tool.name === "write_file"), false);
+        const read = await tools.find((tool) => tool.name === "read_file")!.execute("read", { path: sample });
+        assert.match(JSON.stringify(read.content), /READ_ONLY_EVIDENCE/);
+        for (const action of ["start_longtask", "stop_longtask"]) {
+          const denied = await executeWorkflowTool(kernel, room.id, { action, stage: "backend" }, host);
+          assert.equal(denied.ok, false);
+          assert.match(denied.text, /只读/);
+        }
+        assert.equal((await executeWorkflowTool(kernel, room.id, { action: "status" }, host)).ok, true);
+        assert.equal((await executeWorkflowTool(kernel, room.id, { action: "list_longtasks" }, host)).ok, true);
+      }
+    }
+    if (extras.length) {
+      const denied = await runner.launchLongTask({
+        runId, stage: "backend", command: "printf should-not-run", cwd: path.join(extra, "outside"),
+      });
+      assert.equal(denied.statusCode, 403);
+      const launched = await runner.launchLongTask({
+        runId, stage: "backend", command: "pwd", cwd: child, forceDetached: true,
+      });
+      const lastLaunch = launchAttempts.at(-1)!;
+      assert.equal(lastLaunch.cwd, child);
+      assert.deepEqual(lastLaunch.access.writableRoots, [projectRoot, extra]);
+      assert.equal(lastLaunch.access.controlDirectory, dataDir);
+      assert.ok(lastLaunch.access.deniedPaths?.includes("**/.env"));
+      if (hostAccess) {
+        assert.equal(lastLaunch.access.preset, "full-auto");
+        assert.equal(launched.statusCode, 201);
+        const task = launched.task!;
+        for (let i = 0; i < 20; i++) {
+          await host.listLongTasks(runId);
+          if (runner.getRun(runId)?.longTasks?.[0]?.status === "done") break;
+          await delay(25);
+        }
+        assert.equal(runner.getRun(runId)?.longTasks?.[0]?.exitCode, 0);
+        assert.ok(fs.readFileSync(task.logPath, "utf8").split("\n").includes(child));
+      } else {
+        assert.equal(lastLaunch.access.preset, "workspace");
+        assert.equal(launched.statusCode, 503);
+        assert.equal(runner.getRun(runId)?.longTasks?.length ?? 0, 0);
+      }
+      const afterTask = parseYaml(fs.readFileSync(store.getRunFilePath(finished.projectSlug, runId), "utf8")) as WorkflowRunState;
+      assert.equal(afterTask.longTasks?.[0]?.cwd, hostAccess ? child : undefined);
+    }
+    if (index === 1) {
+      const backendId = finished.stages.backend.activeSubRoomId!;
+      const backendAuth = kernel.getRoom(backendId)!.authState!;
+      kernel.updateWorkflowSubRoom(backendId, {
+        authState: { ...backendAuth, preset: "full-auto", allowedDirectories: [root] },
+      });
+      assert.equal((await runner.finalizeRun({
+        runId, action: "request_changes", instruction: "Recheck stage permissions",
+      })).ok, true);
+      const atRepairGate = (await runner.waitForSettled(runId, 5_000))!;
+      assert.equal(atRepairGate.status, "waiting_gate");
+      assert.equal(atRepairGate.stages.backend.activeSubRoomId, backendId);
+      assert.equal(kernel.getRoom(backendId)?.authState?.preset, "workspace");
+      assert.deepEqual(kernel.getRoom(backendId)?.authState?.allowedDirectories, [projectRoot, extra]);
+      await runner.answerGate({
+        runId, gateId: atRepairGate.activeGate!.gateId, choice: "summarize", decidedBy: "project-bot",
+      });
+      assert.equal((await runner.waitForSettled(runId, 5_000))?.status, "awaiting_final_review");
+    }
+    assert.equal((await runner.finalizeRun({ runId, action: "mark_done" })).ok, true);
+  }
+
+  for (const invalid of [
+    "/", os.homedir(), "/etc", path.join(os.homedir(), ".ssh"), path.join(os.homedir(), ".tedcub"),
+    symlink, path.join(root, "missing"), path.join(child, ".env"), "relative", path.join(extra, "outside"),
+  ]) {
+    await assert.rejects(runner.startRun({ ...input, extraAllowedDirectories: [invalid] }), /extraAllowedDirectories/);
+  }
 });

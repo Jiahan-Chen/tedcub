@@ -319,6 +319,7 @@ npm run package:windows:zip
 ## 相关生态、贡献者与开源协议
 
 - **联合技术报告（v3.1）**：[《当程序性长期记忆遇上有界上下文经济学：`SOP.md` 与 `Tedcub` 的双向协同设计》](./paper/SOP_Tedcub_Technical_Report_CN.md)（[English](./paper/SOP_Tedcub_Technical_Report_EN.md) · [网页学术版](https://hooosberg.com/sop/report/?utm_source=tedcub&utm_medium=readme) · [Zenodo DOI: `10.5281/zenodo.25184179`](https://doi.org/10.5281/zenodo.25184179) · [可复现基准脚本 (`paper/`)](./paper)）
+- **工作流开发阶段**：[宿主机验证与目录权限](docs/workflow-host-execution.md)
 - **底层协议与配套执行端**：[**SOP.md**](https://github.com/hooosberg/SOP.md)（工作流契约、`trails.log` 避坑路由与断点续跑规范） · [**AgentLimb**](https://agentlimb.com/?utm_source=tedcub&utm_medium=readme)（MIT 开源浏览器 MCP 插件） · [**Tedcub 中文官网**](https://tedcub.hooosberg.com/zh?utm_source=tedcub&utm_medium=readme) · [**AI 自动化实战课（¥549 合集）**](https://hooosberg.com/courses/?utm_source=tedcub&utm_medium=readme)
 - **同作者生态桌面工具**：
   <table>

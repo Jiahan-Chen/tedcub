@@ -4,9 +4,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ExecutionStep, RoomAuthPreset, StepTokenUsage, ThinkingEffort } from "@chat-sop/sop-kernel";
-import type { ExternalCliPluginId } from "@chat-sop/provider-plugins";
+import { isExternalCliMode, type ExternalCliPluginId } from "@chat-sop/provider-plugins";
 import { runClaudeAgentSdkTurn } from "./claude-agent-sdk-client.js";
-import { codexWireEffort, listCodexAppServerModels, runCodexAppServerTurn } from "./codex-app-server-client.js";
+import { codexTedcubMcpApprovalTools, codexWireEffort, listCodexAppServerModels, runCodexAppServerTurn, TEDCUB_CODEX_MCP_SERVER } from "./codex-app-server-client.js";
 import {
   resolveTurnTimeouts,
   type AcpMcpServerConfig,
@@ -24,6 +24,12 @@ import {
 } from "./process-guard.js";
 
 export type GenericExternalCliProvider = Exclude<ExternalCliPluginId, "gemini-cli">;
+
+export function getReadOnlyWorkflowCliError(mode: string): string | undefined {
+  if (isExternalCliMode(mode) && mode !== "codex-cli" && mode !== "claude-cli") {
+    return `Permission denied: ${mode} cannot enforce the read-only workflow tool boundary.`;
+  }
+}
 
 export interface DetectedCliRuntime {
   id: ExternalCliPluginId | "ninerouter" | "zengate" | "ollama";
@@ -416,6 +422,8 @@ export interface CliInvocationOptions {
   effort?: ThinkingEffort;
   supportsMaxEffort?: boolean;
   authPreset?: RoomAuthPreset;
+  additionalDirectories?: string[];
+  readOnlyWorkflow?: boolean;
   mcpConfigPath?: string;
   mcpServers?: AcpMcpServerConfig[];
 }
@@ -483,10 +491,14 @@ export function buildCliInvocation(
     }
     if (opts.authPreset === "readonly") {
       args.push("--permission-mode", "plan");
+      if (opts.readOnlyWorkflow) args.push("--tools", "Read,Glob,Grep");
     } else if (opts.authPreset === "workspace") {
       args.push("--permission-mode", "acceptEdits");
     } else if (opts.authPreset === "full-auto") {
       args.push("--permission-mode", "bypassPermissions");
+    }
+    if (opts.authPreset === "workspace") {
+      for (const directory of opts.additionalDirectories || []) args.push("--add-dir", directory);
     }
     if (opts.mcpConfigPath) {
       args.push("--mcp-config", opts.mcpConfigPath);
@@ -513,11 +525,15 @@ export function buildCliInvocation(
       } else {
         args.push("-s", "read-only");
       }
+      if (opts.readOnlyWorkflow) args.push("-c", 'approval_policy="never"');
     } else if (opts.authPreset === "workspace") {
       if (isResume) {
         args.push("-c", 'sandbox_mode="workspace-write"', "-c", 'approval_policy="never"');
       } else {
         args.push("-s", "workspace-write", "-c", 'approval_policy="never"');
+      }
+      if (opts.additionalDirectories?.length) {
+        args.push("-c", `sandbox_workspace_write.writable_roots=${JSON.stringify(opts.additionalDirectories)}`);
       }
     } else if (opts.authPreset === "full-auto") {
       args.push("--dangerously-bypass-approvals-and-sandbox");
@@ -526,6 +542,12 @@ export function buildCliInvocation(
       if (srv.type === "http") {
         const key = sanitizeTomlKey(srv.name);
         args.push("-c", `mcp_servers.${key}.url=${formatTomlString(srv.url)}`);
+        if (srv.name === TEDCUB_CODEX_MCP_SERVER) {
+          args.push("-c", `mcp_servers.${key}.default_tools_approval_mode="prompt"`);
+          for (const name of codexTedcubMcpApprovalTools(opts.authPreset, opts.readOnlyWorkflow)) {
+            args.push("-c", `mcp_servers.${key}.tools.${name}.approval_mode="approve"`);
+          }
+        }
         if (srv.headers && srv.headers.length > 0) {
           const pairs = srv.headers
             .filter((h) => h.name && h.value)
@@ -575,6 +597,9 @@ export async function runExternalCliTurn(
   provider: GenericExternalCliProvider,
   opts: AgyCliRunOptions,
 ): Promise<AgyCliRunResult> {
+  const accessError = opts.readOnlyWorkflow ? getReadOnlyWorkflowCliError(provider) : undefined;
+  if (accessError) throw new Error(accessError);
+
   const startedAt = Date.now();
   const isZh = opts.locale !== "en";
   const binary = resolveExternalCliBinary(provider);
@@ -660,6 +685,8 @@ export async function runExternalCliTurn(
     effort: opts.effort,
     supportsMaxEffort: opts.supportsMaxEffort,
     authPreset: opts.authPreset,
+    additionalDirectories: opts.additionalDirectories,
+    readOnlyWorkflow: opts.readOnlyWorkflow,
     mcpConfigPath: tempMcpConfigPath,
     mcpServers: opts.mcpServers,
   });

@@ -44,12 +44,14 @@ import {
   type ToolCapability,
 } from "@chat-sop/harness-auth";
 import {
+  isReadOnlyWorkflowRoom,
   persistRoomAuthGrant,
   resolveEffectiveRoomAuth,
   updateRoomAuthState,
   type EffectiveRoomAuthSnapshot,
   type RoomAuthPatchInput,
 } from "./room-auth.js";
+import { signTedcubMcpCaller } from "./mcp-bridge.js";
 import {
   createDefaultProviderRegistry,
   type ProviderModuleConfig,
@@ -85,6 +87,7 @@ import {
 } from "./gemini-cli.js";
 import {
   detectInstalledExternalClis,
+  getReadOnlyWorkflowCliError,
   probeExternalCliHealth,
   resolveExternalCliBinary,
   runExternalCliTurn,
@@ -2530,7 +2533,7 @@ export class ChatSopEngine {
       if (this.localMcpEndpoint.authToken) {
         headers.push({
           name: "Authorization",
-          value: `Bearer ${this.localMcpEndpoint.authToken}`,
+          value: `Bearer ${signTedcubMcpCaller(this.localMcpEndpoint.authToken, roomId, personaId)}`,
         });
       }
       servers.push({
@@ -2540,7 +2543,7 @@ export class ChatSopEngine {
         headers,
       });
     }
-    if (this.coreCapabilities) {
+    if (this.coreCapabilities && !isReadOnlyWorkflowRoom(this.kernel.getRoom(roomId))) {
       servers.push(...this.coreCapabilities.getAcpMcpServers());
     }
     return servers;
@@ -4038,6 +4041,9 @@ export class ChatSopEngine {
       // Branch A: External CLI Engine (Antigravity `agy`, Claude Code `claude`, Codex `codex`, OpenCode `opencode`)
       // with 1:1 Segment <-> CLI Session rollover sync & cross-module amnesia guard
       const cliProviderMode = turnLlmConfig.mode;
+      const readOnlyWorkflow = isReadOnlyWorkflowRoom(context.room);
+      const accessError = readOnlyWorkflow ? getReadOnlyWorkflowCliError(cliProviderMode) : undefined;
+      if (accessError) throw new Error(accessError);
       const activeSeg = this.kernel.getActiveSegmentMeta(roomId);
       const sessionMatchesProvider = Boolean(
         activeSeg.cliSessionId &&
@@ -4434,6 +4440,15 @@ export class ChatSopEngine {
         (options?.cwdOverride && options.cwdOverride.trim()) ||
         this.kernel.resolveDefaultWorkDir(roomId, userText);
       const acpMcpServers = this.buildAcpMcpServers(roomId, context.persona.id);
+      const workflowStage = context.room.subRoomOrigin === "workflow"
+        ? context.room.workflowMeta?.stage
+        : undefined;
+      const authPreset = readOnlyWorkflow
+        ? "readonly"
+        : context.room.authState?.preset;
+      const additionalDirectories = workflowStage && authPreset === "workspace"
+        ? context.room.authState?.allowedDirectories?.filter((dir) => dir !== resolvedTurnCwd)
+        : undefined;
       // Same emergency line as the between-turn segmenter, now enforced inside long agentic turns too.
       const ctxCfgForCli = this.kernel.getContextConfig();
       const resolvedCliSoftLimit = resolveEffectiveSoftTokenLimit({
@@ -4472,7 +4487,7 @@ export class ChatSopEngine {
                 cwd: resolvedTurnCwd,
                 mcpServers: acpMcpServers,
                 effort: splitAgyModel(agyModel).effort,
-                authPreset: context.room.authState?.preset,
+                authPreset,
                 locale: turnLocale,
                 signal: turnSignal,
                 midTurnRolloverTokens: effectiveMidTurnLimit,
@@ -4487,7 +4502,9 @@ export class ChatSopEngine {
                 cwd: resolvedTurnCwd,
                 mcpServers: acpMcpServers,
                 effort: turnLlmConfig.effort,
-                authPreset: context.room.authState?.preset,
+                authPreset,
+                additionalDirectories,
+                readOnlyWorkflow,
                 locale: turnLocale,
                 signal: turnSignal,
                 midTurnRolloverTokens: effectiveMidTurnLimit,

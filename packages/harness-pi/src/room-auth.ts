@@ -69,6 +69,12 @@ function uniqueNormalizedDirs(dirs: string[]): string[] {
   return out;
 }
 
+export function isReadOnlyWorkflowRoom(room?: Pick<VirtualRoom, "subRoomOrigin" | "workflowMeta" | "authState"> | null): boolean {
+  if (room?.subRoomOrigin !== "workflow") return false;
+  const stage = room.workflowMeta?.stage;
+  return (stage !== "backend" && stage !== "frontend") || room.authState?.preset === "readonly";
+}
+
 export function resolveEffectiveRoomAuth(
   kernel: SopKernel,
   defaultPolicy: HarnessAuthPolicy,
@@ -82,7 +88,8 @@ export function resolveEffectiveRoomAuth(
     !room.authState && parentGroup?.authState ? parentGroup.id : undefined;
   const rawState = room.authState ?? parentGroup?.authState;
 
-  const preset: RoomAuthPreset = rawState?.preset || defaultPolicy.preset;
+  const readOnlyWorkflow = isReadOnlyWorkflowRoom(room);
+  const preset: RoomAuthPreset = readOnlyWorkflow ? "readonly" : rawState?.preset || defaultPolicy.preset;
   const autoBindFocusDir = rawState?.autoBindFocusDir !== false;
   const explicitDirs = Array.isArray(rawState?.allowedDirectories)
     ? rawState.allowedDirectories
@@ -106,6 +113,12 @@ export function resolveEffectiveRoomAuth(
         mergedCapabilities[cap as ToolCapability] = act;
       }
     }
+  }
+  if (readOnlyWorkflow) {
+    mergedCapabilities.bash = "deny";
+    mergedCapabilities.edit = "deny";
+    mergedCapabilities.external_directory = "deny";
+    mergedCapabilities.orchestrate = "deny";
   }
 
   const effectivePolicy: HarnessAuthPolicy = {

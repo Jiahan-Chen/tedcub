@@ -16,6 +16,9 @@ export interface WorkflowStartToolRequest {
   constraints?: string;
   proposalId?: string;
   profile?: string;
+  hostAccess?: boolean;
+  extraAllowedDirectories?: string[];
+  reviewLoopbackUrls?: string[];
   useWorktree?: boolean;
   baseRef?: string;
   maxRounds?: number;
@@ -44,8 +47,13 @@ export interface WorkflowToolHost {
     reason?: string;
   }): Promise<{ ok: boolean; statusCode?: number; message: string }>;
   stopRun(runId: string, reason?: string): Promise<{ ok: boolean; message: string }>;
+  probeLoopback(req: {
+    callerRoomId: string | undefined;
+    args: Record<string, unknown>;
+  }): Promise<{ ok: boolean; statusCode: number; message: string }>;
   startLongTask(req: {
     runId: string;
+    callerRoomId: string;
     stage: WorkflowStageId;
     command: string;
     args?: string[];
@@ -55,6 +63,7 @@ export interface WorkflowToolHost {
   listLongTasks(runId: string): Promise<{ ok: boolean; statusCode?: number; summary: string; tasks?: unknown[] }>;
   stopLongTask(req: {
     runId: string;
+    callerRoomId: string;
     taskId: string;
   }): Promise<{ ok: boolean; statusCode?: number; message: string }>;
   submitReview(req: {
@@ -66,7 +75,7 @@ export interface WorkflowToolHost {
 export const TEDCUB_WORKFLOW_TOOL: McpToolDefinition = {
   name: "tedcub_workflow",
   description:
-    "管理 Tedcub 原生 5 阶段研发工作流（调研 -> 前后端并行 worktree -> 独立审阅 ⇄ 返修 -> 提交前总审）。项目母房支持 action=start/status/list/answer_gate/stop 以及 start_longtask/list_longtasks/stop_longtask；阶段子房支持 start_longtask/list_longtasks/stop_longtask/status（预计超过 2 分钟的构建、测试或压测任务优先用 start_longtask 走 systemd --user 隔离并登记进 run 账本）。",
+    "管理 Tedcub 原生 5 阶段研发工作流（调研 -> 前后端并行 worktree -> 独立审阅 ⇄ 返修 -> 提交前总审）。项目母房可启动、查询和管理工作流。开发子房可查询状态和管理本阶段长任务。只读子房可查询状态和长任务列表。启用 hostAccess 的活动审阅子房还可调用 probe_loopback 发起只读 HTTP GET。默认 workspace，可显式启用 hostAccess 或选用 host-verified。额外目录须为经校验的绝对路径。开发子房预计超过 2 分钟的构建、测试或压测可用 start_longtask。",
   inputSchema: {
     type: "object",
     properties: {
@@ -81,6 +90,7 @@ export const TEDCUB_WORKFLOW_TOOL: McpToolDefinition = {
           "start_longtask",
           "list_longtasks",
           "stop_longtask",
+          "probe_loopback",
         ],
         description: "操作类型",
       },
@@ -88,6 +98,15 @@ export const TEDCUB_WORKFLOW_TOOL: McpToolDefinition = {
         type: "string",
         description:
           "工作流 runId（status / answer_gate / stop / start_longtask / list_longtasks / stop_longtask 必填；在阶段子房调用时可省略，默认取当前 runId）",
+      },
+      url: {
+        type: "string",
+        description: "probe_loopback 的 HTTP 回环目标。配置了启动清单时可省略，以核验全部目标。无清单时必须传入。",
+      },
+      method: {
+        type: "string",
+        enum: ["GET"],
+        description: "probe_loopback 的请求方法，默认为 GET。",
       },
       stage: {
         type: "string",
@@ -105,7 +124,7 @@ export const TEDCUB_WORKFLOW_TOOL: McpToolDefinition = {
       },
       cwd: {
         type: "string",
-        description: "受管长任务工作目录（start_longtask 可选，必须落在当前 run 的 worktreePath 或 projectRoot 内）",
+        description: "受管长任务工作目录（start_longtask 可选，必须落在本阶段工作树或工作区，或者已授权的附加目录内）",
       },
       label: {
         type: "string",
@@ -121,7 +140,22 @@ export const TEDCUB_WORKFLOW_TOOL: McpToolDefinition = {
       proposalId: { type: "string", description: "关联提案 ID（start 可选）" },
       profile: {
         type: "string",
-        description: "阶段模板名：default / local-only / magpie-only（start 可选）",
+        description: "阶段模板名：default / host-verified / local-only / magpie-only（start 可选）",
+      },
+      hostAccess: {
+        type: "boolean",
+        description: "显式启用宿主机真机验证，仅提升开发阶段权限。显式 false 可覆盖模板默认值。",
+      },
+      extraAllowedDirectories: {
+        type: "array",
+        items: { type: "string" },
+        description: "附加的真实绝对目录。拒绝符号链接、系统关键目录和凭据配置目录。",
+      },
+      reviewLoopbackUrls: {
+        type: "array",
+        items: { type: "string" },
+        maxItems: 8,
+        description: "start 可选。启用 hostAccess 时为审阅指定最多 8 个只读 HTTP 回环目标。",
       },
       useWorktree: { type: "boolean", description: "是否默认启用独立 git worktree 隔离（默认 true）" },
       baseRef: { type: "string", description: "worktree 起点 Git 引用（默认 HEAD）" },
@@ -221,20 +255,20 @@ export const TEDCUB_WORKFLOW_SUBMIT_REVIEW_TOOL: McpToolDefinition = {
 };
 
 const VALID_STAGES = new Set<WorkflowStageId>(["research", "backend", "frontend", "review", "summary"]);
-const STAGE_ROOM_ALLOWED_ACTIONS = new Set([
-  "status",
-  "start_longtask",
-  "list_longtasks",
-  "stop_longtask",
-]);
+const READONLY_STAGE_ACTIONS = new Set(["status", "list_longtasks"]);
+const STAGE_ROOM_ALLOWED_ACTIONS = new Set([...READONLY_STAGE_ACTIONS, "start_longtask", "stop_longtask"]);
 
 export async function executeWorkflowTool(
   kernel: SopKernel,
   roomId: string | undefined,
   args: Record<string, unknown>,
   host: WorkflowToolHost,
-): Promise<{ ok: boolean; text: string }> {
+): Promise<{ ok: boolean; text: string; statusCode?: number }> {
   const action = String(args.action || "").trim();
+  if (action === "probe_loopback") {
+    const res = await host.probeLoopback({ callerRoomId: roomId, args });
+    return { ok: res.ok, statusCode: res.statusCode, text: res.ok ? res.message : `${res.statusCode} ${res.message}` };
+  }
   const callerRoom = roomId ? kernel.getRoom(roomId) : null;
   const isStageSubRoom = callerRoom?.subRoomOrigin === "workflow";
   const stageMeta = isStageSubRoom ? callerRoom?.workflowMeta : undefined;
@@ -244,6 +278,12 @@ export async function executeWorkflowTool(
       : roomId || "";
 
   if (isStageSubRoom) {
+    if (!stageMeta?.runId) return { ok: false, text: "工作流阶段子房缺少所属 run 信息。" };
+    const canManageLongTasks = (stageMeta.stage === "backend" || stageMeta.stage === "frontend") &&
+      callerRoom?.authState?.preset !== "readonly";
+    if (!canManageLongTasks && !READONLY_STAGE_ACTIONS.has(action)) {
+      return { ok: false, text: `只读工作流阶段子房仅允许调用 status / list_longtasks（禁止执行 ${action || "(空)"}）。` };
+    }
     if (!STAGE_ROOM_ALLOWED_ACTIONS.has(action)) {
       return {
         ok: false,
@@ -251,7 +291,7 @@ export async function executeWorkflowTool(
       };
     }
     const requestedRunId = String(args.runId || "").trim();
-    if (requestedRunId && stageMeta?.runId && requestedRunId !== stageMeta.runId) {
+    if (requestedRunId && requestedRunId !== stageMeta.runId) {
       return {
         ok: false,
         text: `阶段子房仅允许操作所属 run（${stageMeta.runId}），拒绝跨 run 访问 ${requestedRunId}。`,
@@ -273,6 +313,7 @@ export async function executeWorkflowTool(
   }
 
   if (action === "start_longtask") {
+    if (!callerRoom) return { ok: false, text: "启动受管长任务需要有效的调用房间。" };
     if (!effectiveRunId) return { ok: false, text: "start_longtask 必须提供 runId。" };
     const rawStage = String(args.stage || stageMeta?.stage || "").trim() as WorkflowStageId;
     if (!VALID_STAGES.has(rawStage)) {
@@ -280,6 +321,9 @@ export async function executeWorkflowTool(
         ok: false,
         text: "start_longtask 必须提供有效 stage（research / backend / frontend / review / summary）。",
       };
+    }
+    if (stageMeta && rawStage !== stageMeta.stage) {
+      return { ok: false, text: "阶段子房仅允许在所属阶段启动长任务。" };
     }
     const command = String(args.command || "").trim();
     if (!command) {
@@ -290,6 +334,7 @@ export async function executeWorkflowTool(
       : undefined;
     const res = await host.startLongTask({
       runId: effectiveRunId,
+      callerRoomId: callerRoom.id,
       stage: rawStage,
       command,
       args: cmdArgs,
@@ -306,10 +351,11 @@ export async function executeWorkflowTool(
   }
 
   if (action === "stop_longtask") {
+    if (!callerRoom) return { ok: false, text: "停止受管长任务需要有效的调用房间。" };
     if (!effectiveRunId) return { ok: false, text: "stop_longtask 必须提供 runId。" };
     const taskId = String(args.taskId || "").trim();
     if (!taskId) return { ok: false, text: "stop_longtask 必须提供 taskId。" };
-    const res = await host.stopLongTask({ runId: effectiveRunId, taskId });
+    const res = await host.stopLongTask({ runId: effectiveRunId, taskId, callerRoomId: callerRoom.id });
     return { ok: res.ok, text: res.message };
   }
 
@@ -322,6 +368,20 @@ export async function executeWorkflowTool(
     if (!projectRoot || !task) {
       return { ok: false, text: "启动工作流必须提供 projectRoot 与 task。" };
     }
+    const { hostAccess, extraAllowedDirectories, reviewLoopbackUrls } = args;
+    if (hostAccess !== undefined && typeof hostAccess !== "boolean") {
+      return { ok: false, text: "hostAccess 必须为布尔值。" };
+    }
+    if (extraAllowedDirectories !== undefined && (
+      !Array.isArray(extraAllowedDirectories) || extraAllowedDirectories.some((value) => typeof value !== "string")
+    )) {
+      return { ok: false, text: "extraAllowedDirectories 必须为目录字符串数组。" };
+    }
+    if (reviewLoopbackUrls !== undefined && (
+      !Array.isArray(reviewLoopbackUrls) || reviewLoopbackUrls.some((value) => typeof value !== "string")
+    )) {
+      return { ok: false, text: "reviewLoopbackUrls 必须为 URL 字符串数组。" };
+    }
     const res = await host.startRun({
       projectRoomId,
       projectRoot,
@@ -329,6 +389,9 @@ export async function executeWorkflowTool(
       constraints: typeof args.constraints === "string" ? args.constraints : undefined,
       proposalId: typeof args.proposalId === "string" ? args.proposalId : undefined,
       profile: typeof args.profile === "string" ? args.profile : undefined,
+      hostAccess,
+      extraAllowedDirectories,
+      reviewLoopbackUrls,
       useWorktree: typeof args.useWorktree === "boolean" ? args.useWorktree : undefined,
       baseRef: typeof args.baseRef === "string" ? args.baseRef : undefined,
       maxRounds: typeof args.maxRounds === "number" ? args.maxRounds : undefined,

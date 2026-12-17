@@ -1,3 +1,5 @@
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { isReadOnlyWorkflowRoom } from "./room-auth.js";
 import {
   executeWorkflowSubmitReviewTool,
   executeWorkflowTool,
@@ -983,6 +985,21 @@ export interface TedcubToolSurfaceContext {
  * or model API through the in-process runtime) can ask the Tedcub host to do. Channels are just
  * transports over this list; they must never hand-maintain their own copies.
  */
+const READONLY_WORKFLOW_TOOLS = new Set([
+  "tedcub_query_chat_dataset", "tedcub_search_chat_history", "tedcub_get_hot_context",
+  "tedcub_workflow", "tedcub_workflow_submit_review",
+]);
+
+export function signTedcubMcpCaller(secret: string, roomId: string, personaId?: string): string {
+  return createHmac("sha256", secret).update(JSON.stringify([roomId, personaId ?? ""])).digest("hex");
+}
+
+export function verifyTedcubMcpCaller(secret: string, bearer: string, roomId: string, personaId?: string): boolean {
+  const expected = Buffer.from(`Bearer ${signTedcubMcpCaller(secret, roomId, personaId)}`);
+  const actual = Buffer.from(bearer);
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
 export function listTedcubToolSurface(
   kernel: SopKernel,
   context?: TedcubToolSurfaceContext,
@@ -1037,7 +1054,10 @@ export function listTedcubToolSurface(
     personaId: context?.defaultPersonaId,
     runtimeHost: context?.runtimeHost ?? null,
   }).map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema }));
-  return [...withManager, ...hostTools];
+  const tools = [...withManager, ...hostTools];
+  return isReadOnlyWorkflowRoom(callerRoom)
+    ? tools.filter((tool) => READONLY_WORKFLOW_TOOLS.has(tool.name))
+    : tools;
 }
 
 /** Executes one Tedcub tool through the same code path every channel uses. */
@@ -1102,6 +1122,10 @@ export async function handleTedcubMcpRequestAsync(
       arguments?: Record<string, unknown>;
     };
     const toolName = String(params.name || "").trim();
+    const callerRoom = context?.defaultRoomId ? kernel.getRoom(context.defaultRoomId) : null;
+    if (isReadOnlyWorkflowRoom(callerRoom) && !READONLY_WORKFLOW_TOOLS.has(toolName)) {
+      return jsonRpcResult(req.id, toolErr("只读工作流阶段无权调用此工具。"));
+    }
     const hostRes = await executeHostTool(
       toolName,
       hostCtx,

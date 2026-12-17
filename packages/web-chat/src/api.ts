@@ -2785,6 +2785,9 @@ export const api = {
     skills?: Record<string, string[] | { available?: string[]; required?: string[] }>;
     skipFrontend?: boolean;
     skipBackend?: boolean;
+    hostAccess?: boolean;
+    extraAllowedDirectories?: string[];
+    reviewLoopbackUrls?: string[];
   }) =>
     jsonFetch<{ run: WorkflowRunState; rooms?: VirtualRoom[] }>("/api/workflows/runs", {
       method: "POST",

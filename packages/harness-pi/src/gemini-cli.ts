@@ -93,6 +93,8 @@ export interface AgyCliRunOptions {
   supportsMaxEffort?: boolean;
   /** Optional room auth preset mapped to external CLI non-interactive permission/sandbox flags. */
   authPreset?: "readonly" | "workspace" | "full-auto";
+  additionalDirectories?: string[];
+  readOnlyWorkflow?: boolean;
   transport?: "acp" | "stream-json";
   /** Legacy hard wall-clock timeout override (kept for short jobs like summary/tests). */
   timeoutMs?: number;

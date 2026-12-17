@@ -466,30 +466,27 @@ function matchesCommandRule(command: string, rulePattern: string): boolean {
 const SAFE_ENV_TEMPLATE_BASENAME_RE =
   /^\.env(?:\.[a-z0-9_-]+)*\.(?:example|sample|template|dist|schema|defaults?)$/i;
 
-function matchesGlobOrPrefix(targetPath: string, pattern: string): boolean {
-  const normTarget = normalizeDirPath(targetPath);
-  const trimmed = pattern.trim();
-  if (!trimmed) return false;
-
-  // Never treat non-secret template files (.env.example, .env.sample, .env.template, etc.) as secrets
-  if (trimmed === "**/.env.*" && SAFE_ENV_TEMPLATE_BASENAME_RE.test(path.basename(normTarget))) {
-    return false;
-  }
-
-  if (trimmed.includes("*")) {
-    const normalizedPattern = trimmed.startsWith("~")
-      ? expandHomePath(trimmed)
-      : trimmed;
-    if (normalizedPattern.startsWith("**/")) {
-      const suffix = normalizedPattern.slice(3);
-      const rx = wildcardToRegex(suffix);
-      return rx.test(path.basename(normTarget)) || rx.test(normTarget);
+export function createDeniedPathMatcher(deniedPaths: readonly string[]): (absolutePath: string) => string | undefined {
+  const rules = deniedPaths.map((pattern) => {
+    const trimmed = pattern.trim();
+    if (!trimmed) return { pattern, matches: () => false };
+    if (!trimmed.includes("*")) {
+      const prefix = normalizeDirPath(trimmed);
+      return { pattern, matches: (target: string) => target === prefix || target.startsWith(`${prefix}${path.sep}`) };
     }
-    return wildcardToRegex(normalizedPattern).test(normTarget);
-  }
-
-  const normPat = normalizeDirPath(trimmed);
-  return normTarget === normPat || normTarget.startsWith(`${normPat}${path.sep}`);
+    const expanded = expandHomePath(trimmed);
+    const basenameMatch = expanded.startsWith("**/");
+    const regex = wildcardToRegex(basenameMatch ? expanded.slice(3) : expanded);
+    return {
+      pattern,
+      matches: (target: string) => {
+        const basename = path.basename(target);
+        if (trimmed === "**/.env.*" && SAFE_ENV_TEMPLATE_BASENAME_RE.test(basename)) return false;
+        return regex.test(target) || (basenameMatch && regex.test(basename));
+      },
+    };
+  });
+  return (absolutePath) => rules.find(({ matches }) => matches(absolutePath))?.pattern;
 }
 
 export function extractPathsFromText(text?: string): string[] {
@@ -565,8 +562,9 @@ export function evaluatePolicy(
   }
 
   // 1. Absolute sensitive path firewall (always checked first!)
+  const deniedPath = createDeniedPathMatcher(policy.deniedPaths);
   for (const p of targetPaths) {
-    const matchedDeny = policy.deniedPaths.find((pat) => matchesGlobOrPrefix(p, pat));
+    const matchedDeny = deniedPath(normalizeDirPath(p));
     if (matchedDeny) {
       return {
         action: "deny",

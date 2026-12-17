@@ -153,6 +153,8 @@ export function buildClaudeSdkOptions(input: {
   effort?: ThinkingEffort;
   authPreset?: "readonly" | "workspace" | "full-auto";
   mcpServers?: AcpMcpServerConfig[];
+  additionalDirectories?: string[];
+  readOnlyWorkflow?: boolean;
   abortController: AbortController;
   canUseTool?: (
     toolName: string,
@@ -184,6 +186,10 @@ export function buildClaudeSdkOptions(input: {
     ...(useModel ? { model: useModel } : {}),
     ...(input.effort ? { effort: input.effort } : {}),
     ...(input.rawSessionId ? { resume: input.rawSessionId } : {}),
+    ...(input.authPreset === "workspace" && input.additionalDirectories?.length
+      ? { additionalDirectories: input.additionalDirectories }
+      : {}),
+    ...(input.readOnlyWorkflow ? { tools: ["Read", "Glob", "Grep"] } : {}),
     ...(mcpServers ? { mcpServers } : {}),
     ...(input.canUseTool ? { canUseTool: input.canUseTool } : {}),
   };
@@ -355,6 +361,8 @@ export async function runClaudeAgentSdkTurn(input: {
     rawSessionId: input.rawSessionId,
     effort: opts.effort,
     authPreset: opts.authPreset,
+    additionalDirectories: opts.additionalDirectories,
+    readOnlyWorkflow: opts.readOnlyWorkflow,
     mcpServers: opts.mcpServers,
     abortController,
     canUseTool,

@@ -27,7 +27,6 @@ import {
   type WorkflowGateChoice,
   type WorkflowGateDecidedBy,
   type WorkflowModelCandidate,
-  type WorkflowStageId,
 } from "@chat-sop/sop-kernel";
 import {
   normalizeWorkspaceGovernance,
@@ -43,6 +42,7 @@ import {
   disposeIdleAgyAcpDaemons,
   getPiCapabilitiesSnapshot,
   handleTedcubMcpRequestAsync,
+  verifyTedcubMcpCaller,
   hasDispatchDailyOverrideToday,
   IosSimulatorPluginManager,
   isManagerRoom,
@@ -66,6 +66,7 @@ import { SchedulerRunner } from "./scheduler-runner.js";
 import { SleepGuard, type GlobalSleepGuardMode } from "./sleep-guard.js";
 import { SquadPipelineRunner } from "./squad-runner.js";
 import { WorkflowRunner } from "./workflow-runner.js";
+import { mountWorkflowLongTaskRoutes, mountWorkflowStartRoute } from "./workflow-http.js";
 import {
   extractClientKeyForRateLimit,
   isAllowedLocalOrLanOrigin,
@@ -192,6 +193,7 @@ dotenv.config({ path: path.join(defaultDataDir, ".env") });
 dotenv.config({ path: path.join(prototypeRoot, ".env") });
 
 const port = Number(process.env.PORT || 3789);
+const workflowControlPlanePorts = new Set([port]);
 const softLimit = Number(process.env.ROLLOVER_SOFT_TOKEN_LIMIT || 60000);
 const windowTurns = Number(process.env.ROLLOVER_WINDOW_TURNS || 6);
 const sopHubDir = process.env.SOP_HUB_DIR?.trim() || null;
@@ -442,6 +444,7 @@ const workflowRunner = new WorkflowRunner({
   kernel,
   dataDir: defaultDataDir,
   tedcubRoot: prototypeRoot,
+  controlPlanePorts: workflowControlPlanePorts,
   engine,
   activeTurnHub,
   getEnabledModes: () => {
@@ -2557,55 +2560,7 @@ app.get("/api/workflows/runs/:runId", (c) => {
   return c.json({ run });
 });
 
-app.post("/api/workflows/runs", async (c) => {
-  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
-  const projectRoomId = typeof body.projectRoomId === "string" ? body.projectRoomId.trim() : "";
-  const projectRoot = typeof body.projectRoot === "string" ? body.projectRoot.trim() : "";
-  const task = typeof body.task === "string" ? body.task.trim() : "";
-  if (!projectRoomId || !projectRoot || !task) {
-    return c.json({ error: "projectRoomId, projectRoot, and task are required" }, 400);
-  }
-  try {
-    const run = await workflowRunner.startRun({
-      projectRoomId,
-      projectRoot,
-      task,
-      constraints: typeof body.constraints === "string" ? body.constraints : undefined,
-      proposalId: typeof body.proposalId === "string" ? body.proposalId : undefined,
-      profile: typeof body.profile === "string" ? body.profile : undefined,
-      useWorktree: typeof body.useWorktree === "boolean" ? body.useWorktree : undefined,
-      baseRef: typeof body.baseRef === "string" ? body.baseRef : undefined,
-      maxRounds: typeof body.maxRounds === "number" ? body.maxRounds : undefined,
-      gateMode: body.gateMode === "human" || body.gateMode === "bot-auto" ? body.gateMode : undefined,
-      notificationMode:
-        body.notificationMode === "quiet" || body.notificationMode === "verbose"
-          ? body.notificationMode
-          : undefined,
-      maxBotAutoGateRounds:
-        typeof body.maxBotAutoGateRounds === "number" ? body.maxBotAutoGateRounds : undefined,
-      maxBotAutoHandoffRetries:
-        typeof body.maxBotAutoHandoffRetries === "number" ? body.maxBotAutoHandoffRetries : undefined,
-      maxBotAutoLongTaskContinues:
-        typeof body.maxBotAutoLongTaskContinues === "number" ? body.maxBotAutoLongTaskContinues : undefined,
-      skillMode: body.skillMode === "replace" || body.skillMode === "append" ? body.skillMode : undefined,
-      skills:
-        body.skills && typeof body.skills === "object" && !Array.isArray(body.skills)
-          ? (body.skills as Record<string, string[] | { available?: string[]; required?: string[] }>)
-          : undefined,
-      skipFrontend: typeof body.skipFrontend === "boolean" ? body.skipFrontend : undefined,
-      skipBackend: typeof body.skipBackend === "boolean" ? body.skipBackend : undefined,
-      models:
-        body.models && typeof body.models === "object"
-          ? (body.models as Partial<Record<WorkflowStageId, WorkflowModelCandidate>>)
-          : undefined,
-    });
-    return c.json({ run, rooms: kernel.listRooms() }, 201);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    const status = msg.includes("已有一个") || msg.includes("单写互斥") ? 409 : 400;
-    return c.json({ error: msg }, status);
-  }
-});
+mountWorkflowStartRoute(app, workflowRunner, kernel);
 
 app.post("/api/workflows/runs/:runId/gate", async (c) => {
   const runId = c.req.param("runId");
@@ -2685,36 +2640,7 @@ app.post("/api/workflows/runs/:runId/finalize", async (c) => {
   return c.json({ ...res, rooms: kernel.listRooms() }, res.statusCode as 200);
 });
 
-app.post("/api/workflows/runs/:runId/longtasks", async (c) => {
-  const runId = c.req.param("runId");
-  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
-  const stage = typeof body.stage === "string" ? (body.stage.trim() as WorkflowStageId) : "backend";
-  const command = typeof body.command === "string" ? body.command : "";
-  const res = await workflowRunner.launchLongTask({
-    runId,
-    stage,
-    command,
-    args: Array.isArray(body.args) ? body.args.map((a) => String(a)) : undefined,
-    label: typeof body.label === "string" ? body.label : undefined,
-    taskId: typeof body.taskId === "string" ? body.taskId : undefined,
-    cwd: typeof body.cwd === "string" ? body.cwd : undefined,
-    forceDetached: typeof body.forceDetached === "boolean" ? body.forceDetached : undefined,
-  });
-  return c.json(res, res.statusCode as 200);
-});
-
-app.post("/api/workflows/runs/:runId/longtasks/:taskId/stop", async (c) => {
-  const runId = c.req.param("runId");
-  const taskId = c.req.param("taskId");
-  const res = await workflowRunner.stopSingleLongTask(runId, taskId);
-  return c.json(res, res.statusCode as 200);
-});
-
-app.get("/api/workflows/runs/:runId/longtasks", async (c) => {
-  const runId = c.req.param("runId");
-  const res = await workflowRunner.probeRunLongTasks(runId);
-  return c.json(res, res.statusCode as 200);
-});
+mountWorkflowLongTaskRoutes(app, workflowRunner);
 
 app.get("/api/workflows/events", (c) => {
   const projectRoomId = c.req.query("projectRoomId")?.trim() || undefined;
@@ -3973,11 +3899,12 @@ app.post("/api/dev/reload-core", async (c) => {
 // Streamable HTTP MCP endpoint for local `agy acp` / external agents (Bearer-token gated, localhost only)
 app.post("/api/mcp", async (c) => {
   const authHeader = c.req.header("Authorization") || "";
-  if (authHeader !== `Bearer ${mcpAuthToken}`) {
+  const defaultRoomId = c.req.header("X-Tedcub-Room-Id");
+  const defaultPersonaId = c.req.header("X-Tedcub-Persona-Id") || undefined;
+  if (!defaultRoomId || !kernel.getRoom(defaultRoomId) ||
+      !verifyTedcubMcpCaller(mcpAuthToken, authHeader, defaultRoomId, defaultPersonaId)) {
     return c.json({ jsonrpc: "2.0", id: null, error: { code: -32001, message: "Unauthorized" } }, 401);
   }
-  const defaultRoomId = c.req.header("X-Tedcub-Room-Id") || undefined;
-  const defaultPersonaId = c.req.header("X-Tedcub-Persona-Id") || undefined;
   let payload: unknown;
   try {
     payload = await c.req.json();
@@ -5334,6 +5261,7 @@ app.get("*", (c) => {
 });
 
 const httpServer = serve({ fetch: app.fetch, port, hostname: bindHost }, (info) => {
+  workflowControlPlanePorts.add(info.port);
   quotaMonitor.start();
   engine.setLocalMcpEndpoint({
     url: `http://127.0.0.1:${info.port}/api/mcp`,

@@ -50,25 +50,50 @@ function subtractUsage(total: StepTokenUsage, baseline: StepTokenUsage): StepTok
   return { freshInputTokens, cacheReadTokens, outputTokens };
 }
 
-export function mapAuthPresetToCodexAppServer(authPreset?: "readonly" | "workspace" | "full-auto"): {
+type CodexAuthPreset = AgyCliRunOptions["authPreset"];
+
+const CODEX_MCP_APPROVAL_POLICY = {
+  granular: { mcp_elicitations: true, rules: false, sandbox_approval: false },
+} as const;
+
+export function mapAuthPresetToCodexAppServer(authPreset?: CodexAuthPreset): {
   sandbox: "read-only" | "workspace-write" | "danger-full-access";
-  approvalPolicy: "on-request" | "never";
+  approvalPolicy: "on-request" | typeof CODEX_MCP_APPROVAL_POLICY;
 } {
   if (authPreset === "readonly") {
     return { sandbox: "read-only", approvalPolicy: "on-request" };
   }
   if (authPreset === "full-auto") {
-    return { sandbox: "danger-full-access", approvalPolicy: "never" };
+    return { sandbox: "danger-full-access", approvalPolicy: CODEX_MCP_APPROVAL_POLICY };
   }
   if (authPreset === "workspace") {
-    return { sandbox: "workspace-write", approvalPolicy: "never" };
+    return { sandbox: "workspace-write", approvalPolicy: CODEX_MCP_APPROVAL_POLICY };
   }
   return { sandbox: "workspace-write", approvalPolicy: "on-request" };
 }
 
-const CODEX_READONLY_MCP_TOOL_ALLOWLIST = new Set([
+export const TEDCUB_CODEX_MCP_SERVER = "tedcub-memory";
+
+const CODEX_READONLY_MCP_TOOLS = [
   "tedcub_workflow_submit_review",
-]);
+  "tedcub_query_chat_dataset",
+  "tedcub_search_chat_history",
+  "tedcub_get_hot_context",
+];
+
+const CODEX_WRITE_MCP_TOOLS = [
+  "tedcub_workflow",
+  "tedcub_register_asset",
+  "tedcub_update_sop_state",
+  "tedcub_append_trail",
+  "tedcub_sop_update_run",
+];
+
+export function codexTedcubMcpApprovalTools(authPreset?: CodexAuthPreset, readOnlyWorkflow?: boolean): string[] {
+  return authPreset === "workspace" || authPreset === "full-auto"
+    ? [...CODEX_READONLY_MCP_TOOLS, ...CODEX_WRITE_MCP_TOOLS]
+    : readOnlyWorkflow ? [...CODEX_READONLY_MCP_TOOLS, "tedcub_workflow"] : CODEX_READONLY_MCP_TOOLS;
+}
 
 function extractCodexMcpElicitationToolName(params: Record<string, unknown>): string {
   const meta =
@@ -78,35 +103,36 @@ function extractCodexMcpElicitationToolName(params: Record<string, unknown>): st
   for (const candidate of [
     params.toolName,
     params.tool,
+    meta?.tool_name,
     meta?.toolName,
     meta?.tool,
-    meta?.tool_name,
   ]) {
     if (typeof candidate === "string" && candidate.trim()) {
       return candidate.trim();
     }
   }
   const message = typeof params.message === "string" ? params.message : "";
-  for (const allowed of CODEX_READONLY_MCP_TOOL_ALLOWLIST) {
-    if (message.includes(allowed)) return allowed;
-  }
-  return "";
+  const approval = /^Allow the tedcub-memory MCP server to run tool "(tedcub_[a-z0-9_]+)"\?$/.exec(message);
+  const legacyApproval = /^Allow tool (tedcub_[a-z0-9_]+)\?$/.exec(message);
+  return approval?.[1] ?? legacyApproval?.[1] ?? "";
 }
 
 /**
  * Resolves Codex app-server bidirectional requests other than commandExecution/fileChange.
- * Allows read-only review submission via Tedcub's MCP bridge while declining unknown requests.
+ * Only preauthorizes the Tedcub bridge tools for the current preset.
  */
 export function resolveCodexNonExecServerRequest(
   method: string,
   params: Record<string, unknown>,
+  authPreset?: CodexAuthPreset,
+  readOnlyWorkflow?: boolean,
 ): Record<string, unknown> {
   if (method === "mcpServer/elicitation/request") {
-    const serverName = typeof params.serverName === "string" ? params.serverName.trim().toLowerCase() : "";
+    if (params.mode !== undefined && params.mode !== "form") return { action: "decline" };
     const toolName = extractCodexMcpElicitationToolName(params);
     if (
-      (serverName === "tedcub-memory" || serverName === "tedcub_memory" || serverName.includes("tedcub")) &&
-      CODEX_READONLY_MCP_TOOL_ALLOWLIST.has(toolName)
+      params.serverName === TEDCUB_CODEX_MCP_SERVER &&
+      codexTedcubMcpApprovalTools(authPreset, readOnlyWorkflow).includes(toolName)
     ) {
       return { action: "accept", content: {} };
     }
@@ -185,7 +211,8 @@ export function buildCodexAppServerTurnParams(input: {
   model?: string;
   effort?: ThinkingEffort;
   supportsMaxEffort?: boolean;
-  authPreset?: "readonly" | "workspace" | "full-auto";
+  authPreset?: CodexAuthPreset;
+  additionalDirectories?: string[];
 }): Record<string, unknown> {
   const cleanModel = (input.model || "").trim();
   const useModel =
@@ -197,11 +224,17 @@ export function buildCodexAppServerTurnParams(input: {
       : undefined;
   const { approvalPolicy } = mapAuthPresetToCodexAppServer(input.authPreset);
   const effort = codexWireEffort(input.model, input.effort, input.supportsMaxEffort);
+  const sandboxPolicy = input.authPreset === "readonly"
+    ? { type: "readOnly", networkAccess: false }
+    : input.authPreset === "workspace" && input.additionalDirectories?.length
+      ? { type: "workspaceWrite", writableRoots: input.additionalDirectories, networkAccess: false }
+      : undefined;
   return {
     threadId: input.threadId,
     input: [{ type: "text", text: input.prompt, text_elements: [] }],
     cwd: input.cwd,
     approvalPolicy,
+    ...(sandboxPolicy ? { sandboxPolicy } : {}),
     ...(useModel ? { model: useModel } : {}),
     ...(effort ? { effort } : {}),
   };
@@ -426,7 +459,7 @@ export class CodexAppServerDaemon {
         this.writeJson({
           jsonrpc: "2.0",
           id: msg.id as number,
-          result: { decision: "decline" },
+          result: resolveCodexNonExecServerRequest(method, {}),
         });
         return;
       }
@@ -444,7 +477,7 @@ export class CodexAppServerDaemon {
             this.writeJson({
               jsonrpc: "2.0",
               id: msg.id as number,
-              result: { decision: "decline" },
+              result: resolveCodexNonExecServerRequest(method, {}),
             });
           } catch {
             // ignore
@@ -753,8 +786,13 @@ export async function runCodexAppServerTurn(input: {
           method !== "item/commandExecution/requestApproval" &&
           method !== "item/fileChange/requestApproval"
         ) {
-          return resolveCodexNonExecServerRequest(method, params);
+          const builtinBridge = opts.mcpServers?.some(
+            (server) => server.type === "http" && server.name === TEDCUB_CODEX_MCP_SERVER,
+          );
+          if (method === "mcpServer/elicitation/request" && !builtinBridge) return { action: "decline" };
+          return resolveCodexNonExecServerRequest(method, params, opts.authPreset, opts.readOnlyWorkflow);
         }
+        if (opts.authPreset === "readonly") return { decision: "decline" };
         const toolName = method === "item/commandExecution/requestApproval" ? "run_command" : "file_change";
         const command = typeof params.command === "string" ? params.command : undefined;
         const targetPaths: string[] = [];
@@ -811,6 +849,7 @@ export async function runCodexAppServerTurn(input: {
           effort: opts.effort,
           supportsMaxEffort: opts.supportsMaxEffort,
           authPreset: opts.authPreset,
+          additionalDirectories: opts.additionalDirectories,
         }),
       )
       .then((res) => {

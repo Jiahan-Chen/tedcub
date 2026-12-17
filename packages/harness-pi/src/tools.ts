@@ -19,6 +19,7 @@ import type { IosSimulatorPluginManager } from "./ios-simulator-plugin.js";
 import type { CoreCapabilitiesManager } from "./core-capabilities.js";
 import { callTedcubTool, listTedcubToolSurface, type TedcubToolSurfaceContext } from "./mcp-bridge.js";
 import { killProcessTree, processGuard } from "./process-guard.js";
+import { isReadOnlyWorkflowRoom } from "./room-auth.js";
 
 /** Short Chinese timeline labels for surface tools (purely cosmetic; unknown names fall back to the raw name). */
 const SURFACE_LABELS: Record<string, string> = {
@@ -504,6 +505,12 @@ export function createNativeSopTools(
       "在本机执行一条 shell 命令（受授权闸门、敏感路径防火墙与危险命令黑名单约束），返回退出码与输出尾部。用于跑构建、测试、脚本、git 查询等；单次默认 120s 上限（最大 600s），更久的渲染/构建请用 `node \"$TEDCUB_DETACH_SCRIPT\" --log <日志> -- <命令>` 脱离启动后配合 tedcub_schedule(purpose=\"self_check\") 复查。严禁自行杀掉或重启 Tedcub（后端改动请调 tedcub_restart_core）。",
     parameters: RunCommandSchema,
     execute: async (_id, params: Static<typeof RunCommandSchema>, signal?: AbortSignal) => {
+      if (isReadOnlyWorkflowRoom(kernel.getRoom(roomId))) {
+        return {
+          content: [{ type: "text" as const, text: "只读工作流阶段禁止执行宿主机 Shell。" }],
+          details: { ok: false },
+        };
+      }
       const baseDir = resolveEffectiveBaseDir();
       const cwd = params.cwd ? expandLocalPath(params.cwd, baseDir) : baseDir;
       const timeoutMs = Math.min(Math.max(params.timeoutSeconds ?? 120, 5), 600) * 1000;
@@ -601,6 +608,9 @@ export function createNativeSopTools(
 
   // Profile filtering follows the shared surface and the scheduler feature gate.
   const profile: ToolProfile = hooks?.profile || "full";
+  if (isReadOnlyWorkflowRoom(kernel.getRoom(roomId))) {
+    return [updatePlanTool, readFileTool, listDirTool, sopHubSearch, sopHubReadNode, ...surfaceTools];
+  }
   if (profile === "chat") {
     const directedReport = DIRECTED_REPORT_RE.test(hooks?.userText || "");
     return [askUserQuestionTool, ...surfaceTools.filter((t) =>

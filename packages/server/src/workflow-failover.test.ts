@@ -3,8 +3,12 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { SopKernel, type WorkflowModelCandidate, type WorkflowRunState } from "@chat-sop/sop-kernel";
+import { setImmediate as tick } from "node:timers/promises";
+import { executeWorkflowTool, runExternalCliTurn } from "@chat-sop/harness-pi";
+import { SopKernel, type WorkflowModelCandidate, type WorkflowRunState, type WorkflowStageAttempt } from "@chat-sop/sop-kernel";
 import { classifyWorkflowTurnFailure } from "./workflow-diagnostics.js";
+import type { cleanupOwnedLongTasks, launchWorkflowLongTask } from "./workflow-longtask.js";
+import { buildDefaultWorkflowProfilesFile, resolveWorkflowProfilesPath } from "./workflow-profiles.js";
 import { WorkflowRunner } from "./workflow-runner.js";
 import { WorkflowRunStore } from "./workflow-store.js";
 
@@ -34,6 +38,374 @@ function makePassReviewText(summary = "审阅通过"): string {
     "```",
   ].join("\n");
 }
+
+test("full versioned research contracts reach developers and reviewers across repairs and restart", async (t) => {
+  const dataDir = makeTempDir("tedcub-wf-contract-data-");
+  const projectRoot = makeTempDir("tedcub-wf-contract-project-");
+  let kernel = makeKernel(dataDir);
+  const parent = kernel.createRoom({ name: "Project bot", kind: "direct" });
+  const original = `契约 A\n${"接口定义\n".repeat(150)}首次契约唯一验收条款`;
+  const revised = `契约 B\n${"更新字段\n".repeat(150)}修订契约唯一验收条款`;
+  let researchCount = 0;
+  let interruptedRepair: WorkflowRunState | undefined;
+  const store = new WorkflowRunStore(dataDir);
+  const turns: { stage: string; prompt: string }[] = [];
+  const makeRunner = () => new WorkflowRunner({
+    kernel, dataDir, hubLessonsDir: null,
+    executeTurn: async ({ runId, stage, prompt }) => {
+      turns.push({ stage, prompt });
+      if (stage === "research") return { ok: true, text: ++researchCount === 1 ? original : revised };
+      if (stage === "backend" && researchCount === 2 && !interruptedRepair) {
+        const state = runner.getRun(runId)!;
+        interruptedRepair = store.loadRun(state.projectSlug, runId) ?? undefined;
+      }
+      return { ok: true, text: stage === "review" ? makePassReviewText() : `${stage} completed` };
+    },
+  });
+  let runner = makeRunner();
+  t.after(() => {
+    runner.dispose();
+    kernel.dispose();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(projectRoot, { recursive: true, force: true });
+  });
+  const { runId } = await runner.startRun({
+    projectRoomId: parent.id, projectRoot, task: "Keep the full contract",
+    useWorktree: false, gateMode: "human",
+  });
+  const atGate = async () => {
+    const state = await runner.waitForSettled(runId, 5_000);
+    assert.equal(state?.status, "waiting_gate");
+    assert.ok(state.activeGate);
+    return state;
+  };
+  const checkPrompts = (stages: string[], body: string) => {
+    assert.deepEqual(turns.map(({ stage }) => stage), stages);
+    for (const { stage, prompt } of turns) assert.ok(prompt.includes(body), `${stage} lost the full contract`);
+    turns.length = 0;
+  };
+  const answer = async (choice: "fix-all" | "instruct-contract") => {
+    const state = await atGate();
+    const result = await runner.answerGate({
+      runId, gateId: state.activeGate!.gateId, choice, reason: "检查契约传递", decidedBy: "human",
+    });
+    assert.equal(result.ok, true, result.message);
+    return await atGate();
+  };
+  const restart = () => {
+    runner.dispose();
+    kernel.dispose();
+    kernel = makeKernel(dataDir);
+    runner = makeRunner();
+  };
+
+  const first = await atGate();
+  assert.equal(first.stages.research.contractVersion, 1);
+  assert.ok(first.stages.research.latestOutputExcerpt!.length <= 601);
+  assert.ok(!first.stages.research.latestOutputExcerpt!.includes("首次契约唯一验收条款"));
+  turns.shift();
+  checkPrompts(["backend", "frontend", "review"], original);
+  restart();
+  assert.equal(runner.getRun(runId)?.stages.research.contractText, original);
+  await answer("fix-all");
+  checkPrompts(["backend", "frontend", "review"], original);
+  const second = await answer("instruct-contract");
+  assert.equal(second.stages.research.contractVersion, 2);
+  const revision = turns.shift();
+  assert.equal(revision?.stage, "research");
+  assert.ok(revision.prompt.includes(original));
+  checkPrompts(["backend", "frontend", "review"], revised);
+  restart();
+  assert.equal(runner.getRun(runId)?.stages.research.contractText, revised);
+  await answer("fix-all");
+  checkPrompts(["backend", "frontend", "review"], revised);
+  assert.equal(researchCount, 2);
+
+  assert.ok(interruptedRepair);
+  assert.equal(interruptedRepair.stages.research.contractText, revised);
+  assert.equal(interruptedRepair.stages.frontend.status, "awaiting_repair");
+  store.saveRun(interruptedRepair);
+  restart();
+  assert.equal(runner.getRun(runId)?.status, "paused");
+  const resumed = await runner.resumeRun(runId);
+  assert.equal(resumed.ok, true, resumed.message);
+  await atGate();
+  checkPrompts(["backend", "frontend", "review"], revised);
+  assert.equal(researchCount, 2);
+});
+
+test("stale development rooms cannot start or stop long tasks", async (t) => {
+  const dataDir = makeTempDir("tedcub-wf-stale-data-");
+  const projectDir = makeTempDir("tedcub-wf-stale-project-");
+  const kernel = makeKernel(dataDir);
+  const parent = kernel.createRoom({ name: "Project bot", kind: "direct" });
+  const launch = t.mock.fn<typeof launchWorkflowLongTask>(async (req) => ({
+    taskId: "backend-task",
+    runId: req.runId,
+    stage: req.stage,
+    command: req.command,
+    cwd: req.cwd,
+    launchMode: "detached",
+    logPath: path.join(req.runDir, "test.log"),
+    metaPath: path.join(req.runDir, "test.json"),
+    status: "running",
+    ownedByRun: false,
+    startedAt: new Date().toISOString(),
+  }));
+  const runner = new WorkflowRunner({
+    kernel, dataDir, hubLessonsDir: null, launchLongTask: launch,
+    executeTurn: async ({ stage, candidate }) => {
+      if (stage === "backend" && candidate.mode === "codex-cli") {
+        return { ok: false, text: "", error: "Permission denied" };
+      }
+      return { ok: true, text: stage === "review" ? makePassReviewText() : `${stage} completed` };
+    },
+  });
+  t.after(() => {
+    runner.dispose();
+    kernel.dispose();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(projectDir, { recursive: true, force: true });
+  });
+  const stop = t.mock.method(runner, "stopSingleLongTask", async () => ({
+    ok: true, statusCode: 200, message: "Stopped by test executor",
+  }));
+  const { runId } = await runner.startRun({
+    projectRoomId: parent.id, projectRoot: projectDir, task: "Test stale callers",
+    useWorktree: false, skipFrontend: true, gateMode: "human",
+  });
+  const run = await runner.waitForSettled(runId, 10_000);
+  assert.equal(run?.status, "waiting_gate");
+  const active = run?.stages.backend.activeSubRoomId;
+  const superseded = run?.stages.backend.supersededSubRoomIds[0];
+  assert.ok(active && superseded);
+  const host = runner.createToolHost();
+  const startTask = (roomId: string) => executeWorkflowTool(kernel, roomId, {
+    action: "start_longtask", runId, stage: "backend", command: "printf fixture",
+  }, host);
+  const stopTask = (roomId: string) => executeWorkflowTool(kernel, roomId, {
+    action: "stop_longtask", runId, taskId: "backend-task",
+  }, host);
+
+  assert.equal((await startTask(active)).ok, true);
+  assert.equal((await stopTask(active)).ok, true);
+  assert.equal((await stopTask(parent.id)).ok, true);
+  const tasks = runner.getRun(runId)?.longTasks;
+  assert.equal(tasks?.length, 1);
+  launch.mock.resetCalls();
+  stop.mock.resetCalls();
+  const assertDenied = async (roomId: string) => {
+    for (const action of [startTask, stopTask]) {
+      const response = await action(roomId);
+      assert.equal(response.ok, false);
+      assert.match(response.text, /无权/);
+    }
+    assert.equal(launch.mock.callCount(), 0);
+    assert.equal(stop.mock.callCount(), 0);
+    assert.deepEqual(runner.getRun(runId)?.longTasks, tasks);
+  };
+
+  await t.test("superseded room", async () => {
+    assert.equal(kernel.getRoom(superseded)?.workflowMeta?.status, "superseded");
+    await assertDenied(superseded);
+  });
+  await t.test("old room with active metadata", async () => {
+    kernel.updateWorkflowSubRoom(superseded, { workflowMeta: { status: "active" } });
+    await assertDenied(superseded);
+  });
+  await t.test("archived room in a live run", async () => {
+    kernel.updateWorkflowSubRoom(active, { archived: true });
+    await assertDenied(active);
+    kernel.updateWorkflowSubRoom(active, { archived: false });
+  });
+  await t.test("active room in a stopped run", async () => {
+    assert.equal((await runner.stopRun(runId)).run?.status, "stopped");
+    assert.equal(Boolean(kernel.getRoom(active)?.archived), false);
+    assert.equal(kernel.getRoom(active)?.workflowMeta?.status, "active");
+    await assertDenied(active);
+  });
+});
+
+test("direct and gate stop cancel and drain in-flight long-task launches", async (t) => {
+  const scenarios = [
+    { name: "direct stop", viaGate: false, retry: false },
+    { name: "gate stop", viaGate: true, retry: false },
+    { name: "failed cleanup is recorded and retried", viaGate: false, retry: true },
+  ];
+  for (const { name, viaGate, retry } of scenarios) {
+    await t.test(name, async (sub) => {
+      const dataDir = makeTempDir("tedcub-wf-stop-data-");
+      const projectRoot = makeTempDir("tedcub-wf-stop-project-");
+      const kernel = makeKernel(dataDir);
+      const parent = kernel.createRoom({ name: "Project bot", kind: "direct" });
+      let releaseLaunch!: () => void;
+      const launchBarrier = new Promise<void>((resolve) => { releaseLaunch = resolve; });
+      let releaseCleanup!: () => void;
+      const cleanupBarrier = new Promise<void>((resolve) => { releaseCleanup = resolve; });
+      const launchLongTask = sub.mock.fn<typeof launchWorkflowLongTask>(async (req) => {
+        await launchBarrier;
+        // Simulate a worker already created just as cancellation arrived.
+        return {
+          taskId: "late-task", runId: req.runId, stage: req.stage, command: req.command,
+          cwd: req.cwd, logPath: path.join(req.runDir, "fixture.log"),
+          metaPath: path.join(req.runDir, "fixture.json"), launchMode: "detached",
+          status: "running", ownedByRun: true, startedAt: new Date().toISOString(),
+        };
+      });
+      const cleanupLongTasks = sub.mock.fn<typeof cleanupOwnedLongTasks>(async (tasks) => {
+        await cleanupBarrier;
+        if (retry && cleanupLongTasks.mock.callCount() < 3) {
+          return { tasks, cleanedTaskIds: [], skippedExternalTaskIds: [], warnings: ["Fixture task still running"] };
+        }
+        return {
+          tasks: tasks.map((task) => ({ ...task, status: "stopped" })),
+          cleanedTaskIds: tasks.map((task) => task.taskId), skippedExternalTaskIds: [], warnings: [],
+        };
+      });
+      const runner = new WorkflowRunner({
+        kernel, dataDir, hubLessonsDir: null, launchLongTask, cleanupLongTasks,
+        executeTurn: async ({ stage }) => ({
+          ok: true, text: stage === "review" ? makePassReviewText() : `${stage} completed`,
+        }),
+      });
+      sub.after(() => {
+        releaseLaunch();
+        releaseCleanup();
+        runner.dispose();
+        kernel.dispose();
+        fs.rmSync(dataDir, { recursive: true, force: true });
+        fs.rmSync(projectRoot, { recursive: true, force: true });
+      });
+      const { runId } = await runner.startRun({
+        projectRoomId: parent.id, projectRoot, task: "Test stop while launching",
+        useWorktree: false, skipFrontend: true, gateMode: "human", hostAccess: true,
+      });
+      const run = await runner.waitForSettled(runId, 5_000);
+      assert.ok(run?.activeGate);
+      const roomId = run.stages.backend.activeSubRoomId;
+      assert.ok(roomId);
+      const host = runner.createToolHost();
+      const requestLaunch = (callerRoomId: string) => executeWorkflowTool(kernel, callerRoomId, {
+        action: "start_longtask", runId, stage: "backend", command: "printf fixture",
+      }, host);
+      const launch = requestLaunch(roomId);
+      await tick();
+      assert.equal(launchLongTask.mock.callCount(), 1);
+      const signal = launchLongTask.mock.calls[0]?.arguments[0].signal;
+      let stopFinished = false;
+      const stop = (viaGate
+        ? runner.answerGate({ runId, gateId: run.activeGate.gateId, choice: "stop", decidedBy: "human" })
+        : runner.stopRun(runId))
+        .then((response) => {
+          stopFinished = true;
+          return response;
+        });
+      await tick();
+      const stoppedBeforeLaunch = stopFinished;
+      const duplicateStop = runner.stopRun(runId);
+      const lateRequests = [requestLaunch(roomId), requestLaunch(parent.id)];
+      releaseLaunch();
+      await tick();
+      const stoppedBeforeCleanup = stopFinished;
+      const cleanupCalls = cleanupLongTasks.mock.calls.map((call) => call.arguments[0].map((task) => task.taskId));
+      releaseCleanup();
+      const [startResult, stopResult, repeatedStop, ...lateResults] = await Promise.all([
+        launch, stop, duplicateStop, ...lateRequests,
+      ]);
+      assert.equal(stoppedBeforeLaunch, false, "stop returned before the pending launch settled");
+      assert.equal(stoppedBeforeCleanup, false, "stop returned before the late task was cleaned");
+      assert.equal(signal?.aborted, true);
+      assert.equal(startResult.ok, false);
+      assert.ok(lateResults.every((result) => !result.ok));
+      assert.equal(launchLongTask.mock.callCount(), 1);
+      assert.deepEqual(cleanupCalls, [["late-task"]]);
+      assert.equal(stopResult.run?.status, "stopped");
+      assert.equal(stopResult.statusCode, retry ? 503 : 200);
+      assert.equal(repeatedStop.statusCode, stopResult.statusCode);
+      assert.equal((await requestLaunch(parent.id)).ok, false);
+      const store = new WorkflowRunStore(dataDir);
+      if (retry) {
+        assert.equal(store.loadRun(run.projectSlug, runId)?.longTasks?.[0]?.status, "running");
+        assert.equal((await runner.stopRun(runId)).ok, true);
+        assert.equal(cleanupLongTasks.mock.callCount(), 3);
+      }
+      const stored = store.loadRun(run.projectSlug, runId);
+      assert.equal(stored?.status, "stopped");
+      assert.ok(!stored?.longTasks?.some((task) => task.ownedByRun && task.status === "running"));
+      if (viaGate) assert.equal(stored?.gateDecisions.at(-1)?.choice, "stop");
+    });
+  }
+});
+
+test("OpenCode is skipped for every read-only stage as an override or fallback", async (t) => {
+  const stages = ["research", "review", "summary"] as const;
+  const unsafe = { mode: "opencode-cli", model: "unsafe" };
+  const unavailable = { mode: "openai-compatible", model: "unavailable" };
+  const safe = { mode: "openai-compatible", model: "safe" };
+  for (const explicitOverride of [true, false]) {
+    await t.test(explicitOverride ? "explicit override" : "configured fallback", async (sub) => {
+      const dataDir = makeTempDir("tedcub-wf-readonly-cli-");
+      const projectDir = makeTempDir("tedcub-wf-readonly-project-");
+      const kernel = makeKernel(dataDir);
+      const parent = kernel.createRoom({ name: "Project bot", kind: "direct" });
+      const profiles = buildDefaultWorkflowProfilesFile();
+      const models: Partial<Record<(typeof stages)[number], WorkflowModelCandidate>> = {};
+      for (const stage of stages) {
+        const template = profiles.profiles.default.stages[stage];
+        template.primary = explicitOverride ? safe : unavailable;
+        template.fallbacks = explicitOverride ? [] : [unsafe, safe];
+        if (explicitOverride) models[stage] = unsafe;
+      }
+      fs.writeFileSync(resolveWorkflowProfilesPath(dataDir), JSON.stringify(profiles));
+
+      const calls: Array<{ stage: string; model: string }> = [];
+      const runner = new WorkflowRunner({
+        kernel, dataDir, hubLessonsDir: null,
+        executeTurn: async ({ stage, candidate }) => {
+          calls.push({ stage, model: candidate.model });
+          if (candidate.model === unavailable.model) {
+            return { ok: false, text: "", error: "Permission denied" };
+          }
+          return { ok: true, text: stage === "review" ? makePassReviewText() : `${stage} completed` };
+        },
+      });
+      sub.after(() => {
+        runner.dispose();
+        kernel.dispose();
+        fs.rmSync(dataDir, { recursive: true, force: true });
+        fs.rmSync(projectDir, { recursive: true, force: true });
+      });
+      const { runId } = await runner.startRun({
+        projectRoomId: parent.id, projectRoot: projectDir, task: "Test read-only fallback",
+        models, useWorktree: false, skipFrontend: true, gateMode: "human",
+      });
+      const review = await runner.waitForSettled(runId, 10_000);
+      assert.ok(review?.activeGate);
+      const answered = await runner.answerGate({
+        runId, gateId: review.activeGate.gateId, choice: "summarize", decidedBy: "human",
+      });
+      assert.equal(answered.ok, true, answered.message);
+      const finished = await runner.waitForSettled(runId, 10_000);
+      assert.ok(finished);
+      assert.equal(finished.status, "awaiting_final_review");
+      for (const stage of stages) {
+        assert.deepEqual(calls.filter((entry) => entry.stage === stage).map((entry) => entry.model),
+          explicitOverride ? [safe.model] : [unavailable.model, safe.model], stage);
+        const attempts: WorkflowStageAttempt[] = finished.stages[stage].attempts;
+        assert.deepEqual(attempts.map((attempt) => attempt.model),
+          explicitOverride ? [unsafe.model, safe.model] : [unavailable.model, unsafe.model, safe.model], stage);
+        assert.equal(attempts.at(-2)?.failureCategory, "auth_or_access", stage);
+        assert.equal(attempts.at(-1)?.outcome, "ok", stage);
+      }
+    });
+  }
+});
+
+test("the external CLI executor rejects unisolated OpenCode in a read-only workflow", async () => {
+  await assert.rejects(runExternalCliTurn("opencode-cli", {
+    model: "default", prompt: "read only", readOnlyWorkflow: true,
+  }), /Permission denied: opencode-cli/);
+});
 
 test("classifyWorkflowTurnFailure detects silent quota/auth/refusal/empty/turn_aborted and avoids false positives on real reports", () => {
   // Real incident from wf_20261217_0803_7118: Claude CLI exits 0 with weekly limit banner

@@ -806,6 +806,9 @@ export interface WorkflowStageTemplate {
 }
 
 export interface WorkflowProfileConfig {
+  hostAccess?: boolean;
+  extraAllowedDirectories?: string[];
+  reviewLoopbackUrls?: string[];
   description: string;
   stages: Record<WorkflowStageId, WorkflowStageTemplate>;
 }
@@ -979,6 +982,8 @@ export interface WorkflowLongTaskRecord {
   cwd: string;
   launchMode: "systemd-user" | "detached";
   unitName?: string;
+  /** A dispatch with an uncertain outcome must verify this description before stopping its unit. */
+  pendingUnitDescription?: string;
   pid?: number;
   wrapperPid?: number;
   logPath: string;
@@ -1071,6 +1076,8 @@ export interface WorkflowStageRuntimeState {
   attempts: WorkflowStageAttempt[];
   latestOutputExcerpt: string | null;
   contractVersion?: number;
+  /** Complete text of the successful research output for contractVersion. */
+  contractText?: string;
   queueReason?: string | null;
 }
 
@@ -1093,6 +1100,9 @@ export interface WorkflowFinalReviewState {
 export type WorkflowNotificationMode = "quiet" | "verbose";
 
 export interface WorkflowRunOptions {
+  hostAccess?: boolean;
+  extraAllowedDirectories?: string[];
+  reviewLoopbackUrls?: string[];
   skipFrontend: boolean;
   skipBackend: boolean;
   useWorktree: boolean;

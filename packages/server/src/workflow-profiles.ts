@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
+import { getReadOnlyWorkflowCliError } from "@chat-sop/harness-pi";
 import type {
+  RoomAuthPreset,
   WorkflowModelCandidate,
   WorkflowProfileConfig,
   WorkflowProfilesFile,
@@ -84,7 +86,7 @@ function cloneDefaultStageSkills(stage: WorkflowStageId): { available: string[];
 }
 
 export function buildDefaultWorkflowProfilesFile(): WorkflowProfilesFile {
-  return {
+  const file: WorkflowProfilesFile = {
     schemaVersion: 1,
     active: "default",
     concurrencyLimits: { ...DEFAULT_CONCURRENCY_LIMITS },
@@ -226,6 +228,12 @@ export function buildDefaultWorkflowProfilesFile(): WorkflowProfilesFile {
       },
     },
   };
+  file.profiles["host-verified"] = {
+    ...structuredClone(file.profiles.default),
+    description: "原生三巨头（启用宿主机真机验证）",
+    hostAccess: true,
+  };
+  return file;
 }
 
 export function resolveWorkflowProfilesPath(dataDir: string): string {
@@ -240,27 +248,36 @@ export function normalizeProfilesFile(raw: unknown): WorkflowProfilesFile {
   const obj = raw as Partial<WorkflowProfilesFile>;
   const profiles: Record<string, WorkflowProfileConfig> = { ...defaults.profiles };
   if (obj.profiles && typeof obj.profiles === "object") {
-    for (const [key, value] of Object.entries(obj.profiles)) {
-      if (!value || typeof value !== "object" || !value.stages) continue;
+    const { "host-verified": hostVerified, ...overrides } = obj.profiles;
+    // Normalize default before resolving the built-in host variant.
+    for (const [key, value] of Object.entries({ ...overrides, "host-verified": hostVerified })) {
+      const isHostVariant = key === "host-verified";
+      if (!isHostVariant && (!value || typeof value !== "object" || !value.stages)) continue;
       const base = defaults.profiles[key] || defaults.profiles.default;
       const mergedStages = {} as Record<WorkflowStageId, WorkflowStageTemplate>;
       for (const stage of WORKFLOW_STAGE_ORDER) {
-        const s = value.stages[stage] || base.stages[stage];
+        const baseStage = base.stages[stage];
+        const inherited = isHostVariant ? profiles.default.stages[stage] : baseStage;
+        const s = value?.stages?.[stage];
         mergedStages[stage] = {
-          primary: s.primary,
-          fallbacks: Array.isArray(s.fallbacks) ? s.fallbacks : [],
+          primary: s?.primary ?? inherited.primary,
+          fallbacks: Array.isArray(s?.fallbacks) ? s.fallbacks : s && !isHostVariant ? [] : inherited.fallbacks,
           sameModelRetries:
-            typeof s.sameModelRetries === "number" && s.sameModelRetries >= 0
+            !s ? baseStage.sameModelRetries
+              : typeof s.sameModelRetries === "number" && s.sameModelRetries >= 0
               ? Math.floor(s.sameModelRetries)
               : 0,
-          authPreset: s.authPreset || base.stages[stage].authPreset,
-          systemPrompt: s.systemPrompt,
-          skills: s.skills === undefined ? cloneDefaultStageSkills(stage) : s.skills,
+          authPreset: s?.authPreset || baseStage.authPreset,
+          systemPrompt: s ? s.systemPrompt : baseStage.systemPrompt,
+          skills: s?.skills === undefined ? cloneDefaultStageSkills(stage) : s.skills,
         };
       }
       profiles[key] = {
-        description: value.description || base.description,
+        description: value?.description || base.description,
         stages: mergedStages,
+        hostAccess: value?.hostAccess ?? base.hostAccess,
+        extraAllowedDirectories: value?.extraAllowedDirectories ?? base.extraAllowedDirectories,
+        reviewLoopbackUrls: value?.reviewLoopbackUrls ?? base.reviewLoopbackUrls,
       };
     }
   }
@@ -291,9 +308,12 @@ export function loadOrInitWorkflowProfiles(dataDir: string): WorkflowProfilesFil
   const filePath = resolveWorkflowProfilesPath(dataDir);
   if (!fs.existsSync(filePath)) {
     const defaults = buildDefaultWorkflowProfilesFile();
+    const profiles = { ...defaults.profiles };
+    // This built-in profile inherits the configured default unless explicitly written by the user.
+    delete profiles["host-verified"];
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     const tmp = `${filePath}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(defaults, null, 2) + "\n", "utf8");
+    fs.writeFileSync(tmp, JSON.stringify({ ...defaults, profiles }, null, 2) + "\n", "utf8");
     fs.renameSync(tmp, filePath);
     return defaults;
   }
@@ -337,6 +357,7 @@ export function validateProfileAgainstEnabledModes(
   options?: {
     skipFrontend?: boolean;
     skipBackend?: boolean;
+    hostAccess?: boolean;
     models?: Partial<Record<WorkflowStageId, WorkflowModelCandidate>>;
   },
 ): { ok: true } | { ok: false; error: string } {
@@ -345,11 +366,13 @@ export function validateProfileAgainstEnabledModes(
   for (const stage of WORKFLOW_STAGE_ORDER) {
     if (stage === "frontend" && options?.skipFrontend) continue;
     if (stage === "backend" && options?.skipBackend) continue;
-    const { candidates } = resolveStageCandidateChain(profile, stage, options?.models);
-    const hasAnyEnabled = candidates.some((c) => enabledModes.has(c.mode));
+    const { candidates, template } = resolveStageCandidateChain(profile, stage, options?.models);
+    const preset = resolveWorkflowStagePreset(stage, template.authPreset, options?.hostAccess ?? profile.hostAccess);
+    const compatible = preset === "readonly" ? candidates.filter((c) => !getReadOnlyWorkflowCliError(c.mode)) : candidates;
+    const hasAnyEnabled = compatible.some((c) => enabledModes.has(c.mode));
     if (!hasAnyEnabled) {
-      const modes = Array.from(new Set(candidates.map((c) => c.mode))).join(" / ");
-      missing.push(`${stage}（需要 ${modes}）`);
+      const modes = Array.from(new Set(compatible.map((c) => c.mode))).join(" / ");
+      missing.push(`${stage}（${modes ? `需要 ${modes}` : "未配置兼容模型通道"}）`);
     }
   }
   if (missing.length > 0) {
@@ -359,6 +382,16 @@ export function validateProfileAgainstEnabledModes(
     };
   }
   return { ok: true };
+}
+
+export function resolveWorkflowStagePreset(
+  stage: WorkflowStageId,
+  templatePreset?: RoomAuthPreset,
+  hostAccess = false,
+): RoomAuthPreset {
+  const development = stage === "backend" || stage === "frontend";
+  if (!development || (!hostAccess && templatePreset === "readonly")) return "readonly";
+  return hostAccess ? "full-auto" : "workspace";
 }
 
 export function resolveConcurrencyBucket(candidate: Pick<WorkflowModelCandidate, "mode" | "model">): string {

@@ -1,7 +1,11 @@
 import { execFile, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
+import { createDeniedPathMatcher, DEFAULT_DENIED_PATHS, expandHomePath } from "@chat-sop/harness-auth";
 import type { WorkflowLongTaskRecord, WorkflowStageId } from "@chat-sop/sop-kernel";
 
 const execFileAsync = promisify(execFile);
@@ -28,6 +32,111 @@ interface LongTaskMetaFile {
   completedAt?: string;
   exitCode?: number;
   signal?: string | null;
+  invocation: { file: string; args: string[] };
+}
+
+export interface WorkflowLongTaskAccess {
+  preset: "workspace" | "full-auto";
+  writableRoots: string[];
+  controlDirectory: string;
+  deniedPaths?: readonly string[];
+}
+
+const PRIVATE_DIRECTORIES = new Set([
+  ".git", ".ssh", ".gnupg", ".aws", ".kube", ".config", ".codex", ".claude", ".gemini", ".tedcub",
+]);
+export class WorkflowLongTaskSandboxError extends Error {}
+export class WorkflowLongTaskDispatchError extends Error {
+  constructor(readonly task: WorkflowLongTaskRecord | undefined, cause: unknown) {
+    super("无法启动受管长任务的 systemd 单元。", { cause });
+  }
+}
+
+/** Collect literal shell words for early rejection. The sandbox covers expansions and child commands. */
+export function resolveLongTaskTargets(cwd: string, command: string, args: readonly string[] = []): string[] {
+  const words = command.match(/(?:\\[^\n]|"(?:\\.|[^"\\])*"|'[^']*'|[^\s|;&<>()"'`\\])+/g) ?? [];
+  const values = words.map((word) => word.replace(/'([^']*)'|"((?:\\.|[^"\\])*)"|\\(.)/g,
+    (_, single, double, escaped) => single ?? double?.replace(/\\(["\\$`])/g, "$1") ?? escaped));
+  const targets = new Set<string>([cwd]);
+  for (const value of [...values, ...args]) {
+    const assignment = /^(?:--[\w-]+|[A-Za-z_]\w*)=(.*)$/s.exec(value);
+    for (const candidate of assignment ? [value, assignment[1]!] : [value]) {
+      if (!candidate || candidate.startsWith("-") || /^[a-z][\w+.-]*:\/\//i.test(candidate)) continue;
+      const expanded = candidate === "~" || candidate.startsWith("~/") ? expandHomePath(candidate) : candidate;
+      const absolute = path.isAbsolute(expanded) ? expanded : `${cwd}/${expanded}`;
+      targets.add(path.resolve(absolute));
+      try {
+        // Pass the original segments to the OS so a symlink followed by `..` resolves correctly.
+        targets.add(fs.realpathSync.native(absolute));
+      } catch {
+        // Policy evaluation also handles targets that do not exist yet.
+      }
+    }
+  }
+  return [...targets];
+}
+
+function runSandboxPreflight(invocation: { file: string; args: string[] }, signal?: AbortSignal): Promise<boolean> {
+  return new Promise((resolve) => {
+    const timeout = AbortSignal.timeout(3000);
+    const child = spawn(invocation.file, [...invocation.args, "--", "/bin/true"], {
+      stdio: "ignore", signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    });
+    child.once("error", () => {});
+    child.once("close", (code) => resolve(code === 0));
+  });
+}
+
+export async function buildWorkflowLongTaskSandbox(
+  access: WorkflowLongTaskAccess,
+  cwd: string,
+  signal?: AbortSignal,
+): Promise<{ file: string; args: string[] }> {
+  signal?.throwIfAborted();
+  const file = process.platform === "linux" ? findExecutableOnPath("bwrap") : null;
+  if (!file) throw new WorkflowLongTaskSandboxError("工作流受管长任务需要 Linux bubblewrap。");
+  const args = ["--unshare-all", "--unshare-user", ...(access.preset === "full-auto" ? ["--share-net"] : []),
+    "--disable-userns", "--die-with-parent", "--cap-drop", "ALL", "--clearenv",
+    "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin", "--setenv", "HOME", "/tmp",
+    "--setenv", "TMPDIR", "/tmp", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"];
+  for (const runtime of ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc/alternatives", "/etc/ld.so.cache"]) {
+    args.push("--ro-bind-try", runtime, runtime);
+  }
+  if (access.preset === "full-auto") {
+    for (const runtime of ["/etc/hosts", "/etc/resolv.conf", "/etc/ssl/certs", "/sys/bus/pci", "/sys/devices"]) {
+      args.push("--ro-bind-try", runtime, runtime);
+    }
+    for (const device of ["dri", "nvidia-caps", ...fs.readdirSync("/dev").filter((name) => /^nvidia(?:\d+|ctl|-[-\w]+)$/.test(name))]) {
+      args.push("--dev-bind-try", `/dev/${device}`, `/dev/${device}`);
+    }
+  }
+  const roots = [...new Set(access.writableRoots)].sort();
+  const denied = createDeniedPathMatcher([...new Set([...DEFAULT_DENIED_PATHS, ...(access.deniedPaths ?? [])])]);
+  for (const root of roots) {
+    if (denied(root)) throw new WorkflowLongTaskSandboxError("受管长任务的挂载根目录命中敏感保护规则。");
+    args.push("--bind", root, root);
+  }
+
+  const scanned = new Set<string>();
+  async function shieldPrivateEntries(directory: string): Promise<void> {
+    signal?.throwIfAborted();
+    if (scanned.has(directory)) return;
+    scanned.add(directory);
+    for await (const entry of await fs.promises.opendir(directory)) {
+      signal?.throwIfAborted();
+      if (entry.isSymbolicLink()) continue;
+      const entryPath = path.join(directory, entry.name);
+      if (entryPath === access.controlDirectory || PRIVATE_DIRECTORIES.has(entry.name) || entry.isSocket() || denied(entryPath)) {
+        if (entry.isDirectory()) args.push("--tmpfs", entryPath, "--remount-ro", entryPath);
+        else args.push("--ro-bind", "/dev/null", entryPath);
+      } else if (entry.isDirectory()) {
+        await shieldPrivateEntries(entryPath);
+      }
+    }
+  }
+  for (const root of roots) await shieldPrivateEntries(root);
+  args.push("--chdir", cwd);
+  return { file, args };
 }
 
 function systemdEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
@@ -57,6 +166,7 @@ function findExecutableOnPath(name: string, env: NodeJS.ProcessEnv = process.env
 
 export async function detectSystemdUser(
   env: NodeJS.ProcessEnv = process.env,
+  signal?: AbortSignal,
 ): Promise<boolean> {
   if (process.platform !== "linux") return false;
   if ((env.TEDCUB_LONG_TASK_LAUNCH_MODE ?? "auto") === "detached") return false;
@@ -66,7 +176,7 @@ export async function detectSystemdUser(
     const { stdout } = await execFileAsync(
       "systemctl",
       ["--user", "show", "-p", "Version", "--value"],
-      { timeout: 3000, env: systemdEnv(env) },
+      { timeout: 3000, env: systemdEnv(env), signal },
     );
     return Boolean(String(stdout || "").trim());
   } catch {
@@ -97,6 +207,39 @@ export async function querySystemdUnitState(
   } catch {
     return null;
   }
+}
+
+async function querySystemdDispatchOwner(
+  unitName: string,
+  expectedDescription: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<"match" | "other" | "unknown"> {
+  try {
+    const { stdout } = await execFileAsync("systemctl",
+      ["--user", "show", "-p", "LoadState", "-p", "Description", "--", unitName],
+      { timeout: 5000, env: systemdEnv({ ...env, LC_ALL: "C" }) },
+    );
+    const lines = stdout.split(/\r?\n/);
+    if (lines.includes("LoadState=not-found")) return "other";
+    const description = lines.find((line) => line.startsWith("Description="));
+    return description === undefined ? "unknown" : description === `Description=${expectedDescription}` ? "match" : "other";
+  } catch (error) {
+    const failure = error as { stdout?: string; stderr?: string };
+    if (failure.stdout?.split(/\r?\n/).includes("LoadState=not-found") ||
+      failure.stderr?.includes(`Unit ${unitName} could not be found.`)) return "other";
+    return "unknown";
+  }
+}
+
+function unownedSystemdDispatch(task: WorkflowLongTaskRecord): WorkflowLongTaskRecord {
+  return {
+    ...task,
+    pendingUnitDescription: undefined,
+    status: "failed",
+    ownedByRun: false,
+    completedAt: new Date().toISOString(),
+    summary: "未找到本次启动所属的 systemd 单元。",
+  };
 }
 
 function isPidAlive(pid?: number): boolean {
@@ -159,16 +302,6 @@ function saveMeta(patch) {
   fs.renameSync(tmp, metaPath);
 }
 
-saveMeta({ wrapperPid: process.pid });
-
-const child = spawn("/bin/bash", ["-lc", meta.command], {
-  cwd: meta.cwd,
-  stdio: ["ignore", logFd, logFd],
-  detached: true,
-});
-
-saveMeta({ childPid: child.pid });
-
 let finished = false;
 function finalize(code, signal) {
   if (finished) return;
@@ -198,6 +331,14 @@ for (const sig of ["SIGTERM", "SIGINT"]) {
   });
 }
 
+saveMeta({ wrapperPid: process.pid });
+const child = spawn(meta.invocation.file, meta.invocation.args, {
+  cwd: meta.cwd,
+  stdio: ["ignore", logFd, logFd],
+  detached: true,
+});
+saveMeta({ childPid: child.pid });
+
 child.on("error", (err) => {
   try { fs.writeSync(logFd, "\\n[wrapper error] " + String(err && err.message || err) + "\\n"); } catch {}
   finalize(127, null);
@@ -216,13 +357,31 @@ export async function launchWorkflowLongTask(input: {
   command: string;
   cwd: string;
   runDir: string;
+  access: WorkflowLongTaskAccess;
   env?: NodeJS.ProcessEnv;
   forceDetached?: boolean;
+  signal?: AbortSignal;
 }): Promise<WorkflowLongTaskRecord> {
+  input.signal?.throwIfAborted();
+  let sandbox: Awaited<ReturnType<typeof buildWorkflowLongTaskSandbox>>;
+  try {
+    sandbox = await buildWorkflowLongTaskSandbox(input.access, input.cwd, input.signal);
+    input.signal?.throwIfAborted();
+    if (!(await runSandboxPreflight(sandbox, input.signal))) {
+      throw new WorkflowLongTaskSandboxError("无法启动 bubblewrap；请确认可使用非特权用户命名空间。");
+    }
+  } catch (error) {
+    input.signal?.throwIfAborted();
+    if (error instanceof WorkflowLongTaskSandboxError) throw error;
+    throw new WorkflowLongTaskSandboxError(`无法建立受管长任务沙盒：${(error as Error).message}`);
+  }
+  const invocation = { file: sandbox.file, args: [...sandbox.args, "--", "/bin/bash", "-c", input.command] };
   const taskId = sanitizeId(
-    input.taskId || `lt-${input.stage}-${Date.now().toString(36)}`,
+    input.taskId || `lt-${input.stage}-${randomUUID()}`,
     `lt-${Date.now().toString(36)}`,
   );
+  const useSystemd = !input.forceDetached && (await detectSystemdUser(input.env, input.signal));
+  input.signal?.throwIfAborted();
   const tasksDir = path.join(input.runDir, "longtasks");
   fs.mkdirSync(tasksDir, { recursive: true });
 
@@ -231,9 +390,9 @@ export async function launchWorkflowLongTask(input: {
   const wrapperPath = path.join(tasksDir, `${taskId}.wrapper.cjs`);
   const startedAt = new Date().toISOString();
 
-  const useSystemd = !input.forceDetached && (await detectSystemdUser(input.env));
-  const unitName = useSystemd
-    ? `tedcub-wf-${sanitizeId(input.runId, "run").slice(-16)}-${taskId.slice(0, 24)}.service`
+  const dispatchId = useSystemd ? randomUUID() : undefined;
+  const unitName = dispatchId
+    ? `tedcub-wf-${sanitizeId(input.runId, "run").slice(-16)}-${taskId.slice(0, 24)}-${dispatchId}.service`
     : undefined;
 
   const initialMeta: LongTaskMetaFile = {
@@ -246,27 +405,47 @@ export async function launchWorkflowLongTask(input: {
     ...(unitName ? { unitName } : {}),
     logPath,
     startedAt,
+    invocation,
   };
 
-  fs.writeFileSync(wrapperPath, buildWrapperRunnerScript(), { encoding: "utf8", mode: 0o700 });
+  fs.writeFileSync(wrapperPath, buildWrapperRunnerScript(), { encoding: "utf8", mode: 0o700, flag: "wx" });
   writeJsonAtomic(metaPath, initialMeta);
 
-  if (useSystemd && unitName) {
-    await execFileAsync(
-      "systemd-run",
-      [
-        "--user",
-        `--unit=${unitName}`,
-        "--collect",
-        "--service-type=simple",
-        `--working-directory=${input.cwd}`,
-        `--description=Tedcub workflow long task ${input.runId}/${taskId}`,
-        process.execPath,
-        wrapperPath,
-        metaPath,
-      ],
-      { timeout: 10_000, env: systemdEnv(input.env) },
-    );
+  let wrapperPid: number | undefined;
+  let dispatchError: unknown;
+  let pendingUnitDescription: string | undefined;
+  // Once dispatch begins, return the process identity so the caller can finish cancellation.
+  input.signal?.throwIfAborted();
+  if (unitName) {
+    const description = `Tedcub workflow long task ${input.runId}/${taskId} (${dispatchId})`;
+    const env = systemdEnv({ ...(input.env ?? process.env), LC_ALL: "C" });
+    try {
+      await execFileAsync(
+        "systemd-run",
+        [
+          "--user",
+          `--unit=${unitName}`,
+          "--collect",
+          "--service-type=simple",
+          `--working-directory=${input.cwd}`,
+          `--description=${description}`,
+          process.execPath,
+          wrapperPath,
+          metaPath,
+        ],
+        { timeout: 10_000, env },
+      );
+    } catch (error) {
+      const failure = error as NodeJS.ErrnoException & { stderr?: string };
+      if (failure.code === "EEXIST" || /\balready exists\b/i.test(failure.stderr ?? "")) {
+        throw new WorkflowLongTaskDispatchError(undefined, error);
+      }
+      // A client timeout can follow acceptance even while the user bus is unavailable.
+      const owner = await querySystemdDispatchOwner(unitName, description, env);
+      if (owner === "other") throw new WorkflowLongTaskDispatchError(undefined, error);
+      if (owner === "unknown") pendingUnitDescription = description;
+      dispatchError = error;
+    }
   } else {
     const child = spawn(process.execPath, [wrapperPath, metaPath], {
       cwd: input.cwd,
@@ -274,13 +453,15 @@ export async function launchWorkflowLongTask(input: {
       stdio: "ignore",
       env: input.env ?? process.env,
     });
+    await once(child, "spawn");
+    wrapperPid = child.pid;
     child.unref();
   }
 
   // Wait briefly for wrapper to record wrapperPid & childPid
   let meta = readJsonFile<LongTaskMetaFile>(metaPath) ?? initialMeta;
   for (let i = 0; i < 10 && !meta.childPid && meta.exitCode === undefined; i++) {
-    await new Promise((r) => setTimeout(r, 50));
+    await delay(50);
     meta = readJsonFile<LongTaskMetaFile>(metaPath) ?? meta;
   }
 
@@ -292,12 +473,13 @@ export async function launchWorkflowLongTask(input: {
     cwd: input.cwd,
     launchMode: useSystemd ? "systemd-user" : "detached",
     ...(unitName ? { unitName } : {}),
+    ...(pendingUnitDescription ? { pendingUnitDescription, summary: "systemd 单元归属待核实。" } : {}),
     pid: meta.childPid,
-    wrapperPid: meta.wrapperPid,
+    wrapperPid: meta.wrapperPid ?? wrapperPid,
     logPath,
     metaPath,
     status:
-      typeof meta.exitCode === "number"
+      !pendingUnitDescription && typeof meta.exitCode === "number"
         ? meta.exitCode === 0
           ? "done"
           : "failed"
@@ -310,6 +492,7 @@ export async function launchWorkflowLongTask(input: {
     completedAt: meta.completedAt ?? null,
     cleanupRequestedAt: null,
   };
+  if (dispatchError) throw new WorkflowLongTaskDispatchError(record, dispatchError);
   return record;
 }
 
@@ -353,12 +536,13 @@ export async function probeWorkflowLongTask(
   if (meta?.childPid) next.pid = meta.childPid;
   if (meta?.wrapperPid) next.wrapperPid = meta.wrapperPid;
 
-  // 1. Exit receipt always wins immediately
+  // 1. Exit receipt always wins immediately (including double-timeout units already collected by systemd)
   const receiptCode =
     typeof meta?.exitCode === "number" ? meta.exitCode : readLogExitReceipt(record.logPath);
   if (receiptCode !== null) {
     next.exitCode = receiptCode;
     next.status = receiptCode === 0 ? "done" : "failed";
+    delete next.pendingUnitDescription;
     next.completedAt = meta?.completedAt ?? new Date(nowMs).toISOString();
     next.processLostCount = 0;
     next.processLostFirstSeenAt = null;
@@ -367,6 +551,13 @@ export async function probeWorkflowLongTask(
         ? "长任务已正常退出（exitCode=0）。"
         : `长任务异常退出（exitCode=${receiptCode}）。`;
     return next;
+  }
+
+  if (next.unitName && next.pendingUnitDescription) {
+    const owner = await querySystemdDispatchOwner(next.unitName, next.pendingUnitDescription, options?.env);
+    if (owner === "unknown") return next;
+    if (owner === "other") return unownedSystemdDispatch(next);
+    delete next.pendingUnitDescription;
   }
 
   // 2. Check liveness via systemd unit (if systemd-user) and PIDs
@@ -387,6 +578,8 @@ export async function probeWorkflowLongTask(
     return next;
   }
 
+  if (next.cleanupRequestedAt || next.pendingUnitDescription) return next;
+
   // 3. Process and unit are gone with no receipt -> bounded lost-process grace convergence
   const lostCount = (next.processLostCount ?? 0) + 1;
   const firstSeenIso = next.processLostFirstSeenAt ?? new Date(nowMs).toISOString();
@@ -404,6 +597,40 @@ export async function probeWorkflowLongTask(
     next.summary = `疑似进程失联（第 ${lostCount}/${grace.minProbes} 次探活，宽限中）。`;
   }
   return next;
+}
+
+async function stopDetachedLongTask(task: WorkflowLongTaskRecord): Promise<void> {
+  const signalIfAlive = (pid: number | undefined, group: boolean, signal: NodeJS.Signals) => {
+    if (!pid || !isPidAlive(pid)) return;
+    try {
+      process.kill(group ? -pid : pid, signal);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ESRCH" || !group || !isPidAlive(pid)) return;
+      try { process.kill(pid, signal); } catch {}
+    }
+  };
+  const currentPids = () => {
+    const meta = readJsonFile<LongTaskMetaFile>(task.metaPath);
+    return { wrapperPid: meta?.wrapperPid ?? task.wrapperPid, pid: meta?.childPid ?? task.pid };
+  };
+  const signalTask = (signal: NodeJS.Signals) => {
+    const { wrapperPid, pid } = currentPids();
+    signalIfAlive(wrapperPid, false, signal);
+    signalIfAlive(pid, true, signal);
+  };
+  const waitForExit = async (timeout: number) => {
+    const deadline = performance.now() + timeout;
+    while (true) {
+      const { wrapperPid, pid } = currentPids();
+      if (!isPidAlive(wrapperPid) && !isPidAlive(pid)) return true;
+      if (performance.now() >= deadline) return false;
+      await delay(50);
+    }
+  };
+  signalTask("SIGTERM");
+  if (await waitForExit(2_000)) return;
+  signalTask("SIGKILL");
+  if (!(await waitForExit(1_000))) throw new Error("包装进程或业务进程尚未退出。");
 }
 
 /**
@@ -437,43 +664,62 @@ export async function cleanupOwnedLongTasks(
       continue;
     }
 
-    const copy: WorkflowLongTaskRecord = {
-      ...t,
-      cleanupRequestedAt: nowIso,
-      status: "stopped",
-      completedAt: nowIso,
-      summary: "工作流停止时已清理本 run 自建的本地长任务。",
-    };
+    const meta = readJsonFile<LongTaskMetaFile>(t.metaPath);
+    const receiptCode = typeof meta?.exitCode === "number" ? meta.exitCode : readLogExitReceipt(t.logPath);
+    if (receiptCode !== null) {
+      updated.push({
+        ...t,
+        pid: meta?.childPid ?? t.pid,
+        wrapperPid: meta?.wrapperPid ?? t.wrapperPid,
+        pendingUnitDescription: undefined,
+        exitCode: receiptCode,
+        status: receiptCode === 0 ? "done" : "failed",
+        completedAt: meta?.completedAt ?? nowIso,
+        processLostCount: 0,
+        processLostFirstSeenAt: null,
+        summary:
+          receiptCode === 0
+            ? "长任务已正常退出（exitCode=0）。"
+            : `长任务异常退出（exitCode=${receiptCode}）。`,
+      });
+      continue;
+    }
 
     try {
       if (t.launchMode === "systemd-user" && t.unitName) {
-        await execFileAsync("systemctl", ["--user", "stop", "--", t.unitName], {
-          timeout: 5000,
-          env: systemdEnv(env),
-        }).catch((err) => {
-          warnings.push(`systemctl stop ${t.unitName}: ${err instanceof Error ? err.message : String(err)}`);
-        });
-      }
-      if (t.pid && isPidAlive(t.pid)) {
-        try {
-          process.kill(-t.pid, "SIGTERM");
-        } catch {
-          try {
-            process.kill(t.pid, "SIGTERM");
-          } catch {}
+        if (t.pendingUnitDescription) {
+          const owner = await querySystemdDispatchOwner(t.unitName, t.pendingUnitDescription, env);
+          if (owner === "unknown") throw new Error("尚未确认 systemd 单元归属。");
+          if (owner === "other") {
+            updated.push(unownedSystemdDispatch(t));
+            continue;
+          }
         }
-      }
-      if (t.wrapperPid && isPidAlive(t.wrapperPid)) {
         try {
-          process.kill(t.wrapperPid, "SIGTERM");
-        } catch {}
+          await execFileAsync("systemctl", ["--user", "stop", "--", t.unitName], {
+            timeout: 5000,
+            env: systemdEnv(env),
+          });
+        } catch (error) {
+          const unit = await querySystemdUnitState(t.unitName, env);
+          if (unit?.activeState !== "inactive" && unit?.activeState !== "failed") throw error;
+        }
+      } else {
+        await stopDetachedLongTask(t);
       }
+      updated.push({
+        ...t,
+        pendingUnitDescription: undefined,
+        cleanupRequestedAt: nowIso,
+        status: "stopped",
+        completedAt: new Date().toISOString(),
+        summary: "工作流停止时已清理本 run 自建的本地长任务。",
+      });
       cleanedTaskIds.push(t.taskId);
     } catch (err) {
       warnings.push(`清理长任务 ${t.taskId} 失败：${err instanceof Error ? err.message : String(err)}`);
+      updated.push({ ...t, cleanupRequestedAt: nowIso, summary: "尚未确认长任务退出，可重试清理。" });
     }
-
-    updated.push(copy);
   }
 
   return {
@@ -536,12 +782,16 @@ export async function stopSingleOwnedLongTask(
   const stoppedTask = singleResult.tasks[0]!;
   const nextTasks = tasks.map((t, i) => (i === idx ? stoppedTask : { ...t }));
   return {
-    ok: true,
-    statusCode: 200,
+    ok: stoppedTask.status !== "running",
+    statusCode: stoppedTask.status === "running" ? 503 : 200,
     message:
       singleResult.warnings.length > 0
-        ? `已停止长任务 ${taskId}（告警：${singleResult.warnings.join("；")}）。`
-        : `已停止本 run 自建长任务 ${taskId}（${stoppedTask.launchMode}${stoppedTask.unitName ? ` / ${stoppedTask.unitName}` : ""}）。`,
+        ? `尚未确认长任务 ${taskId} 退出（${singleResult.warnings.join("；")}）。`
+        : stoppedTask.ownedByRun
+          ? stoppedTask.status === "stopped"
+            ? `已停止本 run 自建长任务 ${taskId}（${stoppedTask.launchMode}${stoppedTask.unitName ? ` / ${stoppedTask.unitName}` : ""}）。`
+            : `长任务 ${taskId} 已自然结束（${stoppedTask.status}${typeof stoppedTask.exitCode === "number" ? `, exitCode=${stoppedTask.exitCode}` : ""}），无需再停止。`
+          : `长任务 ${taskId} 未找到匹配的 systemd 单元。`,
     tasks: nextTasks,
     task: stoppedTask,
     warnings: singleResult.warnings,

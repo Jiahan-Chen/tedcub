@@ -39,6 +39,7 @@ import {
   detectSystemdUser,
   launchWorkflowLongTask,
   probeWorkflowLongTask,
+  WorkflowLongTaskSandboxError,
 } from "./workflow-longtask.js";
 import {
   buildDefaultWorkflowProfilesFile,
@@ -495,35 +496,13 @@ test("Phase 2.2: dual-track skills resolve, hash, inject prompts, enforce fronte
 // 3. Long-Task Isolation (systemd-user / detached), Lost-Process Grace, Scoped Cleanup
 // =========================================================================
 
-test("Phase 2.3: long-task launch, exit receipt, bounded lost-process convergence, and scoped cleanup", async () => {
+test("Phase 2.3: long-task launch, exit receipt, bounded lost-process convergence, and scoped cleanup", async (t) => {
   const runDir = mkTempDir("tedcub-wf2-lt-");
+  const cwd = path.join(runDir, "project");
+  const control = path.join(runDir, "control");
+  const access = { preset: "full-auto" as const, writableRoots: [cwd], controlDirectory: control };
   try {
-    // 1) Quick exiting task -> receipt captured immediately
-    const quick = await launchWorkflowLongTask({
-      runId: "wf_test_lt",
-      stage: "backend",
-      taskId: "quick-ok",
-      command: "echo HELLO_LT && exit 0",
-      cwd: runDir,
-      runDir,
-      forceDetached: true,
-    });
-    assert.equal(quick.ownedByRun, true);
-    assert.equal(quick.launchMode, "detached");
-
-    let probed = quick;
-    for (let i = 0; i < 30; i++) {
-      probed = await probeWorkflowLongTask(probed);
-      if (probed.status !== "running") break;
-      await new Promise((r) => setTimeout(r, 100));
-    }
-    assert.equal(probed.status, "done");
-    assert.equal(probed.exitCode, 0);
-    const logContent = fs.readFileSync(probed.logPath, "utf8");
-    assert.ok(logContent.includes("HELLO_LT"));
-    assert.ok(logContent.includes("__TEDCUB_EXIT:0__"));
-
-    // 2) Bounded grace period on lost process without receipt
+    // Bounded grace period on lost process without receipt
     const ghostRecord = {
       taskId: "ghost-1",
       runId: "wf_test_lt",
@@ -554,14 +533,43 @@ test("Phase 2.3: long-task launch, exit receipt, bounded lost-process convergenc
     assert.equal(p2.status, "failed", "Second lost probe past minMs converges to failed");
     assert.match(p2.summary || "", /process_lost_without_receipt/);
 
-    // 3) Scoped cleanup stops ONLY ownedByRun tasks and skips external tasks
+    // Live launch and exit receipts require the OS sandbox.
+    fs.mkdirSync(cwd);
+    let quick;
+    try {
+      quick = await launchWorkflowLongTask({
+        runId: "wf_test_lt", stage: "backend", taskId: "quick-ok", command: "echo HELLO_LT && exit 0",
+        cwd, runDir: control, access, forceDetached: true,
+      });
+    } catch (error) {
+      if (!(error instanceof WorkflowLongTaskSandboxError)) throw error;
+      assert.equal(fs.existsSync(control), false);
+      return t.skip(error.message);
+    }
+    assert.equal(quick.ownedByRun, true);
+    assert.equal(quick.launchMode, "detached");
+
+    let probed = quick;
+    for (let i = 0; i < 30; i++) {
+      probed = await probeWorkflowLongTask(probed);
+      if (probed.status !== "running") break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(probed.status, "done");
+    assert.equal(probed.exitCode, 0);
+    const logContent = fs.readFileSync(probed.logPath, "utf8");
+    assert.ok(logContent.includes("HELLO_LT"));
+    assert.ok(logContent.includes("__TEDCUB_EXIT:0__"));
+
+    // Scoped cleanup stops ONLY ownedByRun tasks and skips external tasks
     const sleepTask = await launchWorkflowLongTask({
       runId: "wf_test_lt",
       stage: "backend",
       taskId: "long-sleep",
       command: "sleep 60",
-      cwd: runDir,
-      runDir,
+      cwd,
+      runDir: control,
+      access,
       forceDetached: true,
     });
     const externalRecord = {
@@ -576,7 +584,7 @@ test("Phase 2.3: long-task launch, exit receipt, bounded lost-process convergenc
     assert.equal(cleaned.tasks[0]!.status, "stopped");
     assert.equal(cleaned.tasks[1]!.status, "running");
 
-    // 4) If systemd --user is available on this Linux host, smoke-test systemd-user mode too!
+    // If systemd --user is available on this Linux host, smoke-test systemd-user mode too.
     const hasSystemd = await detectSystemdUser();
     if (hasSystemd) {
       const sdTask = await launchWorkflowLongTask({
@@ -584,8 +592,9 @@ test("Phase 2.3: long-task launch, exit receipt, bounded lost-process convergenc
         stage: "backend",
         taskId: "sd-smoke",
         command: "echo SYSTEMD_USER_OK && exit 0",
-        cwd: runDir,
-        runDir,
+        cwd,
+        runDir: control,
+        access,
         forceDetached: false,
       });
       assert.equal(sdTask.launchMode, "systemd-user");
@@ -704,6 +713,7 @@ test("Phase 2.5: Claude Agent SDK and Codex App-Server parameter mapping and tra
     cwd: "/tmp",
     authPreset: "workspace",
     rawSessionId: "sess-123",
+    additionalDirectories: ["/media/data"],
     mcpServers: [{ name: "tedcub", type: "http", url: "http://127.0.0.1:3789/mcp" }],
     abortController: new AbortController(),
   });
@@ -711,18 +721,20 @@ test("Phase 2.5: Claude Agent SDK and Codex App-Server parameter mapping and tra
   assert.equal(claudeOpts.effort, "high");
   assert.equal(claudeOpts.permissionMode, "acceptEdits");
   assert.equal(claudeOpts.resume, "sess-123");
+  assert.deepEqual(claudeOpts.additionalDirectories, ["/media/data"]);
 
+  const granular = { granular: { mcp_elicitations: true, rules: false, sandbox_approval: false } };
   // Codex App-Server permission mapping & thread/turn param builders
   assert.deepEqual(mapAuthPresetToCodexAppServer("readonly"), {
     approvalPolicy: "on-request",
     sandbox: "read-only",
   });
   assert.deepEqual(mapAuthPresetToCodexAppServer("workspace"), {
-    approvalPolicy: "never",
+    approvalPolicy: granular,
     sandbox: "workspace-write",
   });
   assert.deepEqual(mapAuthPresetToCodexAppServer("full-auto"), {
-    approvalPolicy: "never",
+    approvalPolicy: granular,
     sandbox: "danger-full-access",
   });
 
@@ -739,7 +751,7 @@ test("Phase 2.5: Claude Agent SDK and Codex App-Server parameter mapping and tra
   });
   assert.equal(threadParams.model, "gpt-5.4");
   assert.equal(threadParams.sandbox, "workspace-write");
-  assert.equal(threadParams.approvalPolicy, "never");
+  assert.deepEqual(threadParams.approvalPolicy, granular);
 
   const turnParams = buildCodexAppServerTurnParams({
     threadId: "thr_1",
@@ -751,6 +763,14 @@ test("Phase 2.5: Claude Agent SDK and Codex App-Server parameter mapping and tra
   assert.equal(turnParams.threadId, "thr_1");
   assert.equal(turnParams.effort, "high");
   assert.deepEqual(turnParams.input, [{ type: "text", text: "Hello", text_elements: [] }]);
+
+  const turn = { threadId: "thr_1", prompt: "check", cwd: "/tmp" };
+  assert.deepEqual(buildCodexAppServerTurnParams({
+    ...turn, authPreset: "workspace", additionalDirectories: ["/media/data"],
+  }).sandboxPolicy, { type: "workspaceWrite", writableRoots: ["/media/data"], networkAccess: false });
+  assert.deepEqual(buildCodexAppServerTurnParams({
+    ...turn, authPreset: "readonly",
+  }).sandboxPolicy, { type: "readOnly", networkAccess: false });
 
   // Transport override forces clean null fallback to CLI
   const prevClaude = process.env.TEDCUB_CLAUDE_TRANSPORT;
@@ -824,7 +844,7 @@ test("Phase A.1: built-in 11 hub-* skills & 5-stage default available whitelists
 
 test("Phase A.2: tedcub_workflow exposes start_longtask / list_longtasks / stop_longtask with cwd boundary, stage scoping, and ownedByRun guard", async () => {
   const dataDir = mkTempDir("tedcub-wfa-lt-data-");
-  const repoDir = initTempGitRepo();
+  const repoDir = mkTempDir("tedcub-wfa-lt-project-");
   const outsideDir = mkTempDir("tedcub-wfa-outside-");
   const hubLessonsDir = mkTempDir("tedcub-wfa-lessons-");
   const kernel = new SopKernel({
@@ -855,6 +875,12 @@ test("Phase A.2: tedcub_workflow exposes start_longtask / list_longtasks / stop_
       dataDir,
       hubLessonsDir,
       getEnabledModes: () => new Set(["openai-compatible"]),
+      launchLongTask: async (input) => ({
+        taskId: input.taskId ?? "fixture", runId: input.runId, stage: input.stage,
+        command: input.command, cwd: input.cwd, launchMode: "detached", ownedByRun: true,
+        logPath: path.join(input.runDir, "mock-task.log"), metaPath: path.join(input.runDir, "mock-task.json"),
+        status: "running", startedAt: new Date().toISOString(),
+      }),
       wakeProjectBotForGate: ({ runId, gate }) => {
         void runner.answerGate({
           runId,
@@ -866,7 +892,7 @@ test("Phase A.2: tedcub_workflow exposes start_longtask / list_longtasks / stop_
       },
       executeTurn: async (req) => {
         if (req.stage === "research") {
-          assert.ok(req.prompt.includes("start_longtask"));
+          assert.ok(!req.prompt.includes("start_longtask"));
           return { ok: true, text: "Contract ready" };
         }
         if (req.stage === "backend" || req.stage === "frontend") {
@@ -874,7 +900,7 @@ test("Phase A.2: tedcub_workflow exposes start_longtask / list_longtasks / stop_
           return { ok: true, text: `${req.stage} done` };
         }
         if (req.stage === "review") {
-          assert.ok(req.prompt.includes("start_longtask"));
+          assert.ok(!req.prompt.includes("start_longtask"));
           reviewCalls += 1;
           // Round 1 blocking -> Round 2 pass so retrospective extracts a real signal
           if (reviewCalls === 1) {
@@ -899,6 +925,7 @@ test("Phase A.2: tedcub_workflow exposes start_longtask / list_longtasks / stop_
       projectRoot: repoDir,
       task: "Phase A tool & retrospective verification",
       profile: "magpie-only",
+      hostAccess: true,
       useWorktree: false,
       gateMode: "bot-auto",
     });
@@ -930,6 +957,17 @@ test("Phase A.2: tedcub_workflow exposes start_longtask / list_longtasks / stop_
     assert.ok(backendTools.some((t) => t.name === "tedcub_workflow"));
     assert.ok(reviewTools.some((t) => t.name === "tedcub_workflow"));
     assert.ok(reviewTools.some((t) => t.name === "tedcub_workflow_submit_review"));
+
+    for (const stage of ["research", "review", "summary"] as const) {
+      const roomId = finished.stages[stage].activeSubRoomId!;
+      for (const action of ["start_longtask", "stop_longtask"]) {
+        const denied = await executeWorkflowTool(kernel, roomId, {
+          action, stage: "backend", command: "echo blocked", taskId: "blocked",
+        }, host);
+        assert.equal(denied.ok, false);
+        assert.match(denied.text, /只读/);
+      }
+    }
 
     // Stage sub-room cannot start nested runs or stop parent run
     const deniedStart = await executeWorkflowTool(
@@ -971,6 +1009,21 @@ test("Phase A.2: tedcub_workflow exposes start_longtask / list_longtasks / stop_
     const latestRun = runner.getRun(finished.runId)!;
     assert.equal(latestRun.longTasks?.length, 1);
     const taskId = latestRun.longTasks![0]!.taskId;
+
+    const unrelatedRoom = kernel.createRoom({ name: "Other project", kind: "direct" });
+    const frontendSubRoomId = finished.stages.frontend.activeSubRoomId!;
+    const foreignStart = await executeWorkflowTool(kernel, unrelatedRoom.id, {
+      action: "start_longtask", runId: finished.runId, stage: "backend", command: "printf blocked",
+    }, host);
+    assert.match(foreignStart.text, /无权/);
+    for (const roomId of [unrelatedRoom.id, frontendSubRoomId]) {
+      const foreignStop = await executeWorkflowTool(kernel, roomId, {
+        action: "stop_longtask", runId: finished.runId, taskId,
+      }, host);
+      assert.equal(foreignStop.ok, false);
+      assert.match(foreignStop.text, /无权/);
+    }
+    assert.deepEqual(runner.getRun(finished.runId)!.longTasks, latestRun.longTasks);
 
     // stop_longtask terminates owned task
     const stopped = await executeWorkflowTool(
