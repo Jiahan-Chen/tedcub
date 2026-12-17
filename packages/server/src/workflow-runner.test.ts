@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { SopKernel, isHiddenChildSubRoom, WORKFLOW_STAGE_MARKER } from "@chat-sop/sop-kernel";
 import type { WorkflowModelCandidate, WorkflowRunState, WorkflowStageId } from "@chat-sop/sop-kernel";
 import { buildCliInvocation, resolveCodexNonExecServerRequest } from "@chat-sop/harness-pi";
@@ -140,11 +141,14 @@ test("workflow-profiles defaults map local-only & magpie-only to Magpie openai-c
       profilesFile.profiles["magpie-only"].stages.research.primary.baseUrl,
       MAGPIE_DEFAULT_BASE_URL,
     );
-    assert.equal(profilesFile.concurrencyLimits?.["claude-cli"], 1);
-    assert.equal(profilesFile.concurrencyLimits?.["codex-cli"], 1);
-    assert.equal(profilesFile.concurrencyLimits?.["gemini-cli"], 1);
-    assert.equal(profilesFile.concurrencyLimits?.["local-model"], 1);
-    assert.equal(profilesFile.concurrencyLimits?.["openai-compatible"], 4);
+    assert.deepEqual(profilesFile.concurrencyLimits, {
+      "claude-cli": 3,
+      "codex-cli": 3,
+      "gemini-cli": 3,
+      "local-model": 2,
+      ollama: 2,
+      "openai-compatible": 4,
+    });
 
     assert.equal(
       resolveConcurrencyBucket({ mode: "openai-compatible", model: "local-model/local-current" }),
@@ -155,7 +159,7 @@ test("workflow-profiles defaults map local-only & magpie-only to Magpie openai-c
       "openai-compatible",
     );
 
-    // Concurrency gate enforces strict cap=1 for local-model while queuing second waiter
+    // Two slots are available, so only the third task queues.
     const gate = new ProviderConcurrencyGate(profilesFile.concurrencyLimits);
     let active = 0;
     let peak = 0;
@@ -174,16 +178,157 @@ test("workflow-profiles defaults map local-only & magpie-only to Magpie openai-c
       active += 1;
       peak = Math.max(peak, active);
       events.push(`start:${label}`);
-      await new Promise((r) => setTimeout(r, 40));
+      await delay(40);
       events.push(`end:${label}`);
       active -= 1;
       release();
     };
 
     await Promise.all([runSlot("A"), runSlot("B"), runSlot("C")]);
-    assert.equal(peak, 1, "local-model concurrency must never exceed 1");
-    assert.ok(observedQueue >= 1, "subsequent tasks must wait in queue");
-    assert.deepEqual(events, ["start:A", "end:A", "start:B", "end:B", "start:C", "end:C"]);
+    assert.equal(peak, 2);
+    assert.equal(observedQueue, 1);
+    assert.deepEqual(events.slice(0, 2), ["start:A", "start:B"]);
+    assert.ok(events.indexOf("start:C") > events.indexOf("end:A"));
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+const localCandidate = { mode: "openai-compatible", model: "local-model/local-current" } as const;
+
+test("ProviderConcurrencyGate raises 1 to 3 and admits live waiters in FIFO order", async () => {
+  const gate = new ProviderConcurrencyGate({ "local-model": 1 });
+  const first = await gate.acquire(localCandidate);
+  const admitted: string[] = [];
+  const controller = new AbortController();
+  const second = gate.acquire(localCandidate).then((release) => {
+    admitted.push("second");
+    return release;
+  });
+  const canceled = assert.rejects(
+    gate.acquire(localCandidate, { signal: controller.signal }),
+    /workflow_concurrency_aborted/,
+  );
+  const third = gate.acquire(localCandidate).then((release) => {
+    admitted.push("third");
+    return release;
+  });
+  const fourth = gate.acquire(localCandidate);
+  controller.abort();
+  await canceled;
+
+  gate.updateLimits({ "local-model": 3 });
+  assert.deepEqual(gate.getSnapshot()["local-model"], { limit: 3, active: 3, queued: 1 });
+  const [releaseSecond, releaseThird] = await Promise.all([second, third]);
+  assert.deepEqual(admitted, ["second", "third"]);
+  first();
+  first();
+  const releaseFourth = await fourth;
+  assert.deepEqual(gate.getSnapshot()["local-model"], { limit: 3, active: 3, queued: 0 });
+  releaseSecond();
+  releaseThird();
+  releaseFourth();
+});
+
+test("ProviderConcurrencyGate lowers 3 to 1 without admitting queued work until all old slots release", async () => {
+  const gate = new ProviderConcurrencyGate({ "local-model": 3 });
+  const active = await Promise.all(Array.from({ length: 3 }, () => gate.acquire(localCandidate)));
+  const waiting = gate.acquire(localCandidate);
+  gate.updateLimits({ "local-model": 1 });
+  for (let i = 0; i < 2; i++) {
+    active[i]();
+    assert.deepEqual(gate.getSnapshot()["local-model"], { limit: 1, active: 2 - i, queued: 1 });
+  }
+  active[2]();
+  const release = await waiting;
+  assert.deepEqual(gate.getSnapshot()["local-model"], { limit: 1, active: 1, queued: 0 });
+  release();
+
+  gate.updateLimits({ "local-model": NaN, "claude-cli": 0, "codex-cli": -2, "gemini-cli": Infinity });
+  for (const bucket of ["local-model", "claude-cli", "codex-cli", "gemini-cli"]) {
+    assert.equal(gate.getLimit(bucket), 1);
+  }
+  gate.updateLimits();
+  assert.equal(gate.getLimit("local-model"), 2);
+});
+
+async function waitForProfilesReload(check: () => boolean): Promise<void> {
+  const deadline = Date.now() + 3000;
+  while (!check()) {
+    assert.ok(Date.now() < deadline, "timed out waiting for workflow profile reload");
+    await delay(20);
+  }
+}
+
+test("WorkflowRunner watches atomic profile replacements, retains valid state on malformed JSON, and recovers", async (t) => {
+  const dataDir = makeTempDir("tedcub-wf-profile-reload-");
+  const kernel = makeKernel(dataDir);
+  const profilesPath = path.join(dataDir, "workflow-profiles.json");
+  const writeProfiles = (limit: number, active: string, atomic: boolean) => {
+    const content = JSON.stringify({ active, concurrencyLimits: { "local-model": limit } });
+    if (atomic) {
+      fs.writeFileSync(`${profilesPath}.new`, content);
+      fs.renameSync(`${profilesPath}.new`, profilesPath);
+    } else {
+      fs.writeFileSync(profilesPath, content);
+    }
+  };
+  writeProfiles(1, "local-only", false);
+  const runner = new WorkflowRunner({ kernel, dataDir });
+  const warn = t.mock.method(console, "warn", () => {});
+  try {
+    const gate = runner.getConcurrencyGate();
+    const first = await gate.acquire(localCandidate);
+    const second = gate.acquire(localCandidate);
+    const third = gate.acquire(localCandidate);
+
+    writeProfiles(2, "magpie-only", true);
+    await waitForProfilesReload(() => gate.getSnapshot()["local-model"].active === 2);
+    const releaseSecond = await second;
+    assert.deepEqual(gate.getSnapshot()["local-model"], { limit: 2, active: 2, queued: 1 });
+
+    const broken = '{"concurrencyLimits":';
+    fs.writeFileSync(profilesPath, broken);
+    await waitForProfilesReload(() => warn.mock.callCount() > 0);
+    assert.match(String(warn.mock.calls[0].arguments[0]), /workflow-profiles\.json/);
+    assert.deepEqual(gate.getSnapshot()["local-model"], { limit: 2, active: 2, queued: 1 });
+    assert.equal(runner.getProfilesFile().active, "magpie-only");
+    assert.equal(runner.getProfilesFile().concurrencyLimits?.["local-model"], 2);
+    assert.equal(fs.readFileSync(profilesPath, "utf8"), broken);
+
+    writeProfiles(3, "default", true);
+    await waitForProfilesReload(() => gate.getSnapshot()["local-model"].active === 3);
+    const releaseThird = await third;
+    first();
+    releaseSecond();
+    releaseThird();
+
+    runner.dispose();
+    writeProfiles(1, "local-only", false);
+    await delay(300);
+    assert.equal(gate.getLimit("local-model"), 3, "dispose stops automatic reloads");
+    assert.equal(runner.getProfilesFile().active, "local-only");
+    assert.equal(gate.getLimit("local-model"), 1, "explicit read synchronizes the gate");
+  } finally {
+    runner.dispose();
+    kernel.dispose();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("WorkflowRunner's watcher does not keep an idle Node process alive", () => {
+  const dataDir = makeTempDir("tedcub-wf-profile-exit-");
+  try {
+    execFileSync(process.execPath, [
+      "--import", "tsx", "--input-type=module", "-e", `
+        import { SopKernel } from "@chat-sop/sop-kernel";
+        import { WorkflowRunner } from ${JSON.stringify(new URL("./workflow-runner.ts", import.meta.url).href)};
+        const dataDir = process.argv[1];
+        const kernel = new SopKernel({ dataDir, rolloverSoftTokenLimit: 200_000, rolloverWindowTurns: 8 });
+        new WorkflowRunner({ kernel, dataDir });
+        kernel.dispose();
+      `, dataDir,
+    ], { stdio: "inherit", timeout: 5000 });
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
@@ -819,7 +964,7 @@ test("Model candidate failover marks attempt 1 sub-room superseded and succeeds 
   }
 });
 
-test("Multi-draft concurrent runs in same direct project room stay isolated and honor local-model concurrency cap", async () => {
+test("Multi-draft concurrent runs in same direct project room stay isolated and honor local-model concurrency cap", async (t) => {
   const dataDir = makeTempDir("tedcub-wf-multi-data-");
   const repoDir = makeTempDir("tedcub-wf-multi-repo-");
   const worktreeBaseDir = makeTempDir("tedcub-wf-multi-wt-");
@@ -865,41 +1010,35 @@ test("Multi-draft concurrent runs in same direct project room stay isolated and 
         return { ok: true, text: `done ${req.runId}/${req.stage}` };
       },
     });
+    t.after(() => runner.dispose());
 
-    const [runA, runB] = await Promise.all([
+    const runs = await Promise.all(["Draft A", "Draft B", "Draft C"].map((task) =>
       runner.startRun({
         projectRoomId: projectRoom.id,
         projectRoot: repoDir,
-        task: "Draft A",
+        task,
         profile: "local-only",
         useWorktree: true,
         skipFrontend: true,
         gateMode: "human",
-      }),
-      runner.startRun({
-        projectRoomId: projectRoom.id,
-        projectRoot: repoDir,
-        task: "Draft B",
-        profile: "local-only",
-        useWorktree: true,
-        skipFrontend: true,
-        gateMode: "human",
-      }),
-    ]);
+      })));
 
-    const [settledA, settledB] = await Promise.all([
-      runner.waitForSettled(runA.runId, 20_000),
-      runner.waitForSettled(runB.runId, 20_000),
-    ]);
+    const settled = await Promise.all(runs.map((run) => runner.waitForSettled(run.runId, 20_000)));
 
-    assert.equal(settledA?.status, "waiting_gate");
-    assert.equal(settledB?.status, "waiting_gate");
-    assert.equal(peakLocal, 1, "local-model concurrency across concurrent runs must never exceed 1");
-    assert.notEqual(settledA?.worktrees.backend?.path, settledB?.worktrees.backend?.path);
-    assert.notEqual(settledA?.worktrees.backend?.branch, settledB?.worktrees.backend?.branch);
-    assert.ok(fs.existsSync(path.join(settledA!.worktrees.backend!.path, "backend", `${runA.runId}.txt`)));
-    assert.ok(!fs.existsSync(path.join(settledA!.worktrees.backend!.path, "backend", `${runB.runId}.txt`)));
-    assert.ok(fs.existsSync(path.join(settledB!.worktrees.backend!.path, "backend", `${runB.runId}.txt`)));
+    assert.equal(peakLocal, 2, "three concurrent drafts must share two local-model slots");
+    assert.equal(new Set(settled.map((run) => run?.worktrees.backend?.path)).size, runs.length);
+    assert.equal(new Set(settled.map((run) => run?.worktrees.backend?.branch)).size, runs.length);
+    for (const run of settled) {
+      assert.equal(run?.status, "waiting_gate");
+      const worktree = run.worktrees.backend;
+      assert.ok(worktree);
+      for (const draft of runs) {
+        assert.equal(
+          fs.existsSync(path.join(worktree.path, "backend", `${draft.runId}.txt`)),
+          draft.runId === run.runId,
+        );
+      }
+    }
 
     // Sidebar still shows only the single projectRoom
     const allRooms = kernel.listRooms();
@@ -907,8 +1046,7 @@ test("Multi-draft concurrent runs in same direct project room stay isolated and 
     const visible = allRooms.filter((r) => !isHiddenChildSubRoom(r, activeParentIds));
     assert.deepEqual(visible.map((r) => r.id), [projectRoom.id]);
 
-    // Cleanup both runs
-    for (const id of [runA.runId, runB.runId]) {
+    for (const { runId: id } of runs) {
       await runner.stopRun(id, "cleanup");
       await runner.finalizeRun({ runId: id, action: "cleanup_worktrees", force: true });
     }

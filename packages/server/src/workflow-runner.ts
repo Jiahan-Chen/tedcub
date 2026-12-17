@@ -65,7 +65,9 @@ import {
 import {
   loadOrInitWorkflowProfiles,
   ProviderConcurrencyGate,
+  readWorkflowProfilesFile,
   resolveStageCandidateChain,
+  resolveWorkflowProfilesPath,
   validateProfileAgainstEnabledModes,
   WORKFLOW_STAGE_ORDER,
 } from "./workflow-profiles.js";
@@ -267,8 +269,11 @@ interface RunExecutionContext {
 export class WorkflowRunner {
   private readonly deps: WorkflowRunnerDeps;
   private readonly store: WorkflowRunStore;
+  private readonly profilesPath: string;
   private profilesFile: WorkflowProfilesFile;
-  private concurrencyGate: ProviderConcurrencyGate;
+  private readonly concurrencyGate: ProviderConcurrencyGate;
+  private profilesWatcher?: fs.FSWatcher;
+  private profilesReloadTimer?: ReturnType<typeof setTimeout>;
   private readonly runs = new Map<string, WorkflowRunState>();
   private readonly execContexts = new Map<string, RunExecutionContext>();
   private readonly pendingAutoResumeTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -285,6 +290,7 @@ export class WorkflowRunner {
   constructor(deps: WorkflowRunnerDeps) {
     this.deps = deps;
     this.store = new WorkflowRunStore(deps.dataDir);
+    this.profilesPath = resolveWorkflowProfilesPath(deps.dataDir);
     this.profilesFile = loadOrInitWorkflowProfiles(deps.dataDir);
     this.concurrencyGate = new ProviderConcurrencyGate(this.profilesFile.concurrencyLimits);
 
@@ -325,6 +331,30 @@ export class WorkflowRunner {
         }
       }
     }
+    this.watchProfilesFile();
+  }
+
+  private watchProfilesFile(): void {
+    const filename = path.basename(this.profilesPath);
+    try {
+      const watcher = fs.watch(path.dirname(this.profilesPath), (_event, changedFilename) => {
+        if (changedFilename !== filename || this.profilesWatcher !== watcher) return;
+        clearTimeout(this.profilesReloadTimer);
+        this.profilesReloadTimer = setTimeout(() => {
+          this.profilesReloadTimer = undefined;
+          this.getProfilesFile();
+        }, 200);
+        this.profilesReloadTimer.unref();
+      });
+      watcher.on("error", () => {
+        console.warn(`[WorkflowRunner] Watch failed for ${this.profilesPath}, using on-demand reloads`);
+        watcher.close();
+        if (this.profilesWatcher === watcher) this.profilesWatcher = undefined;
+      });
+      this.profilesWatcher = watcher.unref();
+    } catch {
+      console.warn(`[WorkflowRunner] Could not watch ${this.profilesPath}, using on-demand reloads`);
+    }
   }
 
   private scheduleRestartAutoResume(runId: string, delayMs: number): void {
@@ -357,6 +387,10 @@ export class WorkflowRunner {
   }
 
   dispose(): void {
+    this.profilesWatcher?.close();
+    this.profilesWatcher = undefined;
+    clearTimeout(this.profilesReloadTimer);
+    this.profilesReloadTimer = undefined;
     for (const timer of this.pendingAutoResumeTimers.values()) {
       clearTimeout(timer);
     }
@@ -364,7 +398,12 @@ export class WorkflowRunner {
   }
 
   getProfilesFile(): WorkflowProfilesFile {
-    this.profilesFile = loadOrInitWorkflowProfiles(this.deps.dataDir);
+    try {
+      this.profilesFile = readWorkflowProfilesFile(this.profilesPath);
+      this.concurrencyGate.updateLimits(this.profilesFile.concurrencyLimits);
+    } catch {
+      console.warn(`[WorkflowRunner] Could not read ${this.profilesPath}, retaining the last valid profiles`);
+    }
     return this.profilesFile;
   }
 

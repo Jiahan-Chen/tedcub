@@ -5354,6 +5354,7 @@ function handleGracefulShutdown(signal: string, exitCode = 0): void {
   quotaMonitor.close();
   stopPeriodicWhitelistReaper();
   schedulerRunner.stop();
+  workflowRunner.dispose();
   lanListenerManager.dispose();
   sleepGuard.dispose();
   iosSimulatorPlugin.disposeSync();

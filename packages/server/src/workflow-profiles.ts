@@ -19,11 +19,11 @@ export const WORKFLOW_STAGE_ORDER: WorkflowStageId[] = [
 export const MAGPIE_DEFAULT_BASE_URL = "http://127.0.0.1:3425/v1";
 
 export const DEFAULT_CONCURRENCY_LIMITS: Record<string, number> = {
-  "claude-cli": 1,
-  "codex-cli": 1,
-  "gemini-cli": 1,
-  "local-model": 1,
-  ollama: 1,
+  "claude-cli": 3,
+  "codex-cli": 3,
+  "gemini-cli": 3,
+  "local-model": 2,
+  ollama: 2,
   "openai-compatible": 4,
 };
 
@@ -90,7 +90,7 @@ export function buildDefaultWorkflowProfilesFile(): WorkflowProfilesFile {
     concurrencyLimits: { ...DEFAULT_CONCURRENCY_LIMITS },
     profiles: {
       default: {
-        description: "原生三巨头（带三级候选链，消费级订阅默认单并发防风控）",
+        description: "原生三巨头（带三级候选链）",
         stages: {
           research: {
             primary: { mode: "gemini-cli", model: "gemini-4-neon-high", effort: "high" },
@@ -145,7 +145,7 @@ export function buildDefaultWorkflowProfilesFile(): WorkflowProfilesFile {
         },
       },
       "local-only": {
-        description: "全本地（Magpie 直连 Pi Harness，不经过 codex-cli，单并发保护显存）",
+        description: "全本地（Magpie 直连 Pi Harness，不经过 codex-cli）",
         stages: {
           research: {
             primary: { mode: "openai-compatible", model: "local-model/local-current", baseUrl: MAGPIE_DEFAULT_BASE_URL },
@@ -279,6 +279,14 @@ export function normalizeProfilesFile(raw: unknown): WorkflowProfilesFile {
   };
 }
 
+export function readWorkflowProfilesFile(filePath: string): WorkflowProfilesFile {
+  const parsed: unknown = JSON.parse(fs.readFileSync(filePath, "utf8"));
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Expected a workflow profiles object");
+  }
+  return normalizeProfilesFile(parsed);
+}
+
 export function loadOrInitWorkflowProfiles(dataDir: string): WorkflowProfilesFile {
   const filePath = resolveWorkflowProfilesPath(dataDir);
   if (!fs.existsSync(filePath)) {
@@ -290,9 +298,9 @@ export function loadOrInitWorkflowProfiles(dataDir: string): WorkflowProfilesFil
     return defaults;
   }
   try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
-    return normalizeProfilesFile(parsed);
+    return readWorkflowProfilesFile(filePath);
   } catch {
+    console.warn(`[WorkflowRunner] Could not read ${filePath}, using built-in profiles at startup`);
     return buildDefaultWorkflowProfilesFile();
   }
 }
@@ -369,16 +377,22 @@ interface PendingWaiter {
 }
 
 /**
- * Per-provider concurrency semaphore protecting consumer subscription accounts (claude/codex/gemini = 1)
- * and local GPU VRAM (local-model = 1) while allowing higher concurrency for cloud APIs (openai-compatible = 4).
+ * Per-provider semaphore with FIFO waiting and live limit changes.
  */
 export class ProviderConcurrencyGate {
-  private readonly limits: Record<string, number>;
+  private limits: Record<string, number>;
   private readonly inFlight = new Map<string, number>();
   private readonly queues = new Map<string, PendingWaiter[]>();
 
   constructor(limits?: Record<string, number>) {
     this.limits = { ...DEFAULT_CONCURRENCY_LIMITS, ...(limits || {}) };
+  }
+
+  updateLimits(nextLimits?: Record<string, number>): void {
+    this.limits = { ...DEFAULT_CONCURRENCY_LIMITS, ...nextLimits };
+    for (const bucket of this.queues.keys()) {
+      this.admitWaiters(bucket);
+    }
   }
 
   getLimit(bucket: string): number {
@@ -426,9 +440,7 @@ export class ProviderConcurrencyGate {
       return this.makeRelease(bucket);
     }
 
-    const q = this.queues.get(bucket) || [];
-    this.queues.set(bucket, q);
-    const position = q.length + 1;
+    const position = (this.queues.get(bucket)?.length ?? 0) + 1;
     const reason =
       bucket === "local-model"
         ? `等待本地模型显存槽位（排队第 ${position} 位，并发上限 ${limit}）`
@@ -436,9 +448,16 @@ export class ProviderConcurrencyGate {
     options?.onQueued?.({ bucket, position, limit, reason });
 
     await new Promise<void>((resolve, reject) => {
+      if (options?.signal?.aborted) {
+        reject(new Error("workflow_concurrency_aborted"));
+        return;
+      }
+      const q = this.queues.get(bucket) || [];
+      this.queues.set(bucket, q);
       const onAbort = () => {
         const idx = q.indexOf(waiter);
         if (idx >= 0) q.splice(idx, 1);
+        if (q.length === 0) this.queues.delete(bucket);
         reject(new Error("workflow_concurrency_aborted"));
       };
       const waiter: PendingWaiter = {
@@ -458,9 +477,22 @@ export class ProviderConcurrencyGate {
         options.signal.addEventListener("abort", onAbort, { once: true });
       }
       q.push(waiter);
+      this.admitWaiters(bucket);
     });
 
     return this.makeRelease(bucket);
+  }
+
+  private admitWaiters(bucket: string): void {
+    const queue = this.queues.get(bucket);
+    if (!queue?.length) return;
+    const limit = this.getLimit(bucket);
+    let active = this.inFlight.get(bucket) || 0;
+    while (queue.length > 0 && active < limit) {
+      this.inFlight.set(bucket, ++active);
+      queue.shift()!.resolve();
+    }
+    if (queue.length === 0) this.queues.delete(bucket);
   }
 
   private makeRelease(bucket: string): () => void {
@@ -468,19 +500,13 @@ export class ProviderConcurrencyGate {
     return () => {
       if (released) return;
       released = true;
-      const q = this.queues.get(bucket);
-      if (q && q.length > 0) {
-        const next = q.shift()!;
-        // Transfer slot directly without decrementing inFlight.
-        next.resolve();
-        return;
-      }
       const prev = this.inFlight.get(bucket) || 0;
       if (prev <= 1) {
         this.inFlight.delete(bucket);
       } else {
         this.inFlight.set(bucket, prev - 1);
       }
+      this.admitWaiters(bucket);
     };
   }
 }
