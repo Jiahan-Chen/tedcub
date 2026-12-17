@@ -261,9 +261,24 @@ function createEmptyStageState(): WorkflowStageRuntimeState {
   };
 }
 
+type RepairEntryPoint = {
+  kind: "repair";
+  owners: Array<"contract" | "backend" | "frontend">;
+  instruction?: string;
+  includeNotes?: boolean;
+  contractUpdated?: boolean;
+};
+
+type RunnerRunState = WorkflowRunState & { pausedRepair?: RepairEntryPoint };
+
+const USER_PAUSE_ABORT = "workflow_paused_by_user";
+
 interface RunExecutionContext {
   abortController: AbortController;
   running: boolean;
+  settled?: Promise<void>;
+  repair?: RepairEntryPoint;
+  pausedStages?: Set<WorkflowStageId>;
 }
 
 export class WorkflowRunner {
@@ -274,7 +289,7 @@ export class WorkflowRunner {
   private readonly concurrencyGate: ProviderConcurrencyGate;
   private profilesWatcher?: fs.FSWatcher;
   private profilesReloadTimer?: ReturnType<typeof setTimeout>;
-  private readonly runs = new Map<string, WorkflowRunState>();
+  private readonly runs = new Map<string, RunnerRunState>();
   private readonly execContexts = new Map<string, RunExecutionContext>();
   private readonly pendingAutoResumeTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Pending tool-submitted review output keyed by review subRoomId. */
@@ -375,6 +390,7 @@ export class WorkflowRunner {
     }
     if (run.longTasks && run.longTasks.length > 0) {
       await this.probeRunLongTasks(runId).catch(() => {});
+      if (run.status !== "paused" || run.pauseReason !== "server_restarted_mid_stage") return;
     }
     const res = await this.resumeRun(runId);
     if (!res.ok) {
@@ -789,16 +805,19 @@ export class WorkflowRunner {
       | "dev"
       | "review"
       | "summary"
-      | { kind: "repair"; owners: Array<"contract" | "backend" | "frontend">; instruction?: string; includeNotes?: boolean },
+      | RepairEntryPoint,
+    pausedStages?: Set<WorkflowStageId>,
   ): void {
+    if (this.runs.get(runId)?.status !== "running") return;
     const existing = this.execContexts.get(runId);
     if (existing?.running) return;
     const ctx: RunExecutionContext = {
       abortController: new AbortController(),
       running: true,
+      pausedStages,
     };
     this.execContexts.set(runId, ctx);
-    void this.runPipeline(runId, entryPoint, ctx).finally(() => {
+    ctx.settled = this.runPipeline(runId, entryPoint, ctx).finally(() => {
       ctx.running = false;
       if (this.execContexts.get(runId) === ctx) {
         this.execContexts.delete(runId);
@@ -1070,6 +1089,8 @@ export class WorkflowRunner {
         lastFailureCategory?: WorkflowFailureCategory;
       }
   > {
+    const signal = ctx.abortController.signal;
+    if (signal.aborted) return { ok: false, error: "工作流已中断", aborted: true };
     const profiles = this.getProfilesFile();
     const profile = profiles.profiles[run.profileName] || profiles.profiles.default;
     const { template, candidates } = resolveStageCandidateChain(profile, stage, run.options.models);
@@ -1091,17 +1112,24 @@ export class WorkflowRunner {
     st.queueReason = null;
     this.persistRun(run);
 
-    // If stage already has an active sub-room with a working candidate, keep that candidate first for continuation.
-    // Note: if the user explicitly overrode `run.options.models[stage]` (e.g. via switch-model gate),
-    // `candidates` already starts with the override and must NOT be reordered back to an old failed model.
+    // Explicit switch-model choices take precedence on new launches. A user-paused
+    // stage can instead resume its recorded candidate in the same room.
     const orderedCandidates = [...candidates];
     const hasExplicitStageOverride = Boolean(run.options.models?.[stage]);
-    if (!hasExplicitStageOverride && st.activeSubRoomId) {
+    const pausedAttempt = ctx.pausedStages?.delete(stage) ? st.attempts.at(-1) : undefined;
+    if (st.activeSubRoomId && (!hasExplicitStageOverride || pausedAttempt)) {
       const existingRoom = this.deps.kernel.getRoom(st.activeSubRoomId);
       const assigned = existingRoom?.workflowMeta?.assignedModel;
-      if (assigned) {
+      const resumesAssigned =
+        pausedAttempt && assigned &&
+        pausedAttempt.subRoomId === st.activeSubRoomId &&
+        pausedAttempt.mode === assigned.mode &&
+        pausedAttempt.model === assigned.model &&
+        pausedAttempt.effort === assigned.effort;
+      if (assigned && (!hasExplicitStageOverride || resumesAssigned)) {
         const idx = orderedCandidates.findIndex(
-          (c) => c.mode === assigned.mode && c.model === assigned.model,
+          (c) => c.mode === assigned.mode && c.model === assigned.model &&
+            (!resumesAssigned || c.effort === assigned.effort),
         );
         if (idx > 0) {
           const [chosen] = orderedCandidates.splice(idx, 1);
@@ -1187,14 +1215,6 @@ export class WorkflowRunner {
             .filter(Boolean)
             .join("\n\n");
         }
-        // Phase 2 dual-track skills: inject on fresh sub-room or replacement sub-room; never duplicate on continuation.
-        if (!hadActiveSubRoom || isReplacement) {
-          const skillBlock = renderStageSkillBlock(stage, run.resolvedSkills?.[stage]);
-          if (skillBlock) {
-            effectivePrompt = injectStageSkillBlock(effectivePrompt, skillBlock);
-          }
-        }
-
         let releaseSlot: (() => void) | null = null;
         try {
           releaseSlot = await this.concurrencyGate.acquire(candidate, {
@@ -1215,11 +1235,13 @@ export class WorkflowRunner {
             },
           });
         } catch (err) {
-          attemptRecord.outcome = "aborted";
-          attemptRecord.error = err instanceof Error ? err.message : String(err);
-          attemptRecord.completedAt = new Date().toISOString();
-          st.queueReason = null;
-          this.persistRun(run);
+          if (attemptRecord.outcome === "running") {
+            attemptRecord.outcome = "aborted";
+            attemptRecord.error = err instanceof Error ? err.message : String(err);
+            attemptRecord.completedAt = new Date().toISOString();
+            st.queueReason = null;
+            this.persistRun(run);
+          }
           return { ok: false, error: "已手动停止", aborted: true };
         }
 
@@ -1244,6 +1266,20 @@ export class WorkflowRunner {
         let skipRemainingSameModelRetries = false;
         let attemptFailureCategory: WorkflowFailureCategory | undefined;
         try {
+          signal.throwIfAborted();
+          const skillBlock = renderStageSkillBlock(stage, run.resolvedSkills?.[stage]);
+          if (skillBlock) {
+            // A room can exist before dispatch, and cancellation can roll back its first user message.
+            const room = this.deps.kernel.getRoom(subRoom.id);
+            const hasSkillInstructions = room?.segments.some(({ segmentId, messageCount }) =>
+              messageCount > 0 && this.deps.kernel.getSegmentMessages(subRoom.id, segmentId).messages.some(
+                (message) => message.role === "user" && message.content.includes(skillBlock),
+              ),
+            );
+            if (!hasSkillInstructions) {
+              effectivePrompt = injectStageSkillBlock(effectivePrompt, skillBlock);
+            }
+          }
           turnRes = await this.runEngineTurn({
             runId: run.runId,
             stage,
@@ -1254,6 +1290,7 @@ export class WorkflowRunner {
             authPreset: template.authPreset,
             signal: ctx.abortController.signal,
             onLive: (patch) => {
+              if (signal.aborted) return;
               this.emit({
                 type: "workflow_stage_live",
                 runId: run.runId,
@@ -1270,13 +1307,7 @@ export class WorkflowRunner {
 
           // Only a workflow-level cancel aborts the entire pipeline; a single-turn abort
           // falls through to candidate failover.
-          if (ctx.abortController.signal.aborted) {
-            attemptRecord.outcome = "aborted";
-            attemptRecord.error = turnRes.error || "已手动停止";
-            attemptRecord.completedAt = new Date().toISOString();
-            this.persistRun(run);
-            return { ok: false, error: "已手动停止", aborted: true };
-          }
+          signal.throwIfAborted();
 
           const diagnosis = classifyWorkflowTurnFailure({
             ok: turnRes.ok,
@@ -1298,6 +1329,7 @@ export class WorkflowRunner {
             };
           } else if (options?.validateResult) {
             let check = await options.validateResult(subRoom.id, turnRes.text);
+            signal.throwIfAborted();
             if (!check.ok && check.correctionPrompt) {
               // At most 1 format-correction continuation in the SAME review sub-room; NEVER downgrade to PASS.
               const retryRes = await this.runEngineTurn({
@@ -1310,13 +1342,7 @@ export class WorkflowRunner {
                 authPreset: template.authPreset,
                 signal: ctx.abortController.signal,
               });
-              if (ctx.abortController.signal.aborted) {
-                attemptRecord.outcome = "aborted";
-                attemptRecord.error = "已手动停止";
-                attemptRecord.completedAt = new Date().toISOString();
-                this.persistRun(run);
-                return { ok: false, error: "已手动停止", aborted: true };
-              }
+              signal.throwIfAborted();
               const retryDiagnosis = classifyWorkflowTurnFailure({
                 ok: retryRes.ok,
                 text: retryRes.text,
@@ -1329,6 +1355,7 @@ export class WorkflowRunner {
               if (!retryDiagnosis.failed) {
                 turnRes = retryRes;
                 check = await options.validateResult(subRoom.id, retryRes.text);
+                signal.throwIfAborted();
               } else {
                 attemptFailureCategory = retryDiagnosis.category;
                 skipRemainingSameModelRetries = retryDiagnosis.skipSameModelRetries;
@@ -1354,6 +1381,15 @@ export class WorkflowRunner {
             this.persistRun(run);
             return { ok: true, subRoomId: subRoom.id, text: turnRes.text };
           }
+        } catch (err) {
+          if (!signal.aborted) throw err;
+          if (attemptRecord.outcome === "running") {
+            attemptRecord.outcome = "aborted";
+            attemptRecord.error = err instanceof Error ? err.message : String(err);
+            attemptRecord.completedAt = new Date().toISOString();
+            this.persistRun(run);
+          }
+          return { ok: false, error: "工作流已中断", aborted: true };
         } finally {
           releaseSlot();
         }
@@ -1572,7 +1608,7 @@ export class WorkflowRunner {
       | "dev"
       | "review"
       | "summary"
-      | { kind: "repair"; owners: Array<"contract" | "backend" | "frontend">; instruction?: string; includeNotes?: boolean },
+      | RepairEntryPoint,
     ctx: RunExecutionContext,
   ): Promise<void> {
     const run = this.runs.get(runId);
@@ -1651,6 +1687,7 @@ export class WorkflowRunner {
           this.buildResearchPrompt(run),
           ctx,
         );
+        if (ctx.abortController.signal.aborted) return;
         if (!res.ok) {
           if (!res.aborted) {
             if (res.exhausted) {
@@ -1732,6 +1769,7 @@ export class WorkflowRunner {
               return out;
             })();
 
+        if (ctx.abortController.signal.aborted) return;
         const failed = results.find((r) => !r.ok);
         if (failed) {
           if (!failed.aborted) {
@@ -1767,9 +1805,11 @@ export class WorkflowRunner {
             review: latestReview,
             instruction: entryPoint.instruction,
             includeNotes: entryPoint.includeNotes,
+            contractUpdated: entryPoint.contractUpdated,
           },
           ctx,
         );
+        if (ctx.abortController.signal.aborted) return;
         if (!repairOk.ok) {
           if (!repairOk.aborted) {
             if (repairOk.exhausted && repairOk.failedStage) {
@@ -1794,6 +1834,7 @@ export class WorkflowRunner {
           this.persistRun(run);
 
           const reviewPrompt = await this.buildReviewPrompt(run);
+          if (ctx.abortController.signal.aborted) return;
           const reviewStageSubId = run.stages.review.activeSubRoomId;
           if (reviewStageSubId) {
             this.pendingSubmittedReviews.delete(reviewStageSubId);
@@ -1836,6 +1877,7 @@ export class WorkflowRunner {
             },
           });
 
+          if (ctx.abortController.signal.aborted) return;
           if (!reviewRes.ok) {
             if (!reviewRes.aborted) {
               if (reviewRes.exhausted) {
@@ -2038,6 +2080,7 @@ export class WorkflowRunner {
               { owners, review: reviewRecord },
               ctx,
             );
+            if (ctx.abortController.signal.aborted) return;
             if (!repairRes.ok) {
               if (!repairRes.aborted) {
                 if (repairRes.exhausted && repairRes.failedStage) {
@@ -2108,14 +2151,17 @@ export class WorkflowRunner {
       // Phase 4: Summary -> awaiting_final_review (NEVER auto commit / merge / push)
       if (ctx.abortController.signal.aborted) return;
       run.currentStage = "summary";
-      run.finalReview.overlappingFiles = await scanOverlappingWorktreeFiles(
+      const overlappingFiles = await scanOverlappingWorktreeFiles(
         run.worktrees.backend,
         run.worktrees.frontend,
       );
+      if (ctx.abortController.signal.aborted) return;
+      run.finalReview.overlappingFiles = overlappingFiles;
       this.persistRun(run);
 
       const summaryPrompt = await this.buildSummaryPrompt(run);
       const summaryRes = await this.executeStageWithFailover(run, "summary", summaryPrompt, ctx);
+      if (ctx.abortController.signal.aborted) return;
       if (!summaryRes.ok) {
         if (!summaryRes.aborted) {
           if (summaryRes.exhausted) {
@@ -2186,6 +2232,7 @@ export class WorkflowRunner {
       review?: WorkflowReviewRecord;
       instruction?: string;
       includeNotes?: boolean;
+      contractUpdated?: boolean;
     },
     ctx: RunExecutionContext,
   ): Promise<{
@@ -2196,11 +2243,19 @@ export class WorkflowRunner {
     failedStage?: WorkflowStageId;
     triedCandidates?: WorkflowModelCandidate[];
   }> {
+    if (ctx.abortController.signal.aborted) return { ok: false, aborted: true };
+    const repair: RepairEntryPoint = {
+      kind: "repair",
+      owners: [...input.owners],
+      instruction: input.instruction,
+      includeNotes: input.includeNotes,
+      contractUpdated: input.contractUpdated,
+    };
+    ctx.repair = repair;
     run.currentStage = "repair";
     this.persistRun(run);
 
-    let contractUpdated = false;
-    if (input.owners.includes("contract")) {
+    if (repair.owners.includes("contract")) {
       const contractNote = [
         input.review ? formatReviewFindingsForRepair(input.review, "contract", Boolean(input.includeNotes)) : "",
         input.instruction || "",
@@ -2213,6 +2268,7 @@ export class WorkflowRunner {
         this.buildResearchPrompt(run, contractNote || "请核对并修订前后端接口契约"),
         ctx,
       );
+      if (ctx.abortController.signal.aborted) return { ok: false, aborted: true };
       if (!res.ok) {
         return {
           ok: false,
@@ -2224,14 +2280,17 @@ export class WorkflowRunner {
         };
       }
       run.stages.research.contractVersion = (run.stages.research.contractVersion || 1) + 1;
-      contractUpdated = true;
+      repair.contractUpdated = true;
+      repair.owners = [];
+      if (!run.options.skipBackend) repair.owners.push("backend");
+      if (!run.options.skipFrontend) repair.owners.push("frontend");
       this.persistRun(run);
     }
 
     const needBackend =
-      !run.options.skipBackend && (input.owners.includes("backend") || contractUpdated);
+      !run.options.skipBackend && repair.owners.includes("backend");
     const needFrontend =
-      !run.options.skipFrontend && (input.owners.includes("frontend") || contractUpdated);
+      !run.options.skipFrontend && repair.owners.includes("frontend");
 
     type RepairTaskResult = {
       ok: boolean;
@@ -2244,6 +2303,7 @@ export class WorkflowRunner {
     const repairTasks: Array<() => Promise<RepairTaskResult>> = [];
     if (needBackend) {
       repairTasks.push(async () => {
+        if (ctx.abortController.signal.aborted) return { ok: false, aborted: true };
         run.stages.backend.status = "awaiting_repair";
         this.persistRun(run);
         const r = await this.executeStageWithFailover(
@@ -2253,10 +2313,11 @@ export class WorkflowRunner {
             review: input.review,
             instruction: input.instruction,
             includeNotes: input.includeNotes,
-            contractUpdated,
+            contractUpdated: repair.contractUpdated,
           }),
           ctx,
         );
+        if (r.ok) repair.owners = repair.owners.filter((owner) => owner !== "backend");
         return {
           ok: r.ok,
           error: r.ok ? undefined : r.error,
@@ -2269,6 +2330,7 @@ export class WorkflowRunner {
     }
     if (needFrontend) {
       repairTasks.push(async () => {
+        if (ctx.abortController.signal.aborted) return { ok: false, aborted: true };
         run.stages.frontend.status = "awaiting_repair";
         this.persistRun(run);
         const r = await this.executeStageWithFailover(
@@ -2278,10 +2340,11 @@ export class WorkflowRunner {
             review: input.review,
             instruction: input.instruction,
             includeNotes: input.includeNotes,
-            contractUpdated,
+            contractUpdated: repair.contractUpdated,
           }),
           ctx,
         );
+        if (r.ok) repair.owners = repair.owners.filter((owner) => owner !== "frontend");
         return {
           ok: r.ok,
           error: r.ok ? undefined : r.error,
@@ -2617,14 +2680,14 @@ export class WorkflowRunner {
   }
 
   private resolveRetryEntryPoint(
-    run: WorkflowRunState,
+    run: RunnerRunState,
     gate?: WorkflowGateState,
   ):
     | "research"
     | "dev"
     | "review"
     | "summary"
-    | { kind: "repair"; owners: Array<"contract" | "backend" | "frontend">; instruction?: string; includeNotes?: boolean } {
+    | RepairEntryPoint {
     const ep = gate?.failedEntryPoint;
     if (ep === "research" || ep === "dev" || ep === "review" || ep === "summary") {
       return ep;
@@ -2646,6 +2709,7 @@ export class WorkflowRunner {
     if (run.currentStage === "summary") return "summary";
     if (run.currentStage === "review") return "review";
     if (run.currentStage === "repair") {
+      if (run.pausedRepair) return run.pausedRepair.owners.length > 0 ? run.pausedRepair : "review";
       const owners: Array<"contract" | "backend" | "frontend"> = [];
       if (!run.options.skipBackend && run.stages.backend.status !== "done") owners.push("backend");
       if (!run.options.skipFrontend && run.stages.frontend.status !== "done") owners.push("frontend");
@@ -2670,6 +2734,11 @@ export class WorkflowRunner {
     if (!run) {
       return { ok: false, statusCode: 404, message: `未找到工作流 run：${runId}` };
     }
+    const settling = this.execContexts.get(runId)?.settled;
+    if (run.status === "paused" && settling) {
+      // The cancelled turn still owns its room and provider slot until its loop exits.
+      await settling;
+    }
     if (run.status !== "paused") {
       return {
         ok: false,
@@ -2688,18 +2757,77 @@ export class WorkflowRunner {
       }
     }
 
+    const entry = this.resolveRetryEntryPoint(run);
+    const pausedStages = new Set(WORKFLOW_STAGE_ORDER.filter((stage) => {
+      const state = run.stages[stage];
+      const attempt = state.attempts.at(-1);
+      return state.status === "pending" && attempt?.outcome === "aborted" &&
+        attempt.error === USER_PAUSE_ABORT && attempt.subRoomId === state.activeSubRoomId;
+    }));
+    delete run.pausedRepair;
     run.status = "running";
     run.pauseReason = null;
     this.persistRun(run);
 
-    const entry = this.resolveRetryEntryPoint(run);
     const entryLabel = typeof entry === "string" ? entry : `repair(${entry.owners.join(",")})`;
 
-    this.launchPipelineLoop(run.runId, entry);
+    this.launchPipelineLoop(run.runId, entry, pausedStages);
     return {
       ok: true,
       statusCode: 200,
       message: `工作流 ${runId} 已从「${entryLabel}」阶段恢复执行。`,
+      run: structuredClone(run),
+    };
+  }
+
+  async pauseRun(runId: string, reason?: string): Promise<{ ok: boolean; statusCode: number; message: string; run?: WorkflowRunState }> {
+    const run = this.runs.get(runId);
+    if (!run) {
+      return { ok: false, statusCode: 404, message: `未找到工作流 run：${runId}` };
+    }
+    if (run.status !== "running") {
+      return {
+        ok: false,
+        statusCode: 409,
+        message: `工作流 ${runId} 当前状态为 ${run.status}，仅 running 状态支持暂停。`,
+      };
+    }
+
+    const pendingTimer = this.pendingAutoResumeTimers.get(runId);
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      this.pendingAutoResumeTimers.delete(runId);
+    }
+
+    const ctx = this.execContexts.get(runId);
+    if (run.currentStage === "repair" && ctx?.repair) {
+      run.pausedRepair = structuredClone(ctx.repair);
+    }
+    const activeSubRoomIds: string[] = [];
+    run.status = "paused";
+    run.pauseReason = reason?.trim() || "paused_by_user";
+    for (const stage of WORKFLOW_STAGE_ORDER) {
+      const state = run.stages[stage];
+      if (state.status !== "running") continue;
+      state.status = "pending";
+      state.queueReason = null;
+      if (state.activeSubRoomId) activeSubRoomIds.push(state.activeSubRoomId);
+      const attempt = state.attempts.at(-1);
+      if (attempt?.outcome === "running") {
+        attempt.outcome = "aborted";
+        attempt.error = USER_PAUSE_ABORT;
+        attempt.completedAt = new Date().toISOString();
+      }
+    }
+    ctx?.abortController.abort(new Error(USER_PAUSE_ABORT));
+    for (const subRoomId of activeSubRoomIds) {
+      this.deps.engine?.abortRoomTurn(subRoomId, USER_PAUSE_ABORT);
+    }
+    this.persistRun(run);
+    return {
+      ok: true,
+      statusCode: 200,
+      message: `工作流 ${runId} 已暂停，可从当前阶段恢复执行。`,
       run: structuredClone(run),
     };
   }

@@ -161,6 +161,11 @@ import {
 } from "./preferences";
 import { TokenOptimizationStage } from "./components/TokenOptimizationStage";
 import { QuotaMonitorStage } from "./components/QuotaMonitorStage";
+import { WorkflowOverviewStage } from "./components/WorkflowOverviewStage";
+import {
+  computeWorkflowRailIndicator,
+  mergeWorkflowStageLivePatch,
+} from "./utils/workflow-overview-model";
 import { notifyQuotaTurnFinished } from "./utils/quota-store";
 import {
   findDirectRoomForPersona,
@@ -1695,16 +1700,25 @@ export default function App() {
     });
   }, [lanReady, invalidateRoomMessagesCache, loadRoomMessages, appendSystemNotice]);
 
+  const refreshWorkflowRunsStrict = useCallback(async () => {
+    const res = await api.listWorkflowRuns();
+    if (Array.isArray(res.runs)) {
+      setWorkflowRuns(res.runs);
+    }
+  }, []);
+
   const refreshWorkflowRuns = useCallback(async () => {
     try {
-      const res = await api.listWorkflowRuns();
-      if (Array.isArray(res.runs)) {
-        setWorkflowRuns(res.runs);
-      }
+      await refreshWorkflowRunsStrict();
     } catch {
       // ignore transient network errors
     }
-  }, []);
+  }, [refreshWorkflowRunsStrict]);
+
+  const workflowRailIndicator = useMemo(
+    () => computeWorkflowRailIndicator(workflowRuns),
+    [workflowRuns],
+  );
 
   // Subscribe to backend-authoritative Multi-Stage Workflow Runner SSE
   useEffect(() => {
@@ -1727,9 +1741,10 @@ export default function App() {
           return;
         }
         if (ev.type === "workflow_stage_live") {
+          const liveKey = `${ev.runId}:${ev.stage}`;
           setWorkflowLiveStageByKey((prev) => ({
             ...prev,
-            [`${ev.runId}:${ev.stage}`]: {
+            [liveKey]: mergeWorkflowStageLivePatch(prev[liveKey], {
               runId: ev.runId,
               stage: ev.stage,
               subRoomId: ev.subRoomId,
@@ -1737,7 +1752,7 @@ export default function App() {
               liveText: ev.liveText,
               activeStepTitle: ev.activeStepTitle,
               startedAt: ev.startedAt,
-            },
+            }),
           }));
           return;
         }
@@ -7437,6 +7452,7 @@ export default function App() {
             schedulerEnabled={uiPlugins.scheduler}
             schedulerActive={isPreviewOpen && isSchedulerOpen}
             scheduleIndicator={scheduleIndicator}
+            workflowIndicator={workflowRailIndicator}
             health={health}
             appUpdateState={appUpdateState}
             devReloading={devReloading}
@@ -7457,6 +7473,7 @@ export default function App() {
           schedulerEnabled={uiPlugins.scheduler}
           schedulerActive={isPreviewOpen && isSchedulerOpen}
           scheduleIndicator={scheduleIndicator}
+          workflowIndicator={workflowRailIndicator}
           hasAppUpdate={hasAppUpdateForBadge}
           health={health}
           onClose={() => setMobileSidebarOpen(false)}
@@ -7524,6 +7541,21 @@ export default function App() {
             ref={unifiedCardRef}
             className="tedcub-unified-card relative h-full min-w-0 flex-1 overflow-clip"
           >
+            {activeRail === "workflows" && (
+              <div className="absolute inset-0 z-30 flex flex-col overflow-hidden bg-white">
+                <WorkflowOverviewStage
+                  workflowRuns={workflowRuns}
+                  liveStageByKey={workflowLiveStageByKey}
+                  rooms={rooms}
+                  onRefreshRuns={refreshWorkflowRunsStrict}
+                  onRoomsUpdated={(nextRooms) => reconcileFreshRoomList(nextRooms)}
+                  onNotice={(msg) => toast.success(msg)}
+                  onOpenProjectRoom={(projectRoomId) => handleSelectRoom(projectRoomId)}
+                  onOpenStageSubRoom={(subRoomId) => handleSelectRoom(subRoomId)}
+                  onToggleMobileSidebar={() => setMobileSidebarOpen(true)}
+                />
+              </div>
+            )}
             {activeRail === "token-opt" && (
               <div className="absolute inset-0 z-30 flex flex-col overflow-hidden bg-white">
                 <TokenOptimizationStage

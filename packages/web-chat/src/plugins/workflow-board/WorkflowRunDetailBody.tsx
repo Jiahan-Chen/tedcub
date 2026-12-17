@@ -1,0 +1,1241 @@
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  ExternalLink,
+  FolderGit2,
+  Loader2,
+  Pause,
+  Play,
+  RefreshCw,
+  ShieldAlert,
+  Square,
+  Trash2,
+  X,
+} from "lucide-react";
+import {
+  api,
+  type VirtualRoom,
+  type WorkflowGateChoice,
+  type WorkflowModelCandidate,
+  type WorkflowRunState,
+  type WorkflowStageId,
+} from "../../api";
+import {
+  ACTIVE_WORKFLOW_STATUSES,
+  STAGE_META,
+  formatDurationMs,
+  getLatestReviewCounts,
+  runStatusBadge,
+  stageStatusVisual,
+  type WorkflowStageLivePatch,
+} from "./workflow-view-helpers";
+
+export interface WorkflowRunDetailBodyProps {
+  run: WorkflowRunState;
+  liveStageByKey: Record<string, WorkflowStageLivePatch>;
+  activeRoomId?: string | null;
+  /** Render the full run summary card at top (used in right-pane WorkflowBoardTab; overview cards already render their own summary header). */
+  showOverviewHeader?: boolean;
+  /** Optional scroll target triggered from quick action buttons in WorkflowOverviewStage. */
+  focusSection?: "gate" | "final_review" | null;
+  focusSectionSeq?: number;
+  onOpenStageSubRoom: (subRoomId: string) => void;
+  onRefreshRuns: () => Promise<void>;
+  onRoomsUpdated?: (rooms: VirtualRoom[]) => void;
+  onNotice?: (message: string) => void;
+}
+
+export interface PendingCleanupConfirm {
+  runId: string;
+  warnings: string[];
+}
+
+export function extractCleanupConfirmationWarnings(
+  err: unknown,
+): string[] | null {
+  const fromPayload = (payload: unknown): string[] | null => {
+    if (!payload || typeof payload !== "object") return null;
+    const obj = payload as {
+      requiresConfirmation?: boolean;
+      warnings?: unknown;
+      message?: unknown;
+    };
+    if (!obj.requiresConfirmation) return null;
+    if (Array.isArray(obj.warnings) && obj.warnings.length > 0) {
+      return obj.warnings.map((w) => String(w));
+    }
+    if (typeof obj.message === "string" && obj.message.trim()) {
+      return [obj.message];
+    }
+    return ["检测到未提交或未合并改动，请确认后再强制清理 worktree。"];
+  };
+
+  if (err && typeof err === "object" && "payload" in err) {
+    const payloadWarnings = fromPayload((err as { payload?: unknown }).payload);
+    if (payloadWarnings) return payloadWarnings;
+  }
+
+  const msg = err instanceof Error ? err.message : String(err);
+  try {
+    const parsedWarnings = fromPayload(JSON.parse(msg));
+    if (parsedWarnings) return parsedWarnings;
+  } catch {
+    // non-JSON error message; fall through to substring check
+  }
+  if (msg.includes("未提交/未合并")) {
+    return [msg];
+  }
+  return null;
+}
+
+export function canSubmitForcedCleanup(
+  activeRunId: string,
+  cleanupConfirm: PendingCleanupConfirm | null,
+  confirmRunId?: string,
+): boolean {
+  if (!cleanupConfirm) return false;
+  if (cleanupConfirm.runId !== activeRunId) return false;
+  if (confirmRunId !== undefined && confirmRunId !== activeRunId) return false;
+  return true;
+}
+
+export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
+  run,
+  liveStageByKey,
+  activeRoomId = null,
+  showOverviewHeader = true,
+  focusSection = null,
+  focusSectionSeq = 0,
+  onOpenStageSubRoom,
+  onRefreshRuns,
+  onRoomsUpdated,
+  onNotice,
+}) => {
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [confirmingStop, setConfirmingStop] = useState(false);
+
+  // Gate & finalize inline prompt states
+  const [pendingGateChoice, setPendingGateChoice] = useState<WorkflowGateChoice | null>(null);
+  const [gateReason, setGateReason] = useState("");
+  const [showRequestChanges, setShowRequestChanges] = useState(false);
+  const [requestChangesText, setRequestChangesText] = useState("");
+  const [cleanupConfirm, setCleanupConfirm] = useState<PendingCleanupConfirm | null>(null);
+  const [expandedStageAttempts, setExpandedStageAttempts] = useState<Record<string, boolean>>({});
+  const [showReviewHistory, setShowReviewHistory] = useState(false);
+
+  const gateCardRef = useRef<HTMLDivElement | null>(null);
+  const finalReviewCardRef = useRef<HTMLDivElement | null>(null);
+  const mountedRef = useRef(true);
+  const activeRunIdRef = useRef(run.runId);
+  activeRunIdRef.current = run.runId;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const isStillCurrentRun = useCallback(
+    (requestRunId: string) => mountedRef.current && activeRunIdRef.current === requestRunId,
+    [],
+  );
+
+  // Reset per-run transient state when switching runs (defense-in-depth even if parent omits key={run.runId})
+  useEffect(() => {
+    setBusyAction(null);
+    setPendingGateChoice(null);
+    setGateReason("");
+    setShowRequestChanges(false);
+    setRequestChangesText("");
+    setCleanupConfirm(null);
+    setActionError(null);
+    setConfirmingStop(false);
+  }, [run.runId]);
+
+  useEffect(() => {
+    if (!focusSection || focusSectionSeq <= 0) return;
+    const target =
+      focusSection === "gate" ? gateCardRef.current : finalReviewCardRef.current;
+    if (target) {
+      target.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }, [focusSection, focusSectionSeq]);
+
+  const copyText = useCallback(
+    (text: string, label: string) => {
+      navigator.clipboard?.writeText(text).catch(() => {});
+      onNotice?.(`已复制${label}：${text}`);
+    },
+    [onNotice],
+  );
+
+  const handleGateSubmit = useCallback(
+    async (choice: WorkflowGateChoice, reason?: string, switchModel?: WorkflowModelCandidate) => {
+      if (!run.activeGate) return;
+      const requestRunId = run.runId;
+      if (
+        (choice === "instruct-backend" ||
+          choice === "instruct-frontend" ||
+          choice === "instruct-contract") &&
+        !(reason || "").trim()
+      ) {
+        setPendingGateChoice(choice);
+        return;
+      }
+      setBusyAction(`gate:${choice}`);
+      setActionError(null);
+      try {
+        const res = await api.answerWorkflowGate(requestRunId, {
+          gateId: run.activeGate.gateId,
+          choice,
+          decidedBy: "human",
+          reason: (reason || "").trim() || undefined,
+          ...(switchModel ? { switchModel } : {}),
+        });
+        if (!isStillCurrentRun(requestRunId)) return;
+        if (!res.ok) {
+          setActionError(res.message || "关口提交失败");
+        } else {
+          setPendingGateChoice(null);
+          setGateReason("");
+          onNotice?.(res.message);
+          await onRefreshRuns();
+        }
+      } catch (err) {
+        if (!isStillCurrentRun(requestRunId)) return;
+        setActionError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (isStillCurrentRun(requestRunId)) {
+          setBusyAction(null);
+        }
+      }
+    },
+    [run, isStillCurrentRun, onNotice, onRefreshRuns],
+  );
+
+  const handlePauseRun = useCallback(async () => {
+    const requestRunId = run.runId;
+    setBusyAction("pause");
+    setActionError(null);
+    setConfirmingStop(false);
+    try {
+      const res = await api.pauseWorkflowRun(requestRunId, "paused_by_user");
+      if (!isStillCurrentRun(requestRunId)) return;
+      if (!res.ok) {
+        setActionError(res.message || "暂停工作流失败");
+      } else {
+        onNotice?.(res.message || `已暂停工作流 ${requestRunId}`);
+        await onRefreshRuns();
+      }
+    } catch (err) {
+      if (!isStillCurrentRun(requestRunId)) return;
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (isStillCurrentRun(requestRunId)) {
+        setBusyAction(null);
+      }
+    }
+  }, [run.runId, isStillCurrentRun, onNotice, onRefreshRuns]);
+
+  const handleStopRun = useCallback(async () => {
+    const requestRunId = run.runId;
+    setBusyAction("stop");
+    setActionError(null);
+    try {
+      const res = await api.stopWorkflowRun(requestRunId, "由主人在工作流面板手动停止");
+      if (res.rooms) onRoomsUpdated?.(res.rooms);
+      if (!isStillCurrentRun(requestRunId)) return;
+      setConfirmingStop(false);
+      onNotice?.(res.message);
+      await onRefreshRuns();
+    } catch (err) {
+      if (!isStillCurrentRun(requestRunId)) return;
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (isStillCurrentRun(requestRunId)) {
+        setBusyAction(null);
+      }
+    }
+  }, [run.runId, isStillCurrentRun, onRoomsUpdated, onNotice, onRefreshRuns]);
+
+  const handleResumeRun = useCallback(async () => {
+    const requestRunId = run.runId;
+    setBusyAction("resume");
+    setActionError(null);
+    setConfirmingStop(false);
+    try {
+      const res = await api.resumeWorkflowRun(requestRunId);
+      if (!isStillCurrentRun(requestRunId)) return;
+      onNotice?.(res.message);
+      await onRefreshRuns();
+    } catch (err) {
+      if (!isStillCurrentRun(requestRunId)) return;
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (isStillCurrentRun(requestRunId)) {
+        setBusyAction(null);
+      }
+    }
+  }, [run.runId, isStillCurrentRun, onNotice, onRefreshRuns]);
+
+  const handleFinalize = useCallback(
+    async (
+      action: "mark_done" | "request_changes" | "cleanup_worktrees",
+      opts?: { instruction?: string; force?: boolean; confirmRunId?: string },
+    ) => {
+      const requestRunId = run.runId;
+      if (
+        action === "cleanup_worktrees" &&
+        opts?.force &&
+        !canSubmitForcedCleanup(requestRunId, cleanupConfirm, opts.confirmRunId)
+      ) {
+        setCleanupConfirm(null);
+        return;
+      }
+      setBusyAction(`finalize:${action}`);
+      setActionError(null);
+      try {
+        const res = await api.finalizeWorkflowRun(requestRunId, {
+          action,
+          instruction: opts?.instruction,
+          force: opts?.force,
+        });
+        if (res.rooms) onRoomsUpdated?.(res.rooms);
+        if (!isStillCurrentRun(requestRunId)) return;
+        if (res.requiresConfirmation) {
+          setCleanupConfirm({
+            runId: requestRunId,
+            warnings: res.warnings || [res.message],
+          });
+        } else if (!res.ok) {
+          setActionError(res.message || "操作失败");
+        } else {
+          setCleanupConfirm(null);
+          setShowRequestChanges(false);
+          setRequestChangesText("");
+          onNotice?.(res.message);
+          await onRefreshRuns();
+        }
+      } catch (err) {
+        if (!isStillCurrentRun(requestRunId)) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        const warnings =
+          action === "cleanup_worktrees" && !opts?.force
+            ? extractCleanupConfirmationWarnings(err)
+            : null;
+        if (warnings) {
+          setCleanupConfirm({ runId: requestRunId, warnings });
+        } else {
+          setActionError(msg);
+        }
+      } finally {
+        if (isStillCurrentRun(requestRunId)) {
+          setBusyAction(null);
+        }
+      }
+    },
+    [run.runId, cleanupConfirm, isStillCurrentRun, onRoomsUpdated, onNotice, onRefreshRuns],
+  );
+
+  const { latestReview, p0Count, p1Count, p2Count } = getLatestReviewCounts(run);
+
+  const renderStageCard = (stageId: WorkflowStageId) => {
+    const st = run.stages[stageId];
+    const meta = STAGE_META[stageId];
+    const vis = stageStatusVisual(st.status, st.queueReason);
+    const live = liveStageByKey[`${run.runId}:${stageId}`];
+    const subRoomId = st.activeSubRoomId;
+    const hasSubRoom = Boolean(subRoomId);
+    const isViewingThisStage = Boolean(activeRoomId && subRoomId && activeRoomId === subRoomId);
+    const attemptsExpanded = Boolean(expandedStageAttempts[stageId]);
+    const latestAttempt = st.attempts[st.attempts.length - 1] || null;
+    const attemptDurationMs =
+      latestAttempt && latestAttempt.startedAt && latestAttempt.completedAt
+        ? Math.max(0, Date.parse(latestAttempt.completedAt) - Date.parse(latestAttempt.startedAt))
+        : undefined;
+    const activeModelLabel = latestAttempt
+      ? `${latestAttempt.mode}/${latestAttempt.model || "default"}${latestAttempt.effort ? ` (${latestAttempt.effort})` : ""}`
+      : null;
+    const stageSkills = run.resolvedSkills?.[stageId];
+    const reqSkills = stageSkills?.required || [];
+    const availSkills = stageSkills?.available || [];
+
+    return (
+      <div
+        key={stageId}
+        className={`rounded-xl border p-3 transition-colors ${
+          isViewingThisStage
+            ? "border-emerald-400 bg-emerald-50/40"
+            : "border-slate-200 bg-white hover:border-slate-300"
+        }`}
+      >
+        <div className="flex items-start justify-between gap-2">
+          <button
+            type="button"
+            disabled={!hasSubRoom}
+            onClick={() => subRoomId && onOpenStageSubRoom(subRoomId)}
+            className={`group flex flex-1 items-start gap-2 text-left ${
+              hasSubRoom ? "cursor-pointer" : "cursor-default"
+            }`}
+          >
+            <div className="mt-0.5 shrink-0">{vis.icon}</div>
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5">
+                <span className="text-[13px] font-semibold text-slate-800">{meta.label}</span>
+                <span className={`rounded-full border px-1.5 py-0.5 text-[10px] font-medium ${vis.badgeClass}`}>
+                  {vis.label}
+                </span>
+                {hasSubRoom && (
+                  <ExternalLink className="h-3 w-3 text-slate-400 opacity-0 transition-opacity group-hover:opacity-100" />
+                )}
+              </div>
+              <div className="mt-0.5 text-[11px] text-slate-500">{meta.shortDesc}</div>
+            </div>
+          </button>
+          <span className="shrink-0 text-[10px] tabular-nums text-slate-400">
+            {formatDurationMs(attemptDurationMs)}
+          </span>
+        </div>
+
+        {(activeModelLabel ||
+          st.queueReason ||
+          live?.activeStepTitle ||
+          reqSkills.length > 0 ||
+          availSkills.length > 0) && (
+          <div className="mt-2 space-y-1 text-[11px]">
+            {activeModelLabel && (
+              <div className="truncate font-mono text-[10px] text-slate-500">
+                模型：{activeModelLabel}
+              </div>
+            )}
+            {(reqSkills.length > 0 || availSkills.length > 0) && (
+              <div className="flex flex-wrap items-center gap-1 text-[10px]">
+                {reqSkills.map((sk) => (
+                  <span
+                    key={`req-${sk.name}`}
+                    className="rounded bg-indigo-50 px-1.5 py-0.5 font-mono text-indigo-700"
+                    title={`必读技能：${sk.path}`}
+                  >
+                    必读:{sk.name}
+                  </span>
+                ))}
+                {availSkills.map((sk) => (
+                  <span
+                    key={`avail-${sk.name}`}
+                    className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-slate-600"
+                    title={`可选技能：${sk.path}`}
+                  >
+                    可选:{sk.name}
+                  </span>
+                ))}
+              </div>
+            )}
+            {st.queueReason && (
+              <div className="rounded-md bg-amber-50 px-2 py-1 text-[10px] text-amber-800">
+                {st.queueReason}
+              </div>
+            )}
+            {st.status === "running" && !st.queueReason && live?.activeStepTitle && (
+              <div className="truncate rounded-md bg-sky-50 px-2 py-1 text-[10px] text-sky-700">
+                {live.activeStepTitle}
+              </div>
+            )}
+          </div>
+        )}
+
+        {latestAttempt?.error && st.status === "failed" && (
+          <div className="mt-2 rounded-md bg-red-50 px-2 py-1 text-[10px] text-red-700">
+            {latestAttempt.error}
+          </div>
+        )}
+
+        {st.attempts.length > 1 && (
+          <div className="mt-2 border-t border-slate-100 pt-1.5">
+            <button
+              type="button"
+              onClick={() =>
+                setExpandedStageAttempts((prev) => ({ ...prev, [stageId]: !prev[stageId] }))
+              }
+              className="flex items-center gap-1 text-[10px] font-medium text-slate-500 hover:text-slate-700"
+            >
+              {attemptsExpanded ? (
+                <ChevronDown className="h-3 w-3" />
+              ) : (
+                <ChevronRight className="h-3 w-3" />
+              )}
+              共 {st.attempts.length} 次尝试（含接替子房）
+            </button>
+            {attemptsExpanded && (
+              <div className="mt-1 space-y-1">
+                {st.attempts.map((att) => (
+                  <button
+                    key={`${stageId}-att-${att.attempt}`}
+                    type="button"
+                    onClick={() => onOpenStageSubRoom(att.subRoomId)}
+                    className="flex w-full items-center justify-between rounded bg-slate-50 px-2 py-1 text-left text-[10px] text-slate-600 hover:bg-slate-100"
+                  >
+                    <span className="truncate">
+                      #{att.attempt} · {att.mode}/{att.model || "default"} ({att.outcome})
+                    </span>
+                    <ExternalLink className="h-2.5 w-2.5 shrink-0 text-slate-400" />
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  return (
+    <div className="space-y-3">
+      {actionError && (
+        <div
+          role="alert"
+          className="flex items-start justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700"
+        >
+          <span className="min-w-0 flex-1 break-words">{actionError}</span>
+          <button
+            type="button"
+            aria-label="关闭错误提示"
+            onClick={() => setActionError(null)}
+            className="shrink-0 rounded p-0.5 text-red-500 hover:bg-red-100 hover:text-red-700"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Run Overview Header (full in right pane, compact worktree/meta strip in overview stage) */}
+      {showOverviewHeader ? (
+        <div className="space-y-2 rounded-xl border border-slate-200 bg-white p-3">
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="font-mono text-[11px] font-semibold text-slate-700">
+                  {run.runId}
+                </span>
+                <span
+                  className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${runStatusBadge(run.status).className}`}
+                >
+                  {runStatusBadge(run.status).label}
+                </span>
+                <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] text-slate-600">
+                  {run.profileName}
+                </span>
+                <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] text-slate-600">
+                  第 {run.currentRound}/{run.options.maxRounds} 轮
+                </span>
+              </div>
+              <div className="mt-1.5 text-xs font-medium text-slate-800">{run.task}</div>
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              {run.status === "running" && (
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() => void handlePauseRun()}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                >
+                  {busyAction === "pause" ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Pause className="h-3 w-3" />
+                  )}
+                  暂停
+                </button>
+              )}
+              {run.status === "paused" && (
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() => void handleResumeRun()}
+                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+                >
+                  {busyAction === "resume" ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Play className="h-3 w-3" />
+                  )}
+                  恢复
+                </button>
+              )}
+              {ACTIVE_WORKFLOW_STATUSES.has(run.status) &&
+                run.status !== "awaiting_final_review" &&
+                (confirmingStop ? (
+                  <div className="inline-flex items-center gap-1 rounded-lg border border-rose-300 bg-rose-50 px-1.5 py-0.5">
+                    <button
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={() => void handleStopRun()}
+                      className="inline-flex items-center gap-1 rounded bg-rose-600 px-2 py-0.5 text-[10.5px] font-medium text-white hover:bg-rose-700 disabled:opacity-50"
+                    >
+                      {busyAction === "stop" && <Loader2 className="h-2.5 w-2.5 animate-spin" />}
+                      确认停止
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={() => setConfirmingStop(false)}
+                      className="rounded px-1.5 py-0.5 text-[10.5px] text-slate-600 hover:bg-white"
+                    >
+                      取消
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={busyAction !== null}
+                    onClick={() => setConfirmingStop(true)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50"
+                  >
+                    <Square className="h-3 w-3" />
+                    停止
+                  </button>
+                ))}
+            </div>
+          </div>
+
+          {/* Latest review severity pills & worktree copy */}
+          <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px]">
+            <span className="rounded bg-red-50 px-1.5 py-0.5 font-mono text-[10px] text-red-700">
+              P0: {p0Count}
+            </span>
+            <span className="rounded bg-amber-50 px-1.5 py-0.5 font-mono text-[10px] text-amber-800">
+              P1: {p1Count}
+            </span>
+            <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-600">
+              P2: {p2Count}
+            </span>
+            {run.worktrees.backend && (
+              <button
+                type="button"
+                onClick={() => copyText(run.worktrees.backend!.path, "后端 worktree")}
+                className="inline-flex items-center gap-1 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600 hover:bg-slate-200"
+                title={run.worktrees.backend.path}
+              >
+                <FolderGit2 className="h-3 w-3" />
+                后端 WT
+                <Copy className="h-2.5 w-2.5" />
+              </button>
+            )}
+            {run.worktrees.frontend && (
+              <button
+                type="button"
+                onClick={() => copyText(run.worktrees.frontend!.path, "前端 worktree")}
+                className="inline-flex items-center gap-1 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600 hover:bg-slate-200"
+                title={run.worktrees.frontend.path}
+              >
+                <FolderGit2 className="h-3 w-3" />
+                前端 WT
+                <Copy className="h-2.5 w-2.5" />
+              </button>
+            )}
+          </div>
+
+          {run.status === "paused" && run.pauseReason && (
+            <div className="rounded-lg bg-slate-100 px-2.5 py-1.5 text-[11px] text-slate-600">
+              暂停原因：{run.pauseReason}
+            </div>
+          )}
+
+          {run.options.worktreeDegradedReason && (
+            <div className="rounded-lg bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-800">
+              已降级主工作区串行：{run.options.worktreeDegradedReason}
+            </div>
+          )}
+        </div>
+      ) : (
+        (run.worktrees.backend ||
+          run.worktrees.frontend ||
+          run.options.worktreeDegradedReason ||
+          (run.status === "paused" && run.pauseReason) ||
+          run.projectRoot) && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-slate-50/80 px-3 py-2 text-[11px]">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              {run.projectRoot && (
+                <button
+                  type="button"
+                  onClick={() => copyText(run.projectRoot, "项目路径")}
+                  className="inline-flex max-w-[320px] items-center gap-1 rounded bg-white px-2 py-0.5 font-mono text-[10px] text-slate-600 ring-1 ring-slate-200/80 hover:bg-slate-100"
+                  title={run.projectRoot}
+                >
+                  <span className="truncate">{run.projectRoot}</span>
+                  <Copy className="h-2.5 w-2.5 shrink-0 text-slate-400" />
+                </button>
+              )}
+              {run.worktrees.backend && (
+                <button
+                  type="button"
+                  onClick={() => copyText(run.worktrees.backend!.path, "后端 worktree")}
+                  className="inline-flex items-center gap-1 rounded bg-white px-2 py-0.5 text-[10px] text-slate-600 ring-1 ring-slate-200/80 hover:bg-slate-100"
+                  title={run.worktrees.backend.path}
+                >
+                  <FolderGit2 className="h-3 w-3" />
+                  后端 WT
+                  <Copy className="h-2.5 w-2.5 text-slate-400" />
+                </button>
+              )}
+              {run.worktrees.frontend && (
+                <button
+                  type="button"
+                  onClick={() => copyText(run.worktrees.frontend!.path, "前端 worktree")}
+                  className="inline-flex items-center gap-1 rounded bg-white px-2 py-0.5 text-[10px] text-slate-600 ring-1 ring-slate-200/80 hover:bg-slate-100"
+                  title={run.worktrees.frontend.path}
+                >
+                  <FolderGit2 className="h-3 w-3" />
+                  前端 WT
+                  <Copy className="h-2.5 w-2.5 text-slate-400" />
+                </button>
+              )}
+              {run.status === "paused" && run.pauseReason && (
+                <span className="rounded bg-slate-200/70 px-2 py-0.5 text-[10px] text-slate-700">
+                  暂停原因：{run.pauseReason}
+                </span>
+              )}
+            </div>
+            {run.options.worktreeDegradedReason && (
+              <div className="w-full rounded-lg bg-amber-50 px-2.5 py-1 text-[10.5px] text-amber-800">
+                已降级主工作区串行：{run.options.worktreeDegradedReason}
+              </div>
+            )}
+          </div>
+        )
+      )}
+
+      {/* Active Gate Card */}
+      {run.activeGate && (
+        <div
+          ref={gateCardRef}
+          className="space-y-2.5 rounded-xl border-2 border-rose-300 bg-rose-50/60 p-3"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <ShieldAlert className="h-4 w-4 text-rose-600" />
+              <span className="text-xs font-semibold text-rose-900">
+                当前关口：{run.activeGate.gateId}
+              </span>
+            </div>
+            <span
+              className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                run.activeGate.humanOnly
+                  ? "bg-rose-600 text-white"
+                  : "bg-amber-100 text-amber-800"
+              }`}
+            >
+              {run.activeGate.humanOnly ? "需主人拍板" : "项目 bot 自主判断中"}
+            </span>
+          </div>
+          <div className="text-xs text-rose-900">{run.activeGate.reason}</div>
+
+          {/* Phase 2: Evolution & Authority Governance Panel */}
+          {(run.activeGate.evolution || run.activeGate.authority) && (
+            <div className="space-y-1 rounded-lg border border-rose-200 bg-white/90 p-2 text-[11px] text-slate-700">
+              {run.activeGate.evolution && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-medium text-slate-800">
+                    演化趋势：{run.activeGate.evolution.trend}
+                  </span>
+                  <span className="font-mono text-[10px] text-slate-500">
+                    各轮阻断 [{run.activeGate.evolution.blockingCountsByRound.join(" → ")}]
+                  </span>
+                  {run.activeGate.evolution.consecutiveRegressionRounds > 0 && (
+                    <span className="rounded bg-red-100 px-1.5 py-0.5 text-[10px] text-red-700">
+                      连续回归 {run.activeGate.evolution.consecutiveRegressionRounds} 轮
+                    </span>
+                  )}
+                </div>
+              )}
+              {run.activeGate.authority && (
+                <div className="text-[10px] text-slate-600">
+                  裁决权：{run.activeGate.authority.mustEscalateToHuman ? "主人专属" : "项目 bot 可自主"}
+                  {typeof run.activeGate.authority.botAutoGateRoundsRemaining === "number" && (
+                    <span>
+                      {" "}
+                      · 自主续修剩余 {run.activeGate.authority.botAutoGateRoundsRemaining}/
+                      {run.activeGate.authority.maxBotAutoGateRounds ?? 3}
+                    </span>
+                  )}
+                </div>
+              )}
+              {run.activeGate.rejectedBotAnswers &&
+                run.activeGate.rejectedBotAnswers.length > 0 && (
+                  <div className="rounded bg-rose-50 px-2 py-1 text-[10px] text-rose-800">
+                    已拦截 {run.activeGate.rejectedBotAnswers.length} 次越权自主作答并重开为主人专属关口
+                  </div>
+                )}
+            </div>
+          )}
+
+          {latestReview && latestReview.findings.length > 0 && (
+            <div className="max-h-40 space-y-1.5 overflow-y-auto rounded-lg bg-white/90 p-2">
+              {latestReview.findings.map((f, idx) => (
+                <div key={idx} className="text-[11px] text-slate-700">
+                  <span
+                    className={`mr-1.5 inline-block rounded px-1 py-0.2 font-mono text-[10px] font-semibold ${
+                      f.severity === "P0"
+                        ? "bg-red-100 text-red-700"
+                        : f.severity === "P1"
+                          ? "bg-amber-100 text-amber-800"
+                          : "bg-slate-100 text-slate-600"
+                    }`}
+                  >
+                    {f.severity}/{f.owner}
+                  </span>
+                  <span className="font-mono text-[10px] text-slate-500">{f.location}</span>
+                  <div className="mt-0.5 text-slate-700">{f.problem}</div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {run.activeGate.allowedChoices.includes("switch-model") &&
+            run.activeGate.switchCandidates &&
+            run.activeGate.switchCandidates.length > 0 && (
+              <div className="space-y-1 rounded-lg border border-indigo-200 bg-white/90 p-2">
+                <div className="text-[11px] font-medium text-indigo-800">
+                  选择接替模型继续（复用原工作区）：
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {run.activeGate.switchCandidates.map((cand) => (
+                    <button
+                      key={`${cand.mode}:${cand.model}`}
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={() => void handleGateSubmit("switch-model", undefined, cand)}
+                      className="rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
+                    >
+                      切到 {cand.mode}/{cand.model}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+          <div className="flex flex-wrap gap-1.5">
+            {run.activeGate.allowedChoices.includes("summarize") && (
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={() => void handleGateSubmit("summarize")}
+                className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+              >
+                进入最终总结
+              </button>
+            )}
+            {run.activeGate.allowedChoices.includes("fix-all") && (
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={() => void handleGateSubmit("fix-all")}
+                className="rounded-lg border border-sky-300 bg-white px-2.5 py-1 text-[11px] font-medium text-sky-700 hover:bg-sky-50 disabled:opacity-50"
+              >
+                按全部问题再修一轮
+              </button>
+            )}
+            {run.activeGate.allowedChoices.includes("retry") && (
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={() => void handleGateSubmit("retry")}
+                className="rounded-lg bg-sky-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-sky-700 disabled:opacity-50"
+              >
+                续跑重试
+              </button>
+            )}
+            {run.activeGate.allowedChoices.includes("continue") && (
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={() => void handleGateSubmit("continue")}
+                className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+              >
+                继续等待长任务
+              </button>
+            )}
+            {run.activeGate.allowedChoices.includes("provide-input") && (
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={() => setPendingGateChoice("provide-input")}
+                className="rounded-lg border border-amber-300 bg-white px-2 py-1 text-[11px] font-medium text-amber-800 hover:bg-amber-50"
+              >
+                补充输入
+              </button>
+            )}
+            {run.activeGate.allowedChoices.includes("instruct-backend") && (
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={() => setPendingGateChoice("instruct-backend")}
+                className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-700 hover:bg-slate-50"
+              >
+                指示后端
+              </button>
+            )}
+            {run.activeGate.allowedChoices.includes("instruct-frontend") && (
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={() => setPendingGateChoice("instruct-frontend")}
+                className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-700 hover:bg-slate-50"
+              >
+                指示前端
+              </button>
+            )}
+            {run.activeGate.allowedChoices.includes("instruct-contract") && (
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={() => setPendingGateChoice("instruct-contract")}
+                className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-700 hover:bg-slate-50"
+              >
+                修订契约
+              </button>
+            )}
+            {run.activeGate.allowedChoices.includes("stop") && (
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={() => void handleGateSubmit("stop")}
+                className="rounded-lg border border-rose-300 bg-white px-2 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50"
+              >
+                停止并保留现场
+              </button>
+            )}
+          </div>
+
+          {pendingGateChoice && (
+            <div className="space-y-1.5 rounded-lg border border-slate-200 bg-white p-2">
+              <div className="text-[11px] font-medium text-slate-700">
+                填写 {pendingGateChoice} 具体指示：
+              </div>
+              <textarea
+                rows={2}
+                value={gateReason}
+                onChange={(e) => setGateReason(e.target.value)}
+                placeholder="写明需要修改的具体位置与要求..."
+                className="w-full rounded border border-slate-200 px-2 py-1 text-xs outline-none focus:border-emerald-400"
+              />
+              <div className="flex justify-end gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPendingGateChoice(null);
+                    setGateReason("");
+                  }}
+                  className="rounded border border-slate-200 px-2 py-0.5 text-[11px] text-slate-600"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  disabled={!gateReason.trim() || busyAction !== null}
+                  onClick={() => void handleGateSubmit(pendingGateChoice, gateReason)}
+                  className="rounded bg-emerald-600 px-2.5 py-0.5 text-[11px] font-medium text-white disabled:opacity-50"
+                >
+                  确认派发
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Pre-Commit Final Review Card */}
+      {run.status === "awaiting_final_review" && (
+        <div
+          ref={finalReviewCardRef}
+          className="space-y-2.5 rounded-xl border-2 border-amber-300 bg-amber-50/70 p-3"
+        >
+          <div className="flex items-center gap-1.5">
+            <AlertTriangle className="h-4 w-4 text-amber-600" />
+            <span className="text-xs font-semibold text-amber-900">
+              已停在提交前总审（未自动 merge / commit）
+            </span>
+          </div>
+
+          {run.finalReview.overlappingFiles.length > 0 && (
+            <div className="rounded-lg border border-red-200 bg-red-50 p-2 text-[11px] text-red-800">
+              <div className="font-semibold">
+                前后端存在 {run.finalReview.overlappingFiles.length} 个重叠文件：
+              </div>
+              <div className="mt-1 font-mono text-[10px]">
+                {run.finalReview.overlappingFiles.join(", ")}
+              </div>
+            </div>
+          )}
+
+          {run.finalReview.summaryExcerpt && (
+            <div className="max-h-36 overflow-y-auto whitespace-pre-wrap rounded-lg bg-white/90 p-2 text-[11px] text-slate-700">
+              {run.finalReview.summaryExcerpt}
+            </div>
+          )}
+
+          {run.retrospective && (
+            <div className="space-y-1 rounded-lg border border-amber-200 bg-white/90 p-2 text-[11px] text-slate-700">
+              <div className="font-medium text-slate-800">
+                结项只读复盘：
+                {run.retrospective.status === "written"
+                  ? `已提取 ${run.retrospective.extractedCount} 条教训草稿`
+                  : run.retrospective.status === "no_signal"
+                    ? "无新增高信噪比教训"
+                    : run.retrospective.status === "degraded"
+                      ? "已降级放行（不影响交付）"
+                      : "已跳过"}
+              </div>
+              {run.retrospective.writtenPaths.length > 0 && (
+                <div className="break-all font-mono text-[10px] text-slate-500">
+                  {run.retrospective.writtenPaths.join(" | ")}
+                </div>
+              )}
+              {run.retrospective.warning && (
+                <div className="text-[10px] text-amber-700">{run.retrospective.warning}</div>
+              )}
+            </div>
+          )}
+
+          <div className="flex flex-wrap gap-1.5">
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={() => void handleFinalize("mark_done")}
+              className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+            >
+              标记总审完成（归档子房）
+            </button>
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={() => setShowRequestChanges((v) => !v)}
+              className="rounded-lg border border-sky-300 bg-white px-2.5 py-1 text-[11px] font-medium text-sky-700 hover:bg-sky-50"
+            >
+              追加返修指示
+            </button>
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={() => void handleFinalize("cleanup_worktrees")}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] text-slate-700 hover:bg-slate-50"
+            >
+              <Trash2 className="h-3 w-3" />
+              清理 worktree
+            </button>
+          </div>
+
+          {showRequestChanges && (
+            <div className="space-y-1.5 rounded-lg border border-slate-200 bg-white p-2">
+              <textarea
+                rows={2}
+                value={requestChangesText}
+                onChange={(e) => setRequestChangesText(e.target.value)}
+                placeholder="写明需要追加返修的具体要求..."
+                className="w-full rounded border border-slate-200 px-2 py-1 text-xs outline-none focus:border-emerald-400"
+              />
+              <div className="flex justify-end gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setShowRequestChanges(false)}
+                  className="rounded border border-slate-200 px-2 py-0.5 text-[11px] text-slate-600"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  disabled={!requestChangesText.trim() || busyAction !== null}
+                  onClick={() =>
+                    void handleFinalize("request_changes", {
+                      instruction: requestChangesText.trim(),
+                    })
+                  }
+                  className="rounded bg-sky-600 px-2.5 py-0.5 text-[11px] font-medium text-white disabled:opacity-50"
+                >
+                  发起返修
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Cleanup worktree button for terminal runs (done/stopped/failed) */}
+      {(run.status === "done" || run.status === "stopped" || run.status === "failed") &&
+        (run.worktrees.backend?.status === "active" ||
+          run.worktrees.frontend?.status === "active") && (
+          <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs">
+            <span className="text-slate-600">当前 run 仍保留独立 worktree 现场</span>
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={() => void handleFinalize("cleanup_worktrees")}
+              className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100"
+            >
+              <Trash2 className="h-3 w-3" />
+              清理 worktree 现场
+            </button>
+          </div>
+        )}
+
+      {/* Cleanup force confirmation */}
+      {cleanupConfirm && cleanupConfirm.runId === run.runId && (
+        <div className="space-y-2 rounded-xl border border-red-300 bg-red-50 p-3 text-xs text-red-800">
+          <div className="font-semibold">清理前安全告警（未提交/未合并内容）：</div>
+          <ul className="list-disc space-y-0.5 pl-4 text-[11px]">
+            {cleanupConfirm.warnings.map((w, i) => (
+              <li key={i}>{w}</li>
+            ))}
+          </ul>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setCleanupConfirm(null)}
+              className="rounded border border-slate-300 bg-white px-2.5 py-1 text-[11px] text-slate-700"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={() =>
+                void handleFinalize("cleanup_worktrees", {
+                  force: true,
+                  confirmRunId: cleanupConfirm.runId,
+                })
+              }
+              className="rounded bg-red-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-red-700"
+            >
+              我已确认，强制清理 worktree
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* 5-Stage Pipeline Diagram */}
+      <div className="space-y-2">
+        <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+          5 阶段流水线（点击节点钻取阶段子房）
+        </div>
+        {renderStageCard("research")}
+        <div className="grid grid-cols-2 gap-2 max-sm:grid-cols-1">
+          {renderStageCard("backend")}
+          {renderStageCard("frontend")}
+        </div>
+        {renderStageCard("review")}
+        {renderStageCard("summary")}
+      </div>
+
+      {/* Phase 2: Managed Long Tasks Card */}
+      {run.longTasks && run.longTasks.length > 0 && (
+        <div className="space-y-2 rounded-xl border border-slate-200 bg-white p-3">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-slate-700">
+              受管长任务 ({run.longTasks.length})
+            </span>
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={async () => {
+                const requestRunId = run.runId;
+                setBusyAction("probe_longtasks");
+                try {
+                  await api.probeWorkflowLongTasks(requestRunId);
+                  if (!isStillCurrentRun(requestRunId)) return;
+                  await onRefreshRuns();
+                } catch (err) {
+                  if (!isStillCurrentRun(requestRunId)) return;
+                  onNotice?.(err instanceof Error ? err.message : "探活失败");
+                } finally {
+                  if (isStillCurrentRun(requestRunId)) {
+                    setBusyAction(null);
+                  }
+                }
+              }}
+              className="inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-[10px] text-slate-600 hover:bg-slate-100 disabled:opacity-50"
+            >
+              <RefreshCw className="h-2.5 w-2.5" />
+              立即探活
+            </button>
+          </div>
+          <div className="space-y-1.5">
+            {run.longTasks.map((lt) => (
+              <div
+                key={lt.taskId}
+                className="space-y-1 rounded-lg border border-slate-100 bg-slate-50 p-2 text-[11px]"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono text-[10px] font-semibold text-slate-700">
+                    {lt.taskId} ({lt.stage})
+                  </span>
+                  <span
+                    className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
+                      lt.status === "running"
+                        ? "bg-sky-100 text-sky-700"
+                        : lt.status === "done"
+                          ? "bg-emerald-100 text-emerald-700"
+                          : lt.status === "stopped"
+                            ? "bg-slate-200 text-slate-700"
+                            : "bg-red-100 text-red-700"
+                    }`}
+                  >
+                    {lt.status}
+                    {typeof lt.exitCode === "number" ? ` (exit=${lt.exitCode})` : ""}
+                  </span>
+                </div>
+                <div className="truncate font-mono text-[10px] text-slate-500">
+                  {lt.launchMode === "systemd-user" && lt.unitName
+                    ? `systemd: ${lt.unitName}`
+                    : `detached pid=${lt.pid ?? "?"}`}
+                  {lt.processLostCount ? ` · 失联探针 ${lt.processLostCount}` : ""}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Review History Accordion */}
+      {run.reviews.length > 0 && (
+        <div className="rounded-xl border border-slate-200 bg-white p-3">
+          <button
+            type="button"
+            onClick={() => setShowReviewHistory((v) => !v)}
+            className="flex w-full items-center justify-between text-xs font-semibold text-slate-700"
+          >
+            <span>审阅轮次记录 ({run.reviews.length})</span>
+            {showReviewHistory ? (
+              <ChevronDown className="h-3.5 w-3.5" />
+            ) : (
+              <ChevronRight className="h-3.5 w-3.5" />
+            )}
+          </button>
+          {showReviewHistory && (
+            <div className="mt-2 space-y-2">
+              {run.reviews.map((rev) => (
+                <div
+                  key={`rev-${rev.round}`}
+                  className="space-y-1 rounded-lg border border-slate-100 bg-slate-50 p-2 text-[11px]"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-slate-700">
+                      第 {rev.round} 轮 · {rev.verdict}
+                    </span>
+                    <span className="text-[10px] text-slate-500">
+                      阻断 {rev.blockingCount} / 建议 {rev.noteCount}
+                    </span>
+                  </div>
+                  <div className="text-slate-600">{rev.summary}</div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};

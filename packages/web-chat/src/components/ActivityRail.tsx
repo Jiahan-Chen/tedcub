@@ -1,9 +1,10 @@
 import React from "react";
-import { AlarmClock, Gauge, MessageCircle, RefreshCw, Settings, Users, Wallet } from "lucide-react";
+import { AlarmClock, Gauge, MessageCircle, RefreshCw, Settings, Users, Wallet, Workflow } from "lucide-react";
 import type { HealthInfo } from "../api";
 import { useAppPreferences } from "../preferences";
 import { useQuotaStore } from "../utils/quota-store";
 import { quotaAlertLevel } from "../utils/quota-view";
+import type { WorkflowRailIndicator } from "../utils/workflow-overview-model";
 import type { ScheduleIndicatorState } from "../plugins/scheduler";
 import {
   handleFramelessTopbarMouseDown,
@@ -20,6 +21,7 @@ interface ActivityRailProps {
   schedulerEnabled?: boolean;
   schedulerActive?: boolean;
   scheduleIndicator?: ScheduleIndicatorState | null;
+  workflowIndicator?: WorkflowRailIndicator | null;
   health: HealthInfo | null;
   appUpdateState?: AppUpdateState | null;
   devReloading?: boolean;
@@ -44,6 +46,7 @@ export const ActivityRail = React.memo(function ActivityRail({
   schedulerEnabled = false,
   schedulerActive = false,
   scheduleIndicator = null,
+  workflowIndicator = null,
   health,
   appUpdateState = null,
   devReloading = false,
@@ -112,6 +115,20 @@ export const ActivityRail = React.memo(function ActivityRail({
     ? `${t("rail.quotas")} · ${t(quotaAlert === "exhausted" ? "rail.quotas.exhausted" : "rail.quotas.low")}`
     : t("rail.quotas");
 
+  const workflowDotTone = workflowIndicator?.tone ?? null;
+  const workflowNeedsHumanCount = workflowIndicator?.needsHumanCount ?? 0;
+  const workflowRunningCount = workflowIndicator?.runningCount ?? 0;
+  const workflowsTooltip =
+    workflowDotTone === "needs_human"
+      ? language === "en"
+        ? `${t("rail.workflows")} (${workflowNeedsHumanCount} need attention${workflowRunningCount > 0 ? `, ${workflowRunningCount} running` : ""})`
+        : `${t("rail.workflows")}（${workflowNeedsHumanCount} 条待人工处理${workflowRunningCount > 0 ? `，${workflowRunningCount} 条运行中` : ""}）`
+      : workflowDotTone === "running"
+        ? language === "en"
+          ? `${t("rail.workflows")} (${workflowRunningCount} running)`
+          : `${t("rail.workflows")}（${workflowRunningCount} 条运行中）`
+        : t("rail.workflows");
+
   const navBtnCls = (active: boolean) =>
     `tedcub-rail-btn relative flex h-9 w-9 items-center justify-center rounded-[10px] transition outline-none focus:outline-none ${
       active ? "tedcub-rail-btn--active" : ""
@@ -162,6 +179,31 @@ export const ActivityRail = React.memo(function ActivityRail({
           className={navBtnCls(activeRail === "contacts" && !schedulerActive)}
         >
           <Users className="h-[19px] w-[19px]" />
+        </button>
+
+        {/* 3. Global Workflow Overview */}
+        <button
+          type="button"
+          onClick={() => onSelectRail("workflows")}
+          title={workflowsTooltip}
+          aria-label={workflowsTooltip}
+          aria-pressed={activeRail === "workflows" && !schedulerActive}
+          className={navBtnCls(activeRail === "workflows" && !schedulerActive)}
+        >
+          <Workflow className="h-[19px] w-[19px]" />
+          {workflowDotTone === "needs_human" ? (
+            <span
+              data-workflow-dot="needs_human"
+              className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-rose-500 ring-2 ring-white/80"
+              aria-hidden="true"
+            />
+          ) : workflowDotTone === "running" ? (
+            <span
+              data-workflow-dot="running"
+              className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-sky-500"
+              aria-hidden="true"
+            />
+          ) : null}
         </button>
 
         {/* 3. Schedules & Reminders (modular plugin quick entry) */}

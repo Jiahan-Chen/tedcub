@@ -19,7 +19,7 @@ import {
   validateAndNormalizeReviewOutput,
 } from "./workflow-review.js";
 import { WorkflowRunStore, parseYaml, serializeYaml } from "./workflow-store.js";
-import { WorkflowRunner } from "./workflow-runner.js";
+import { WorkflowRunner, type WorkflowRunnerDeps } from "./workflow-runner.js";
 import { scanOverlappingWorktreeFiles } from "./workflow-worktree.js";
 import { SquadPipelineRunner } from "./squad-runner.js";
 
@@ -391,7 +391,7 @@ test("buildCliInvocation wires non-interactive permissions, effort, and MCP for 
   assert.ok(codexResumeRo.args.includes('sandbox_mode="read-only"'));
 });
 
-test("YAML roundtrip and run.yaml restart recovery preserve waiting_gate/awaiting_final_review and pause running", () => {
+test("YAML roundtrip and run.yaml restart recovery preserve waiting_gate/awaiting_final_review and pause running", async () => {
   const dataDir = makeTempDir("tedcub-wf-store-");
   try {
     const sample = {
@@ -468,6 +468,7 @@ test("YAML roundtrip and run.yaml restart recovery preserve waiting_gate/awaitin
     store.saveRun(makeRun("wf_run_running", "running"));
     store.saveRun(makeRun("wf_run_gate", "waiting_gate"));
     store.saveRun(makeRun("wf_run_final", "awaiting_final_review"));
+    store.saveRun(makeRun("wf_run_done", "done"));
 
     // Fresh store simulates process restart
     const storeAfterRestart = new WorkflowRunStore(dataDir);
@@ -483,6 +484,24 @@ test("YAML roundtrip and run.yaml restart recovery preserve waiting_gate/awaitin
     assert.equal(byId.get("wf_run_gate")?.activeGate?.gateId, "gate_1");
 
     assert.equal(byId.get("wf_run_final")?.status, "awaiting_final_review");
+
+    const runner = new WorkflowRunner({ kernel: makeKernel(dataDir), dataDir });
+    try {
+      for (const [runId, status] of [
+        ["wf_run_running", "paused"],
+        ["wf_run_gate", "waiting_gate"],
+        ["wf_run_final", "awaiting_final_review"],
+        ["wf_run_done", "done"],
+      ]) {
+        const res = await runner.pauseRun(runId);
+        assert.equal(res.statusCode, 409);
+        assert.ok(res.message.includes(status));
+        assert.equal(runner.getRun(runId)?.status, status);
+      }
+      assert.equal((await runner.pauseRun("wf_missing")).statusCode, 404);
+    } finally {
+      runner.dispose();
+    }
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
@@ -1055,6 +1074,344 @@ test("Multi-draft concurrent runs in same direct project room stay isolated and 
     fs.rmSync(repoDir, { recursive: true, force: true });
     fs.rmSync(worktreeBaseDir, { recursive: true, force: true });
   }
+});
+
+test("WorkflowRunner pauses an active turn and resumes the same stage after cancellation settles", { timeout: 5000 }, async (t) => {
+  const dataDir = makeTempDir("tedcub-wf-pause-");
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const kernel = makeKernel(dataDir);
+  const projectRoom = kernel.createRoom({ name: "Pause Project", kind: "direct" });
+  let recordBackendSignal!: (signal: AbortSignal) => void;
+  const backendStarted = new Promise<AbortSignal>((resolve) => { recordBackendSignal = resolve; });
+  let finishCancelledTurn!: () => void;
+  const cancelledTurn = new Promise<void>((resolve) => { finishCancelledTurn = resolve; });
+  const backendRooms: string[] = [];
+  const abortedRooms: string[] = [];
+  const runner = new WorkflowRunner({
+    kernel,
+    dataDir,
+    engine: {
+      abortRoomTurn(subRoomId: string) {
+        abortedRooms.push(subRoomId);
+        return true;
+      },
+    } as WorkflowRunnerDeps["engine"],
+    getEnabledModes: () => new Set(["openai-compatible", "gemini-cli", "codex-cli", "claude-cli"]),
+    executeTurn: async (req) => {
+      if (req.stage === "backend") {
+        backendRooms.push(req.subRoomId);
+        if (backendRooms.length === 1) {
+          recordBackendSignal(req.signal);
+          await cancelledTurn;
+          throw req.signal.reason;
+        }
+      }
+      if (req.stage === "review") {
+        return {
+          ok: true,
+          text: '```json:workflow-review\n{"verdict":"PASS","summary":"Clean","contractCheck":"OK","findings":[],"requiredChecks":["npm test"]}\n```',
+        };
+      }
+      return { ok: true, text: `completed ${req.stage}` };
+    },
+  });
+  t.after(() => runner.dispose());
+  const statuses: Array<WorkflowRunState["status"]> = [];
+  const unsubscribe = runner.subscribe(({ event }) => {
+    if (event.type === "workflow_run_updated") statuses.push(event.run.status);
+  });
+  t.after(unsubscribe);
+  const started = await runner.startRun({
+    projectRoomId: projectRoom.id,
+    projectRoot: dataDir,
+    task: "Pause and resume backend",
+    useWorktree: false,
+    skipFrontend: true,
+    gateMode: "human",
+  });
+  const signal = await backendStarted;
+  const before = runner.getRun(started.runId)!;
+  try {
+    const paused = await runner.pauseRun(started.runId, "  等待复核  ");
+    assert.equal(paused.statusCode, 200);
+    assert.equal(paused.run?.status, "paused");
+    assert.equal(paused.run?.pauseReason, "等待复核");
+    assert.equal(paused.run?.currentStage, "dev");
+    assert.equal(paused.run?.currentRound, before.currentRound);
+    assert.deepEqual(paused.run?.stages.research, before.stages.research);
+    assert.deepEqual(paused.run?.worktrees, before.worktrees);
+    assert.equal(paused.run?.stages.backend.status, "pending");
+    assert.equal(paused.run?.stages.backend.queueReason, null);
+    assert.equal(paused.run?.stages.backend.activeSubRoomId, backendRooms[0]);
+    assert.equal(signal.aborted, true);
+    assert.deepEqual(abortedRooms, [backendRooms[0]]);
+    assert.equal(new WorkflowRunStore(dataDir).loadRun(started.projectSlug, started.runId)?.status, "paused");
+    assert.equal(statuses.at(-1), "paused");
+    assert.equal((await runner.pauseRun(started.runId)).statusCode, 409);
+
+    const resumed = runner.resumeRun(started.runId);
+    const duplicateResume = runner.resumeRun(started.runId);
+    assert.equal(runner.getRun(started.runId)?.status, "paused");
+    finishCancelledTurn();
+    assert.equal((await resumed).statusCode, 200);
+    assert.equal((await duplicateResume).statusCode, 409);
+    const settled = await runner.waitForSettled(started.runId, 3000);
+    assert.equal(settled?.status, "waiting_gate");
+    assert.equal(settled?.pauseReason, null);
+    assert.equal(settled?.currentRound, before.currentRound);
+    assert.deepEqual(settled?.stages.research, before.stages.research);
+    assert.deepEqual(backendRooms, [backendRooms[0], backendRooms[0]]);
+    assert.deepEqual(settled?.stages.backend.attempts.map(({ outcome }) => outcome), ["aborted", "ok"]);
+    assert.ok(!statuses.includes("failed") && !statuses.includes("stopped"));
+    assert.equal((await runner.pauseRun(started.runId)).statusCode, 409);
+  } finally {
+    finishCancelledTurn();
+  }
+});
+
+for (const scenario of ["queued", "queued and reloaded", "rolled back", "retained"] as const) {
+  test(`WorkflowRunner delivers required skills after pause with first turn ${scenario}`, { timeout: 5000 }, async (t) => {
+    const dataDir = makeTempDir("tedcub-wf-pause-skills-");
+    const kernel = makeKernel(dataDir);
+    const projectRoom = kernel.createRoom({ name: "Required Skills", kind: "direct" });
+    const stageTurns: Array<{ subRoomId: string; prompt: string }> = [];
+    const queued = scenario.startsWith("queued");
+    const skillName = "pause-test-policy";
+    const skillDir = path.join(dataDir, "skills", skillName);
+    fs.mkdirSync(skillDir, { recursive: true });
+    const skillPath = path.join(skillDir, "SKILL.md");
+    fs.writeFileSync(skillPath, `---\nname: ${skillName}\ndescription: Required pause test policy\n---\nCheck pause recovery.\n`);
+    const profiles = loadOrInitWorkflowProfiles(dataDir);
+    profiles.concurrencyLimits = { ...profiles.concurrencyLimits, "codex-cli": 1 };
+    for (const stage of Object.values(profiles.profiles.default.stages)) {
+      stage.skills = { available: [], required: [] };
+    }
+    fs.writeFileSync(path.join(dataDir, "workflow-profiles.json"), JSON.stringify(profiles));
+    let reachPausePoint!: () => void;
+    const pausePoint = new Promise<void>((resolve) => { reachPausePoint = resolve; });
+    let releaseTurn!: () => void;
+    const heldTurn = new Promise<void>((resolve) => { releaseTurn = resolve; });
+    const deps: WorkflowRunnerDeps = {
+      kernel,
+      dataDir,
+      skillSearchDirs: [{ dir: path.dirname(skillDir), source: "test" }],
+      executeTurn: async (req) => {
+        if (req.stage === "backend" && req.prompt.includes("Hold provider slot")) {
+          await heldTurn;
+        } else if (req.stage === "backend") {
+          stageTurns.push(req);
+          if (!queued && stageTurns.length === 1) {
+            const { message } = kernel.recordRoomMessage(req.subRoomId, { role: "user", content: req.prompt });
+            reachPausePoint();
+            await heldTurn;
+            assert.equal(req.signal.aborted, true);
+            if (scenario === "rolled back") {
+              assert.ok(kernel.rollbackAbortedUserTurn(req.subRoomId, message.id));
+            }
+          }
+        } else if (req.stage === "review") {
+          return {
+            ok: true,
+            text: '```json:workflow-review\n{"verdict":"PASS","summary":"Clean","contractCheck":"OK","findings":[],"requiredChecks":["npm test"]}\n```',
+          };
+        }
+        return { ok: true, text: `completed ${req.stage}` };
+      },
+    };
+    const runner = new WorkflowRunner(deps);
+    let activeRunner = runner;
+    t.after(() => {
+      releaseTurn();
+      activeRunner.dispose();
+      runner.dispose();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    });
+    const input = { projectRoomId: projectRoom.id, useWorktree: false, skipFrontend: true } as const;
+    const unsubscribe = runner.subscribe(({ event }) => {
+      if (event.type === "workflow_run_updated" && event.run.task === "Check required skills" &&
+          event.run.stages.backend.queueReason) {
+        reachPausePoint();
+      }
+    });
+    t.after(unsubscribe);
+    let holderId: string | undefined;
+    if (queued) {
+      const holderDir = path.join(dataDir, "holder");
+      fs.mkdirSync(holderDir);
+      holderId = (await runner.startRun({ ...input, projectRoot: holderDir, task: "Hold provider slot" })).runId;
+    }
+    const { runId } = await runner.startRun({
+      ...input, projectRoot: dataDir, task: "Check required skills",
+      skills: { backend: { required: [skillName] } },
+    });
+    await pausePoint;
+    assert.equal(stageTurns.length, queued ? 0 : 1);
+    const paused = await runner.pauseRun(runId);
+    const pausedRoomId = paused.run?.stages.backend.activeSubRoomId;
+    assert.ok(pausedRoomId);
+    releaseTurn();
+    assert.equal((await runner.waitForSettled(runId, 1500))?.status, "paused");
+    if (holderId) assert.equal((await runner.waitForSettled(holderId, 1500))?.status, "waiting_gate");
+    assert.equal(kernel.getSegmentMessages(pausedRoomId).messages.length, scenario === "retained" ? 1 : 0);
+
+    if (scenario === "queued and reloaded") {
+      runner.dispose();
+      activeRunner = new WorkflowRunner({ ...deps, kernel: makeKernel(dataDir) });
+    }
+    assert.equal((await activeRunner.resumeRun(runId)).statusCode, 200);
+    assert.equal((await activeRunner.waitForSettled(runId, 1500))?.status, "waiting_gate");
+    assert.equal(stageTurns.length, queued ? 1 : 2);
+    assert.ok(stageTurns.every(({ subRoomId }) => subRoomId === pausedRoomId));
+    if (!queued) assert.ok(stageTurns[0].prompt.includes(skillPath));
+    assert.equal(stageTurns.at(-1)?.prompt.includes(skillPath), scenario !== "retained");
+  });
+}
+
+for (const reload of [false, true]) {
+  test(`WorkflowRunner resumes the active fallback after pause ${reload ? "with" : "without"} reload`, { timeout: 5000 }, async (t) => {
+    const dataDir = makeTempDir("tedcub-wf-pause-fallback-");
+    const kernel = makeKernel(dataDir);
+    const projectRoom = kernel.createRoom({ name: "Fallback Project", kind: "direct" });
+    const explicitModel = { mode: "openai-compatible", model: "test/explicit" };
+    const fallback = loadOrInitWorkflowProfiles(dataDir).profiles.default.stages.backend.primary;
+    const calls: Array<{ model: string; subRoomId: string }> = [];
+    let reachFallback!: () => void;
+    const fallbackStarted = new Promise<void>((resolve) => { reachFallback = resolve; });
+    let releaseFallback!: () => void;
+    const heldFallback = new Promise<void>((resolve) => { releaseFallback = resolve; });
+    const deps: WorkflowRunnerDeps = {
+      kernel,
+      dataDir,
+      executeTurn: async (req) => {
+        if (req.stage === "backend") {
+          calls.push({ model: req.candidate.model, subRoomId: req.subRoomId });
+          if (req.candidate.model === explicitModel.model) {
+            return { ok: false, text: "", error: "401 Unauthorized" };
+          }
+          if (calls.length === 2) {
+            reachFallback();
+            await heldFallback;
+            assert.equal(req.signal.aborted, true);
+          }
+        } else if (req.stage === "review") {
+          return {
+            ok: true,
+            text: '```json:workflow-review\n{"verdict":"PASS","summary":"Clean","contractCheck":"OK","findings":[],"requiredChecks":["npm test"]}\n```',
+          };
+        }
+        return { ok: true, text: `completed ${req.stage}` };
+      },
+    };
+    const runner = new WorkflowRunner(deps);
+    let activeRunner = runner;
+    t.after(() => {
+      releaseFallback();
+      activeRunner.dispose();
+      runner.dispose();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    });
+    const { runId } = await runner.startRun({
+      projectRoomId: projectRoom.id,
+      projectRoot: dataDir,
+      task: "Pause the active fallback",
+      useWorktree: false,
+      skipFrontend: true,
+      models: { backend: explicitModel },
+    });
+    await fallbackStarted;
+    assert.deepEqual(calls.map(({ model }) => model), [explicitModel.model, fallback.model]);
+    assert.notEqual(calls[0].subRoomId, calls[1].subRoomId);
+    assert.equal((await runner.pauseRun(runId, "等待复核")).statusCode, 200);
+    releaseFallback();
+    assert.equal((await runner.waitForSettled(runId, 1500))?.status, "paused");
+    if (reload) {
+      runner.dispose();
+      activeRunner = new WorkflowRunner({ ...deps, kernel: makeKernel(dataDir) });
+    }
+    const resumed = await activeRunner.resumeRun(runId);
+    assert.equal(resumed.statusCode, 200);
+    assert.equal((await activeRunner.waitForSettled(runId, 1500))?.status, "waiting_gate");
+    assert.deepEqual(calls.slice(2), [calls[1]]);
+    assert.deepEqual(activeRunner.getRun(runId)?.stages.backend.supersededSubRoomIds, [calls[0].subRoomId]);
+  });
+}
+
+test("WorkflowRunner resumes a paused contract repair after reloading the run", { timeout: 5000 }, async (t) => {
+  const dataDir = makeTempDir("tedcub-wf-pause-repair-");
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const kernel = makeKernel(dataDir);
+  const projectRoom = kernel.createRoom({ name: "Repair Project", kind: "direct" });
+  let recordContractSignal!: (signal: AbortSignal) => void;
+  const contractStarted = new Promise<AbortSignal>((resolve) => { recordContractSignal = resolve; });
+  let finishCancelledTurn!: () => void;
+  const cancelledTurn = new Promise<void>((resolve) => { finishCancelledTurn = resolve; });
+  t.after(finishCancelledTurn);
+  const contractTurns: Array<{ subRoomId: string; prompt: string }> = [];
+  const deps: WorkflowRunnerDeps = {
+    kernel,
+    dataDir,
+    getEnabledModes: () => new Set(["openai-compatible", "gemini-cli", "codex-cli", "claude-cli"]),
+    executeTurn: async (req) => {
+      if (req.stage === "research") {
+        contractTurns.push({ subRoomId: req.subRoomId, prompt: req.prompt });
+        if (contractTurns.length === 2) {
+          recordContractSignal(req.signal);
+          await cancelledTurn;
+        }
+      }
+      if (req.stage === "review") {
+        return {
+          ok: true,
+          text: '```json:workflow-review\n{"verdict":"PASS","summary":"Clean","contractCheck":"OK","findings":[],"requiredChecks":["npm test"]}\n```',
+        };
+      }
+      return { ok: true, text: `completed ${req.stage}` };
+    },
+  };
+  const runner = new WorkflowRunner(deps);
+  t.after(() => runner.dispose());
+  const { runId } = await runner.startRun({
+    projectRoomId: projectRoom.id,
+    projectRoot: dataDir,
+    task: "Pause contract repair",
+    useWorktree: false,
+    skipFrontend: true,
+    gateMode: "human",
+  });
+  const atGate = await runner.waitForSettled(runId, 1500);
+  assert.ok(atGate?.activeGate);
+  const instruction = "沿用原接口并补齐错误语义";
+  const decision = await runner.answerGate({
+    runId,
+    gateId: atGate.activeGate.gateId,
+    choice: "instruct-contract",
+    decidedBy: "human",
+    reason: instruction,
+  });
+  assert.equal(decision.ok, true);
+  const signal = await contractStarted;
+  const paused = await runner.pauseRun(runId, "  ");
+  assert.equal(paused.run?.pauseReason, "paused_by_user");
+  assert.equal(paused.run?.currentStage, "repair");
+  assert.equal(paused.run?.stages.research.status, "pending");
+  assert.equal(signal.aborted, true);
+  finishCancelledTurn();
+  const afterCancel = await runner.waitForSettled(runId, 1500);
+  assert.equal(afterCancel?.status, "paused");
+  assert.equal(afterCancel?.stages.research.status, "pending");
+
+  runner.dispose();
+  const reloaded = new WorkflowRunner(deps);
+  t.after(() => reloaded.dispose());
+  assert.equal((await reloaded.resumeRun(runId)).statusCode, 200);
+  const afterRepair = await reloaded.waitForSettled(runId, 1500);
+  assert.equal(afterRepair?.status, "waiting_gate");
+  assert.equal(afterRepair?.currentRound, paused.run?.currentRound);
+  assert.equal(afterRepair?.stages.research.contractVersion, 2);
+  assert.equal(afterRepair?.stages.backend.attempts.length, 2);
+  assert.equal(contractTurns.length, 3);
+  assert.equal(contractTurns[2].subRoomId, contractTurns[1].subRoomId);
+  assert.ok(contractTurns[2].prompt.includes(instruction));
 });
 
 test("WorkflowRunner notificationMode quiet suppresses routine mother-room progress while preserving gates and final review", async () => {

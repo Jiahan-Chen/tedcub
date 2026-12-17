@@ -311,6 +311,9 @@ class TedcubLinuxShell:
         self.appearance_mode = "system"
         self.gnome_settings: Gio.Settings | None = None
         self.last_system_appearance = self.detect_system_appearance()
+        self._pending_web_recovery = False
+        self._web_crash_times: list[float] = []
+        self._pending_recovery_url: str | None = None
 
         self.window = Gtk.Window(title="Tedcub")
         self.window.set_default_size(1220, 820)
@@ -321,13 +324,21 @@ class TedcubLinuxShell:
         self._apply_gtk_theme(self.last_system_appearance)
         self._watch_system_appearance()
 
-        self.ucm = WebKit2.UserContentManager()
-        self.ucm.register_script_message_handler("tedcubBridge")
-        self.ucm.connect("script-message-received::tedcubBridge", self._on_script_message)
-        self._install_bridge_user_script()
+        self.ucm, self.webview = self._create_webview()
+        self.window.add(self.webview)
+        self.window.connect("delete-event", self._on_window_delete)
+        self.window.connect("key-press-event", self._on_key_press)
 
-        self.webview = WebKit2.WebView.new_with_user_content_manager(self.ucm)
-        settings = self.webview.get_settings()
+        GLib.timeout_add(300, self._poll_core_process)
+
+    def _create_webview(self) -> tuple[Any, Any]:
+        ucm = WebKit2.UserContentManager()
+        ucm.register_script_message_handler("tedcubBridge")
+        ucm.connect("script-message-received::tedcubBridge", self._on_script_message)
+        self._install_bridge_user_script(ucm)
+
+        webview = WebKit2.WebView.new_with_user_content_manager(ucm)
+        settings = webview.get_settings()
         settings.set_enable_javascript(True)
         settings.set_enable_webgl(True)
         settings.set_enable_webaudio(True)
@@ -337,17 +348,12 @@ class TedcubLinuxShell:
         if os.environ.get("TEDCUB_DEVTOOLS") == "1":
             settings.set_enable_developer_extras(True)
 
-        self.webview.connect("decide-policy", self._on_decide_policy)
-        self.webview.connect("create", self._on_create_webview)
-        self.webview.connect("load-changed", self._on_load_changed)
-        self.webview.connect("load-failed", self._on_load_failed)
-        self.webview.connect("web-process-terminated", self._on_web_process_terminated)
-
-        self.window.add(self.webview)
-        self.window.connect("delete-event", self._on_window_delete)
-        self.window.connect("key-press-event", self._on_key_press)
-
-        GLib.timeout_add(300, self._poll_core_process)
+        webview.connect("decide-policy", self._on_decide_policy)
+        webview.connect("create", self._on_create_webview)
+        webview.connect("load-changed", self._on_load_changed)
+        webview.connect("load-failed", self._on_load_failed)
+        webview.connect("web-process-terminated", self._on_web_process_terminated)
+        return ucm, webview
 
     def _load_window_icon(self) -> None:
         script_dir = Path(__file__).resolve().parent
@@ -428,7 +434,8 @@ class TedcubLinuxShell:
         )
         self._eval_js(js)
 
-    def _install_bridge_user_script(self) -> None:
+    def _install_bridge_user_script(self, ucm: Any | None = None) -> None:
+        target_ucm = ucm if ucm is not None else self.ucm
         appearance_json = json.dumps(self.last_system_appearance)
         source = f"""(() => {{
   const pending = new Map();
@@ -477,7 +484,7 @@ class TedcubLinuxShell:
             None,
             None,
         )
-        self.ucm.add_script(script)
+        target_ucm.add_script(script)
 
     def _eval_js(self, js: str) -> None:
         try:
@@ -685,11 +692,44 @@ class TedcubLinuxShell:
                 self._open_external_uri(uri)
         return None
 
-    def _on_load_changed(self, _wv: Any, load_event: Any) -> None:
+    def _on_load_changed(self, wv: Any, load_event: Any) -> None:
+        if wv is not self.webview:
+            return
         if load_event == WebKit2.LoadEvent.FINISHED:
             self._push_appearance_to_web(self.last_system_appearance)
+            self._restore_webview_focus()
 
-    def _on_load_failed(self, _wv: Any, _event: Any, failing_uri: str, error: Any) -> bool:
+    def _restore_webview_focus(self) -> None:
+        if self.is_closing:
+            return
+        try:
+            self.webview.grab_focus()
+        except Exception:
+            pass
+
+    def _replace_webview(self) -> None:
+        old_wv = self.webview
+        old_ucm = self.ucm
+        try:
+            old_ucm.unregister_script_message_handler("tedcubBridge")
+        except Exception:
+            pass
+        try:
+            self.window.remove(old_wv)
+        except Exception:
+            pass
+        try:
+            old_wv.destroy()
+        except Exception:
+            pass
+        self.ucm, self.webview = self._create_webview()
+        self.window.add(self.webview)
+        self.webview.show()
+        self._restore_webview_focus()
+
+    def _on_load_failed(self, wv: Any, _event: Any, failing_uri: str, error: Any) -> bool:
+        if wv is not self.webview:
+            return True
         if failing_uri.startswith("tedcub-retry://"):
             return True
         if not failing_uri.startswith(("http://127.0.0.1", "http://localhost")):
@@ -703,13 +743,49 @@ class TedcubLinuxShell:
         )
         return True
 
-    def _on_web_process_terminated(self, _wv: Any, reason: Any) -> None:
-        log_shell(f"WebKit2 web process terminated: {reason}; reloading.")
+    def _on_web_process_terminated(self, wv: Any, reason: Any) -> None:
+        if self.is_closing or wv is not self.webview:
+            return
+        now = time.monotonic()
+        self._web_crash_times = [t for t in self._web_crash_times if now - t < 15.0]
+        self._web_crash_times.append(now)
+        current_uri = ""
+        try:
+            current_uri = wv.get_uri() or ""
+        except Exception:
+            current_uri = ""
+        if current_uri.startswith(("http://", "https://")) and self._is_local_uri(current_uri):
+            self._pending_recovery_url = current_uri
+        else:
+            self._pending_recovery_url = self.target_url
+        log_shell(
+            f"WebKit2 web process terminated: {reason} "
+            f"(recent={len(self._web_crash_times)}/15s); recreating WebView."
+        )
+        if self._pending_web_recovery:
+            return
+        self._pending_web_recovery = True
         GLib.timeout_add(300, self._reload_once)
 
     def _reload_once(self) -> bool:
-        if not self.is_closing:
-            self.webview.load_uri(self.target_url)
+        self._pending_web_recovery = False
+        if self.is_closing:
+            return False
+        reload_url = self._pending_recovery_url or self.target_url
+        self._pending_recovery_url = None
+        # Recreate WebKitWebView on web-process termination so GTK3 + Wayland/fcitx5
+        # rebind GtkIMMulticontext and focus-in state cleanly (prevents dead keyboard input).
+        self._replace_webview()
+        if len(self._web_crash_times) >= 5:
+            self._web_crash_times.clear()
+            self.show_splash(
+                "界面渲染进程连续异常退出",
+                "WebKit web process terminated repeatedly",
+                f"为避免持续闪烁循环已暂停自动重载，请点击重试。\n\n日志文件：{get_log_dir() / 'shell.log'}",
+                show_retry=True,
+            )
+            return False
+        self.webview.load_uri(reload_url)
         return False
 
     def _on_key_press(self, _widget: Any, event: Any) -> bool:

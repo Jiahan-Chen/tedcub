@@ -984,16 +984,33 @@ async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   });
   if (!res.ok) {
     const errText = await res.text();
+    let parsed: Record<string, unknown> | null = null;
     try {
-      const parsed = JSON.parse(errText);
-      if (res.status === 401 && parsed?.lanAuthRequired && typeof window !== "undefined") {
-        window.dispatchEvent(new CustomEvent("tedcub:lan-auth-required"));
+      const raw = JSON.parse(errText);
+      if (raw && typeof raw === "object") {
+        parsed = raw as Record<string, unknown>;
       }
-      throw new Error(parsed.error || errText || `HTTP ${res.status}`);
-    } catch (e) {
-      if (e instanceof Error && e.message !== errText) throw e;
-      throw new Error(errText || `HTTP ${res.status}`);
+    } catch {
+      parsed = null;
     }
+    if (res.status === 401 && parsed?.lanAuthRequired && typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("tedcub:lan-auth-required"));
+    }
+    const parsedMsg =
+      typeof parsed?.error === "string" && parsed.error.trim()
+        ? parsed.error
+        : typeof parsed?.message === "string" && parsed.message.trim()
+          ? parsed.message
+          : "";
+    const err = new Error(parsedMsg || errText || `HTTP ${res.status}`) as Error & {
+      status?: number;
+      payload?: Record<string, unknown>;
+    };
+    err.status = res.status;
+    if (parsed) {
+      err.payload = parsed;
+    }
+    throw err;
   }
   return (await res.json()) as T;
 }
@@ -2789,6 +2806,15 @@ export const api = {
       {
         method: "POST",
         body: JSON.stringify({ decidedBy: "human", ...payload }),
+      },
+    ),
+
+  pauseWorkflowRun: (runId: string, reason?: string) =>
+    jsonFetch<{ ok: boolean; statusCode?: number; message: string; run?: WorkflowRunState }>(
+      `/api/workflows/runs/${encodeURIComponent(runId)}/pause`,
+      {
+        method: "POST",
+        body: JSON.stringify(reason ? { reason } : {}),
       },
     ),
 

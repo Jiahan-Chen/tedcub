@@ -2632,6 +2632,26 @@ app.post("/api/workflows/runs/:runId/gate", async (c) => {
   return c.json(res, res.statusCode as 200);
 });
 
+app.post("/api/workflows/runs/:runId/pause", async (c) => {
+  const runId = c.req.param("runId");
+  let body: unknown;
+  try {
+    const text = await c.req.text();
+    body = text ? JSON.parse(text) : {};
+  } catch {
+    return c.json({ ok: false, statusCode: 400, message: "暂停请求体必须是有效的 JSON 对象。" }, 400);
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return c.json({ ok: false, statusCode: 400, message: "暂停请求体必须是 JSON 对象。" }, 400);
+  }
+  const reason = "reason" in body ? body.reason : undefined;
+  if (reason !== undefined && typeof reason !== "string") {
+    return c.json({ ok: false, statusCode: 400, message: "暂停请求体必须是对象，reason 必须是字符串。" }, 400);
+  }
+  const res = await workflowRunner.pauseRun(runId, reason);
+  return c.json(res, res.statusCode as 200);
+});
+
 app.post("/api/workflows/runs/:runId/resume", async (c) => {
   const runId = c.req.param("runId");
   const res = await workflowRunner.resumeRun(runId);

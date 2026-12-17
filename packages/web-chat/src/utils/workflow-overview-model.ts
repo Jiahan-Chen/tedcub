@@ -1,0 +1,546 @@
+import type { WorkflowRunState, WorkflowStageId } from "@chat-sop/sop-kernel/types";
+
+export type WorkflowOverviewGroupBy = "project" | "time";
+
+export type WorkflowOverviewStatusFilter =
+  | "all"
+  | "needs_human"
+  | "running"
+  | "paused"
+  | "done"
+  | "ended";
+
+export type WorkflowTimeBucketId = "today" | "yesterday" | "last7days" | "older";
+
+export interface WorkflowRoomSummary {
+  id: string;
+  name?: string | null;
+}
+
+export interface WorkflowRailIndicator {
+  tone: "needs_human" | "running" | null;
+  needsHumanCount: number;
+  runningCount: number;
+}
+
+export interface WorkflowOverviewCounts {
+  all: number;
+  needsHuman: number;
+  running: number;
+  paused: number;
+  done: number;
+  ended: number;
+}
+
+export interface WorkflowProjectMeta {
+  projectRoomId: string;
+  projectName: string;
+  projectSlug: string;
+  archived: boolean;
+}
+
+export interface WorkflowProjectGroup {
+  projectRoomId: string;
+  projectName: string;
+  projectSlug: string;
+  archived: boolean;
+  runs: WorkflowRunState[];
+  needsHumanCount: number;
+  runningCount: number;
+  pausedCount: number;
+  totalCount: number;
+  latestUpdatedAt: string;
+  groupPriority: number;
+}
+
+export interface WorkflowTimeGroup {
+  bucket: WorkflowTimeBucketId;
+  runs: WorkflowRunState[];
+  needsHumanCount: number;
+  runningCount: number;
+}
+
+export const WORKFLOW_STAGE_ORDER: readonly WorkflowStageId[] = [
+  "research",
+  "backend",
+  "frontend",
+  "review",
+  "summary",
+];
+
+export const WORKFLOW_TIME_BUCKET_ORDER: readonly WorkflowTimeBucketId[] = [
+  "today",
+  "yesterday",
+  "last7days",
+  "older",
+];
+
+export function isWorkflowNeedsHuman(run: WorkflowRunState): boolean {
+  return (
+    (run.status === "waiting_gate" && Boolean(run.activeGate?.humanOnly)) ||
+    run.status === "awaiting_final_review"
+  );
+}
+
+export function isWorkflowRunningOrAutoGate(run: WorkflowRunState): boolean {
+  return (
+    run.status === "running" ||
+    (run.status === "waiting_gate" && !run.activeGate?.humanOnly)
+  );
+}
+
+export function isWorkflowEnded(run: WorkflowRunState): boolean {
+  return run.status === "stopped" || run.status === "failed";
+}
+
+export function workflowRunPriority(run: WorkflowRunState): number {
+  if (run.status === "waiting_gate" && run.activeGate?.humanOnly) return 0;
+  if (run.status === "awaiting_final_review") return 1;
+  if (run.status === "waiting_gate") return 2;
+  if (run.status === "running" || run.status === "pending") return 3;
+  if (run.status === "paused") return 4;
+  return 5;
+}
+
+function effectiveTimestamp(run: WorkflowRunState): string {
+  return run.updatedAt || run.createdAt || "";
+}
+
+function compareTimestampDesc(aTs: string, bTs: string): number {
+  const aMs = Date.parse(aTs);
+  const bMs = Date.parse(bTs);
+  const aValid = Number.isFinite(aMs);
+  const bValid = Number.isFinite(bMs);
+  if (aValid && bValid && aMs !== bMs) {
+    return bMs - aMs;
+  }
+  if (aValid !== bValid) {
+    return aValid ? -1 : 1;
+  }
+  return bTs.localeCompare(aTs);
+}
+
+export function compareWorkflowRuns(a: WorkflowRunState, b: WorkflowRunState): number {
+  const pa = workflowRunPriority(a);
+  const pb = workflowRunPriority(b);
+  if (pa !== pb) return pa - pb;
+  const tsDiff = compareTimestampDesc(effectiveTimestamp(a), effectiveTimestamp(b));
+  if (tsDiff !== 0) return tsDiff;
+  return b.runId.localeCompare(a.runId);
+}
+
+export function computeWorkflowRailIndicator(
+  runs: readonly WorkflowRunState[],
+): WorkflowRailIndicator {
+  let needsHumanCount = 0;
+  let runningCount = 0;
+  for (const run of runs) {
+    if (isWorkflowNeedsHuman(run)) {
+      needsHumanCount += 1;
+    } else if (isWorkflowRunningOrAutoGate(run)) {
+      runningCount += 1;
+    }
+  }
+  const tone =
+    needsHumanCount > 0 ? "needs_human" : runningCount > 0 ? "running" : null;
+  return { tone, needsHumanCount, runningCount };
+}
+
+export function computeWorkflowOverviewCounts(
+  runs: readonly WorkflowRunState[],
+): WorkflowOverviewCounts {
+  const counts: WorkflowOverviewCounts = {
+    all: runs.length,
+    needsHuman: 0,
+    running: 0,
+    paused: 0,
+    done: 0,
+    ended: 0,
+  };
+  for (const run of runs) {
+    if (isWorkflowNeedsHuman(run)) {
+      counts.needsHuman += 1;
+    } else if (isWorkflowRunningOrAutoGate(run) || run.status === "pending") {
+      counts.running += 1;
+    } else if (run.status === "paused") {
+      counts.paused += 1;
+    } else if (run.status === "done") {
+      counts.done += 1;
+    } else if (isWorkflowEnded(run)) {
+      counts.ended += 1;
+    }
+  }
+  return counts;
+}
+
+export function buildRoomsByIdMap(
+  rooms: readonly WorkflowRoomSummary[],
+): Map<string, WorkflowRoomSummary> {
+  const map = new Map<string, WorkflowRoomSummary>();
+  for (const room of rooms) {
+    map.set(room.id, room);
+  }
+  return map;
+}
+
+export function resolveWorkflowProjectMeta(
+  run: WorkflowRunState,
+  roomsById: ReadonlyMap<string, WorkflowRoomSummary>,
+): WorkflowProjectMeta {
+  const room = roomsById.get(run.projectRoomId);
+  const fallbackName = run.projectSlug?.trim() || run.projectRoomId;
+  if (room) {
+    return {
+      projectRoomId: run.projectRoomId,
+      projectName: room.name?.trim() || fallbackName,
+      projectSlug: run.projectSlug || "",
+      archived: false,
+    };
+  }
+  return {
+    projectRoomId: run.projectRoomId,
+    projectName: fallbackName,
+    projectSlug: run.projectSlug || "",
+    archived: true,
+  };
+}
+
+export function matchesWorkflowStatusFilter(
+  run: WorkflowRunState,
+  statusFilter: WorkflowOverviewStatusFilter,
+): boolean {
+  switch (statusFilter) {
+    case "all":
+      return true;
+    case "needs_human":
+      return isWorkflowNeedsHuman(run);
+    case "running":
+      return isWorkflowRunningOrAutoGate(run) || run.status === "pending";
+    case "paused":
+      return run.status === "paused";
+    case "done":
+      return run.status === "done";
+    case "ended":
+      return isWorkflowEnded(run);
+  }
+}
+
+export function filterWorkflowRuns(
+  runs: readonly WorkflowRunState[],
+  options: {
+    statusFilter: WorkflowOverviewStatusFilter;
+    query: string;
+    roomsById: ReadonlyMap<string, WorkflowRoomSummary>;
+  },
+): WorkflowRunState[] {
+  const tokens = options.query
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+
+  return runs.filter((run) => {
+    if (!matchesWorkflowStatusFilter(run, options.statusFilter)) {
+      return false;
+    }
+    if (tokens.length === 0) return true;
+    const meta = resolveWorkflowProjectMeta(run, options.roomsById);
+    const haystack = [
+      meta.projectName,
+      run.projectSlug,
+      run.projectRoomId,
+      run.task,
+      run.proposalId || "",
+      run.runId,
+    ]
+      .join("\n")
+      .toLowerCase();
+    return tokens.every((token) => haystack.includes(token));
+  });
+}
+
+function projectGroupPriority(group: {
+  needsHumanCount: number;
+  runningCount: number;
+  pausedCount: number;
+}): number {
+  if (group.needsHumanCount > 0) return 0;
+  if (group.runningCount > 0) return 1;
+  if (group.pausedCount > 0) return 2;
+  return 3;
+}
+
+export function groupWorkflowRunsByProject(
+  runs: readonly WorkflowRunState[],
+  roomsById: ReadonlyMap<string, WorkflowRoomSummary>,
+): WorkflowProjectGroup[] {
+  const byProject = new Map<string, WorkflowRunState[]>();
+  for (const run of runs) {
+    const list = byProject.get(run.projectRoomId);
+    if (list) {
+      list.push(run);
+    } else {
+      byProject.set(run.projectRoomId, [run]);
+    }
+  }
+
+  const groups: WorkflowProjectGroup[] = [];
+  for (const [projectRoomId, groupRuns] of byProject.entries()) {
+    const sortedRuns = groupRuns.slice().sort(compareWorkflowRuns);
+    const sample = sortedRuns[0];
+    const meta = resolveWorkflowProjectMeta(sample, roomsById);
+
+    let needsHumanCount = 0;
+    let runningCount = 0;
+    let pausedCount = 0;
+    let latestUpdatedAt = "";
+
+    for (const run of sortedRuns) {
+      if (isWorkflowNeedsHuman(run)) {
+        needsHumanCount += 1;
+      } else if (isWorkflowRunningOrAutoGate(run) || run.status === "pending") {
+        runningCount += 1;
+      } else if (run.status === "paused") {
+        pausedCount += 1;
+      }
+      const ts = effectiveTimestamp(run);
+      if (!latestUpdatedAt || compareTimestampDesc(ts, latestUpdatedAt) < 0) {
+        latestUpdatedAt = ts;
+      }
+    }
+
+    groups.push({
+      projectRoomId,
+      projectName: meta.projectName,
+      projectSlug: meta.projectSlug,
+      archived: meta.archived,
+      runs: sortedRuns,
+      needsHumanCount,
+      runningCount,
+      pausedCount,
+      totalCount: sortedRuns.length,
+      latestUpdatedAt,
+      groupPriority: projectGroupPriority({ needsHumanCount, runningCount, pausedCount }),
+    });
+  }
+
+  groups.sort((a, b) => {
+    if (a.groupPriority !== b.groupPriority) {
+      return a.groupPriority - b.groupPriority;
+    }
+    const tsDiff = compareTimestampDesc(a.latestUpdatedAt, b.latestUpdatedAt);
+    if (tsDiff !== 0) return tsDiff;
+    return a.projectName.localeCompare(b.projectName);
+  });
+
+  return groups;
+}
+
+export function classifyWorkflowTimeBucket(
+  timestampIso: string | undefined | null,
+  nowMs: number = Date.now(),
+): WorkflowTimeBucketId {
+  if (!timestampIso) return "older";
+  const ts = Date.parse(timestampIso);
+  if (!Number.isFinite(ts)) return "older";
+  const nowDate = new Date(nowMs);
+  const todayStart = new Date(
+    nowDate.getFullYear(),
+    nowDate.getMonth(),
+    nowDate.getDate(),
+  ).getTime();
+  const yesterdayStart = new Date(
+    nowDate.getFullYear(),
+    nowDate.getMonth(),
+    nowDate.getDate() - 1,
+  ).getTime();
+  const last7DaysStart = new Date(
+    nowDate.getFullYear(),
+    nowDate.getMonth(),
+    nowDate.getDate() - 6,
+  ).getTime();
+
+  if (ts >= todayStart) return "today";
+  if (ts >= yesterdayStart) return "yesterday";
+  if (ts >= last7DaysStart) return "last7days";
+  return "older";
+}
+
+export function groupWorkflowRunsByTime(
+  runs: readonly WorkflowRunState[],
+  nowMs: number = Date.now(),
+): WorkflowTimeGroup[] {
+  const buckets = new Map<WorkflowTimeBucketId, WorkflowRunState[]>();
+  for (const run of runs) {
+    const bucket = classifyWorkflowTimeBucket(effectiveTimestamp(run), nowMs);
+    const list = buckets.get(bucket);
+    if (list) {
+      list.push(run);
+    } else {
+      buckets.set(bucket, [run]);
+    }
+  }
+
+  const groups: WorkflowTimeGroup[] = [];
+  for (const bucket of WORKFLOW_TIME_BUCKET_ORDER) {
+    const bucketRuns = buckets.get(bucket);
+    if (!bucketRuns || bucketRuns.length === 0) continue;
+    const sortedRuns = bucketRuns.slice().sort((a, b) => {
+      const tsDiff = compareTimestampDesc(effectiveTimestamp(a), effectiveTimestamp(b));
+      if (tsDiff !== 0) return tsDiff;
+      return compareWorkflowRuns(a, b);
+    });
+    let needsHumanCount = 0;
+    let runningCount = 0;
+    for (const run of sortedRuns) {
+      if (isWorkflowNeedsHuman(run)) {
+        needsHumanCount += 1;
+      } else if (isWorkflowRunningOrAutoGate(run) || run.status === "pending") {
+        runningCount += 1;
+      }
+    }
+    groups.push({
+      bucket,
+      runs: sortedRuns,
+      needsHumanCount,
+      runningCount,
+    });
+  }
+  return groups;
+}
+
+export function formatWorkflowTimeBucketLabel(
+  bucket: WorkflowTimeBucketId,
+  isZh: boolean,
+): string {
+  switch (bucket) {
+    case "today":
+      return isZh ? "今天" : "Today";
+    case "yesterday":
+      return isZh ? "昨天" : "Yesterday";
+    case "last7days":
+      return isZh ? "近 7 天" : "Last 7 Days";
+    case "older":
+      return isZh ? "更早" : "Older";
+  }
+}
+
+export function describeWorkflowCurrentStageAndRound(
+  run: WorkflowRunState,
+  isZh: boolean = true,
+): string {
+  const maxRounds = run.options?.maxRounds ?? 0;
+  const roundPart =
+    maxRounds > 0
+      ? isZh
+        ? `第 ${run.currentRound}/${maxRounds} 轮`
+        : `Round ${run.currentRound}/${maxRounds}`
+      : isZh
+        ? `第 ${run.currentRound} 轮`
+        : `Round ${run.currentRound}`;
+
+  if (run.status === "awaiting_final_review") {
+    const roundsDone = Math.max(run.currentRound, run.reviews.length);
+    if (roundsDone > 0) {
+      return isZh
+        ? `待提交前总审 · 共 ${roundsDone} 轮`
+        : `Final Review · ${roundsDone} round${roundsDone > 1 ? "s" : ""}`;
+    }
+    return isZh ? "待提交前总审" : "Final Review";
+  }
+
+  if (run.status === "done") {
+    const roundsDone = Math.max(run.currentRound, run.reviews.length);
+    if (roundsDone > 0) {
+      return isZh
+        ? `已完成 · 共 ${roundsDone} 轮`
+        : `Done · ${roundsDone} round${roundsDone > 1 ? "s" : ""}`;
+    }
+    return isZh ? "已完成" : "Done";
+  }
+
+  let stageLabel = "";
+  switch (run.currentStage) {
+    case "research":
+      stageLabel = isZh ? "前期调研" : "Research";
+      break;
+    case "dev": {
+      const skipB = Boolean(run.options?.skipBackend) || run.stages.backend?.status === "skipped";
+      const skipF = Boolean(run.options?.skipFrontend) || run.stages.frontend?.status === "skipped";
+      if (!skipB && !skipF) {
+        stageLabel = isZh ? "后端 / 前端并行" : "Backend / Frontend Parallel";
+      } else if (!skipB) {
+        stageLabel = isZh ? "后端开发" : "Backend Dev";
+      } else if (!skipF) {
+        stageLabel = isZh ? "前端开发" : "Frontend Dev";
+      } else {
+        stageLabel = isZh ? "研发阶段" : "Development";
+      }
+      break;
+    }
+    case "review":
+      stageLabel = isZh ? "独立审阅" : "Independent Review";
+      break;
+    case "repair":
+      stageLabel = isZh ? "定向返修" : "Targeted Repair";
+      break;
+    case "summary":
+      stageLabel = isZh ? "提交前总结" : "Pre-Commit Summary";
+      break;
+    default: {
+      if (run.status === "paused") {
+        stageLabel = isZh ? "已暂停" : "Paused";
+      } else if (run.status === "stopped") {
+        stageLabel = isZh ? "已停止" : "Stopped";
+      } else if (run.status === "failed") {
+        stageLabel = isZh ? "执行失败" : "Failed";
+      } else if (run.status === "waiting_gate") {
+        stageLabel = isZh ? "关口等待" : "Waiting Gate";
+      } else {
+        stageLabel = isZh ? "准备中" : "Pending";
+      }
+      break;
+    }
+  }
+
+  return `${stageLabel} · ${roundPart}`;
+}
+
+export interface WorkflowStageLiveSnapshot {
+  runId: string;
+  stage: WorkflowStageId;
+  subRoomId: string;
+  status: "running" | "waiting_approval";
+  liveText?: string;
+  activeStepTitle?: string;
+  startedAt: number;
+}
+
+export function mergeWorkflowStageLivePatch(
+  prev: WorkflowStageLiveSnapshot | undefined,
+  incoming: WorkflowStageLiveSnapshot,
+): WorkflowStageLiveSnapshot {
+  const isSameExecution =
+    prev !== undefined &&
+    prev.subRoomId === incoming.subRoomId &&
+    prev.startedAt === incoming.startedAt;
+  return {
+    runId: incoming.runId,
+    stage: incoming.stage,
+    subRoomId: incoming.subRoomId,
+    status: incoming.status,
+    liveText:
+      incoming.liveText !== undefined
+        ? incoming.liveText
+        : isSameExecution
+          ? prev.liveText
+          : undefined,
+    activeStepTitle:
+      incoming.activeStepTitle !== undefined
+        ? incoming.activeStepTitle
+        : isSameExecution
+          ? prev.activeStepTitle
+          : undefined,
+    startedAt: incoming.startedAt,
+  };
+}

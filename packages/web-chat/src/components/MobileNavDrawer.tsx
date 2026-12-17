@@ -1,9 +1,10 @@
 import React from "react";
-import { AlarmClock, Gauge, MessageCircle, Settings, Users, Wallet } from "lucide-react";
+import { AlarmClock, Gauge, MessageCircle, Settings, Users, Wallet, Workflow } from "lucide-react";
 import type { HealthInfo } from "../api";
 import { useAppPreferences } from "../preferences";
 import { useQuotaStore } from "../utils/quota-store";
 import { quotaAlertLevel } from "../utils/quota-view";
+import type { WorkflowRailIndicator } from "../utils/workflow-overview-model";
 import type { ScheduleIndicatorState } from "../plugins/scheduler";
 import type { RailSectionId } from "../workspace-state";
 
@@ -16,6 +17,7 @@ interface MobileNavDrawerProps {
   schedulerEnabled: boolean;
   schedulerActive: boolean;
   scheduleIndicator?: ScheduleIndicatorState | null;
+  workflowIndicator?: WorkflowRailIndicator | null;
   hasAppUpdate: boolean;
   health: HealthInfo | null;
   onClose: () => void;
@@ -34,6 +36,7 @@ export function MobileNavDrawer({
   schedulerEnabled,
   schedulerActive,
   scheduleIndicator,
+  workflowIndicator,
   hasAppUpdate,
   health,
   onClose,
@@ -49,6 +52,7 @@ export function MobileNavDrawer({
 
   const isLive = Boolean(health?.llm.mode && health.llm.mode !== "demo");
   const scheduleDotTone = scheduleIndicator?.dotTone ?? null;
+  const workflowDotTone = workflowIndicator?.tone ?? null;
 
   const tabBtnCls = (active: boolean) =>
     `relative flex min-w-0 flex-1 flex-col items-center justify-center gap-0.5 rounded-xl py-1.5 text-[10.5px] font-medium whitespace-nowrap transition ${
@@ -98,6 +102,32 @@ export function MobileNavDrawer({
           >
             <Users className="h-[18px] w-[18px]" />
             <span>{t("rail.contacts")}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              onSelectRail("workflows");
+              onClose();
+            }}
+            aria-label={t("rail.workflows")}
+            className={tabBtnCls(activeRail === "workflows" && !schedulerActive)}
+          >
+            <span className="relative">
+              <Workflow className="h-[18px] w-[18px]" />
+              {workflowDotTone === "needs_human" ? (
+                <span
+                  data-workflow-dot="needs_human"
+                  className="absolute -right-1 -top-0.5 h-2 w-2 rounded-full bg-rose-500 ring-2 ring-white"
+                />
+              ) : workflowDotTone === "running" ? (
+                <span
+                  data-workflow-dot="running"
+                  className="absolute -right-1 -top-0.5 h-2 w-2 rounded-full bg-sky-500 ring-2 ring-white"
+                />
+              ) : null}
+            </span>
+            <span>{t("rail.workflows.short")}</span>
           </button>
 
           {schedulerEnabled && (

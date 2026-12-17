@@ -1,0 +1,561 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type {
+  WorkflowGateState,
+  WorkflowRunState,
+  WorkflowStageRuntimeState,
+} from "@chat-sop/sop-kernel/types";
+import {
+  buildRoomsByIdMap,
+  classifyWorkflowTimeBucket,
+  computeWorkflowOverviewCounts,
+  computeWorkflowRailIndicator,
+  describeWorkflowCurrentStageAndRound,
+  filterWorkflowRuns,
+  groupWorkflowRunsByProject,
+  groupWorkflowRunsByTime,
+  mergeWorkflowStageLivePatch,
+  resolveWorkflowProjectMeta,
+} from "./workflow-overview-model";
+import {
+  loadPersistedWorkspaceState,
+  savePersistedWorkspaceState,
+  type PersistedWorkspaceState,
+} from "../workspace-state";
+
+function makeStage(
+  status: WorkflowStageRuntimeState["status"] = "pending",
+): WorkflowStageRuntimeState {
+  return {
+    status,
+    activeSubRoomId: null,
+    supersededSubRoomIds: [],
+    attempts: [],
+    latestOutputExcerpt: null,
+  };
+}
+
+function makeGate(overrides: Partial<WorkflowGateState> & { gateId: string }): WorkflowGateState {
+  return {
+    round: 1,
+    reason: "Gate opened",
+    humanOnly: true,
+    recommendedChoice: "fix-all",
+    allowedChoices: ["fix-all", "stop"],
+    summary: "Summary",
+    blockingCount: 1,
+    noteCount: 0,
+    openedAt: "2026-12-17T08:00:00.000Z",
+    ...overrides,
+  };
+}
+
+function makeRun(
+  overrides: Partial<WorkflowRunState> & { runId: string; projectRoomId: string },
+): WorkflowRunState {
+  const base: WorkflowRunState = {
+    schemaVersion: 1,
+    runId: overrides.runId,
+    revision: 1,
+    projectRoomId: overrides.projectRoomId,
+    projectSlug: overrides.projectSlug ?? "demo-proj",
+    projectRoot: "/tmp/demo-proj",
+    profileName: "default",
+    task: "Implement feature",
+    options: {
+      skipFrontend: false,
+      skipBackend: false,
+      useWorktree: true,
+      baseRef: "main",
+      maxRounds: 5,
+      gateMode: "bot-auto",
+    },
+    status: "running",
+    currentStage: "dev",
+    currentRound: 1,
+    autoRoundsUsed: 0,
+    worktrees: { backend: null, frontend: null },
+    stages: {
+      research: makeStage("done"),
+      backend: makeStage("running"),
+      frontend: makeStage("running"),
+      review: makeStage("pending"),
+      summary: makeStage("pending"),
+    },
+    reviews: [],
+    activeGate: null,
+    gateDecisions: [],
+    finalReview: {
+      summarySubRoomId: null,
+      summaryExcerpt: null,
+      overlappingFiles: [],
+      finalizedBy: null,
+      finalizedAt: null,
+    },
+    createdAt: "2026-12-17T08:00:00.000Z",
+    updatedAt: "2026-12-17T08:00:00.000Z",
+  };
+  return {
+    ...base,
+    ...overrides,
+    options: {
+      ...base.options,
+      ...(overrides.options ?? {}),
+    },
+    stages: {
+      ...base.stages,
+      ...(overrides.stages ?? {}),
+    },
+  };
+}
+
+test("computeWorkflowRailIndicator prioritizes rose dot (needs_human) over sky dot (running)", () => {
+  const humanGate = makeRun({
+    runId: "wf_1",
+    projectRoomId: "room_a",
+    status: "waiting_gate",
+    activeGate: makeGate({
+      gateId: "gate_1",
+      reason: "P0 found",
+      humanOnly: true,
+      allowedChoices: ["fix-all", "stop"],
+    }),
+  });
+  const finalReview = makeRun({
+    runId: "wf_2",
+    projectRoomId: "room_a",
+    status: "awaiting_final_review",
+  });
+  const running = makeRun({
+    runId: "wf_3",
+    projectRoomId: "room_b",
+    status: "running",
+  });
+  const autoGate = makeRun({
+    runId: "wf_4",
+    projectRoomId: "room_b",
+    status: "waiting_gate",
+    activeGate: makeGate({
+      gateId: "gate_2",
+      reason: "bot auto",
+      humanOnly: false,
+      allowedChoices: ["fix-all"],
+    }),
+  });
+  const paused = makeRun({
+    runId: "wf_5",
+    projectRoomId: "room_c",
+    status: "paused",
+  });
+  const done = makeRun({
+    runId: "wf_6",
+    projectRoomId: "room_c",
+    status: "done",
+  });
+
+  // Both needs_human and running -> needs_human wins
+  const both = computeWorkflowRailIndicator([running, autoGate, humanGate, finalReview, paused, done]);
+  assert.deepEqual(both, { tone: "needs_human", needsHumanCount: 2, runningCount: 2 });
+
+  // Only running / auto-gate -> running (sky dot)
+  const onlyRunning = computeWorkflowRailIndicator([running, autoGate, paused, done]);
+  assert.deepEqual(onlyRunning, { tone: "running", needsHumanCount: 0, runningCount: 2 });
+
+  // Only non-human waiting_gate -> still sky dot
+  const onlyAutoGate = computeWorkflowRailIndicator([autoGate]);
+  assert.deepEqual(onlyAutoGate, { tone: "running", needsHumanCount: 0, runningCount: 1 });
+
+  // Only paused/done/stopped/failed -> null
+  const terminalOnly = computeWorkflowRailIndicator([
+    paused,
+    done,
+    makeRun({ runId: "wf_7", projectRoomId: "room_c", status: "stopped" }),
+    makeRun({ runId: "wf_8", projectRoomId: "room_c", status: "failed" }),
+  ]);
+  assert.deepEqual(terminalOnly, { tone: null, needsHumanCount: 0, runningCount: 0 });
+});
+
+test("groupWorkflowRunsByProject sorts groups and inner runs by priority and handles orphan project rooms", () => {
+  const roomsById = buildRoomsByIdMap([
+    { id: "room_done", name: "Finished Project" },
+    { id: "room_running", name: "Active Project" },
+    { id: "room_human", name: "Needs Human Project" },
+    { id: "room_paused", name: "Paused Project" },
+  ]);
+
+  const runs: WorkflowRunState[] = [
+    makeRun({
+      runId: "wf_done_new",
+      projectRoomId: "room_done",
+      projectSlug: "finished",
+      status: "done",
+      updatedAt: "2026-12-17T12:00:00.000Z",
+    }),
+    makeRun({
+      runId: "wf_paused_1",
+      projectRoomId: "room_paused",
+      projectSlug: "paused-proj",
+      status: "paused",
+      updatedAt: "2026-12-17T11:00:00.000Z",
+    }),
+    makeRun({
+      runId: "wf_running_1",
+      projectRoomId: "room_running",
+      projectSlug: "active-proj",
+      status: "running",
+      updatedAt: "2026-12-17T09:00:00.000Z",
+    }),
+    makeRun({
+      runId: "wf_human_old_done",
+      projectRoomId: "room_human",
+      projectSlug: "human-proj",
+      status: "done",
+      updatedAt: "2026-12-17T13:00:00.000Z",
+    }),
+    makeRun({
+      runId: "wf_human_review",
+      projectRoomId: "room_human",
+      projectSlug: "human-proj",
+      status: "awaiting_final_review",
+      updatedAt: "2026-12-17T07:00:00.000Z",
+    }),
+    makeRun({
+      runId: "wf_human_gate",
+      projectRoomId: "room_human",
+      projectSlug: "human-proj",
+      status: "waiting_gate",
+      activeGate: makeGate({
+        gateId: "g1",
+        reason: "needs review",
+        humanOnly: true,
+        allowedChoices: ["summarize"],
+        openedAt: "2026-12-17T06:00:00.000Z",
+      }),
+      updatedAt: "2026-12-17T06:00:00.000Z",
+    }),
+    makeRun({
+      runId: "wf_orphan_slug",
+      projectRoomId: "room_deleted_1",
+      projectSlug: "legacy-repo",
+      status: "stopped",
+      updatedAt: "2026-12-17T12:30:00.000Z",
+    }),
+    makeRun({
+      runId: "wf_orphan_id",
+      projectRoomId: "room_deleted_2",
+      projectSlug: "",
+      status: "failed",
+      updatedAt: "2026-12-16T10:00:00.000Z",
+    }),
+  ];
+
+  const groups = groupWorkflowRunsByProject(runs, roomsById);
+  assert.deepEqual(
+    groups.map((g) => g.projectRoomId),
+    ["room_human", "room_running", "room_paused", "room_deleted_1", "room_done", "room_deleted_2"],
+  );
+
+  // Inner run ordering in room_human: human waiting_gate (0) -> awaiting_final_review (1) -> done (5)
+  assert.deepEqual(
+    groups[0].runs.map((r) => r.runId),
+    ["wf_human_gate", "wf_human_review", "wf_human_old_done"],
+  );
+  assert.equal(groups[0].needsHumanCount, 2);
+  assert.equal(groups[0].archived, false);
+
+  // Orphan fallback checks
+  const orphanWithSlug = groups.find((g) => g.projectRoomId === "room_deleted_1")!;
+  assert.equal(orphanWithSlug.archived, true);
+  assert.equal(orphanWithSlug.projectName, "legacy-repo");
+
+  const orphanWithId = groups.find((g) => g.projectRoomId === "room_deleted_2")!;
+  assert.equal(orphanWithId.archived, true);
+  assert.equal(orphanWithId.projectName, "room_deleted_2");
+
+  const resolvedDirect = resolveWorkflowProjectMeta(runs[0], roomsById);
+  assert.equal(resolvedDirect.archived, false);
+  assert.equal(resolvedDirect.projectName, "Finished Project");
+});
+
+test("classifyWorkflowTimeBucket and groupWorkflowRunsByTime respect local calendar boundaries and hide empty buckets", () => {
+  // Local time anchor: 2026-12-17 15:00:00 local
+  const now = new Date(2026, 11, 17, 15, 0, 0).getTime();
+  const todayStart = new Date(2026, 11, 17, 0, 0, 0).toISOString();
+  const yesterdayLate = new Date(2026, 11, 16, 23, 59, 59).toISOString();
+  const yesterdayStart = new Date(2026, 11, 16, 0, 0, 0).toISOString();
+  const twoDaysAgo = new Date(2026, 11, 15, 18, 0, 0).toISOString();
+  const sixDaysAgoStart = new Date(2026, 11, 11, 0, 0, 0).toISOString();
+  const sevenDaysAgoLate = new Date(2026, 11, 10, 23, 59, 59).toISOString();
+
+  assert.equal(classifyWorkflowTimeBucket(todayStart, now), "today");
+  assert.equal(classifyWorkflowTimeBucket(yesterdayLate, now), "yesterday");
+  assert.equal(classifyWorkflowTimeBucket(yesterdayStart, now), "yesterday");
+  assert.equal(classifyWorkflowTimeBucket(twoDaysAgo, now), "last7days");
+  assert.equal(classifyWorkflowTimeBucket(sixDaysAgoStart, now), "last7days");
+  assert.equal(classifyWorkflowTimeBucket(sevenDaysAgoLate, now), "older");
+  assert.equal(classifyWorkflowTimeBucket("invalid-date", now), "older");
+  assert.equal(classifyWorkflowTimeBucket(undefined, now), "older");
+
+  // Only today and older present -> yesterday and last7days must be hidden
+  const runs: WorkflowRunState[] = [
+    makeRun({
+      runId: "wf_today_early",
+      projectRoomId: "r1",
+      updatedAt: new Date(2026, 11, 17, 9, 0, 0).toISOString(),
+    }),
+    makeRun({
+      runId: "wf_today_late",
+      projectRoomId: "r1",
+      updatedAt: new Date(2026, 11, 17, 14, 30, 0).toISOString(),
+    }),
+    makeRun({
+      runId: "wf_old",
+      projectRoomId: "r2",
+      updatedAt: sevenDaysAgoLate,
+    }),
+  ];
+
+  const grouped = groupWorkflowRunsByTime(runs, now);
+  assert.deepEqual(
+    grouped.map((g) => g.bucket),
+    ["today", "older"],
+  );
+  assert.deepEqual(
+    grouped[0].runs.map((r) => r.runId),
+    ["wf_today_late", "wf_today_early"],
+  );
+});
+
+test("filterWorkflowRuns matches project name, slug, task, proposalId, runId combined with status filters", () => {
+  const roomsById = buildRoomsByIdMap([
+    { id: "room_tedcub", name: "tedcub · 项目 bot" },
+    { id: "room_strata", name: "Strata · 项目 bot" },
+  ]);
+
+  const runs: WorkflowRunState[] = [
+    makeRun({
+      runId: "wf_20261217_1633_d37d",
+      projectRoomId: "room_tedcub",
+      projectSlug: "tedcub",
+      proposalId: "20261217-1630-tedcub-workflow-overview-rail",
+      task: "左栏新增工作流总览页面",
+      status: "running",
+    }),
+    makeRun({
+      runId: "wf_20261217_0900_aaaa",
+      projectRoomId: "room_strata",
+      projectSlug: "strata-engine",
+      proposalId: "20261217-0900-strata-manual-recovery",
+      task: "Manual recovery console patch",
+      status: "paused",
+    }),
+    makeRun({
+      runId: "wf_20261216_1100_bbbb",
+      projectRoomId: "room_strata",
+      projectSlug: "strata-engine",
+      task: "Fix flaky unit test",
+      status: "failed",
+    }),
+  ];
+
+  const counts = computeWorkflowOverviewCounts(runs);
+  assert.deepEqual(counts, {
+    all: 3,
+    needsHuman: 0,
+    running: 1,
+    paused: 1,
+    done: 0,
+    ended: 1,
+  });
+
+  // Search by proposalId
+  assert.deepEqual(
+    filterWorkflowRuns(runs, { statusFilter: "all", query: "workflow-overview-rail", roomsById }).map(
+      (r) => r.runId,
+    ),
+    ["wf_20261217_1633_d37d"],
+  );
+
+  // Search by room display name + status filter
+  assert.deepEqual(
+    filterWorkflowRuns(runs, { statusFilter: "paused", query: "Strata", roomsById }).map(
+      (r) => r.runId,
+    ),
+    ["wf_20261217_0900_aaaa"],
+  );
+
+  // Search by runId substring (case-insensitive)
+  assert.deepEqual(
+    filterWorkflowRuns(runs, { statusFilter: "ended", query: "BBBB", roomsById }).map(
+      (r) => r.runId,
+    ),
+    ["wf_20261216_1100_bbbb"],
+  );
+
+  // Search by task keyword with mismatched status returns empty
+  assert.deepEqual(
+    filterWorkflowRuns(runs, { statusFilter: "done", query: "工作流总览", roomsById }),
+    [],
+  );
+});
+
+test("describeWorkflowCurrentStageAndRound formats parallel dev, single-side dev, review and final review clearly", () => {
+  const parallelDev = makeRun({
+    runId: "wf_p",
+    projectRoomId: "r1",
+    status: "running",
+    currentStage: "dev",
+    currentRound: 1,
+    options: { maxRounds: 5, skipBackend: false, skipFrontend: false } as WorkflowRunState["options"],
+  });
+  assert.equal(describeWorkflowCurrentStageAndRound(parallelDev, true), "后端 / 前端并行 · 第 1/5 轮");
+
+  const frontendOnly = makeRun({
+    runId: "wf_f",
+    projectRoomId: "r1",
+    status: "running",
+    currentStage: "dev",
+    currentRound: 2,
+    options: { maxRounds: 5, skipBackend: true, skipFrontend: false } as WorkflowRunState["options"],
+  });
+  assert.equal(describeWorkflowCurrentStageAndRound(frontendOnly, true), "前端开发 · 第 2/5 轮");
+
+  const reviewing = makeRun({
+    runId: "wf_rev",
+    projectRoomId: "r1",
+    status: "running",
+    currentStage: "review",
+    currentRound: 2,
+    options: { maxRounds: 5 } as WorkflowRunState["options"],
+  });
+  assert.equal(describeWorkflowCurrentStageAndRound(reviewing, true), "独立审阅 · 第 2/5 轮");
+
+  const awaitingFinal = makeRun({
+    runId: "wf_fin",
+    projectRoomId: "r1",
+    status: "awaiting_final_review",
+    currentStage: "summary",
+    currentRound: 2,
+  });
+  assert.equal(describeWorkflowCurrentStageAndRound(awaitingFinal, true), "待提交前总审 · 共 2 轮");
+});
+
+test("workspace-state persists and restores rail='workflows'", () => {
+  const sessionMap = new Map<string, string>();
+  const localMap = new Map<string, string>();
+  const prevWindow = (globalThis as Record<string, unknown>).window;
+  (globalThis as Record<string, unknown>).window = {
+    sessionStorage: {
+      getItem: (k: string) => sessionMap.get(k) ?? null,
+      setItem: (k: string, v: string) => sessionMap.set(k, v),
+      removeItem: (k: string) => sessionMap.delete(k),
+    },
+    localStorage: {
+      getItem: (k: string) => localMap.get(k) ?? null,
+      setItem: (k: string, v: string) => localMap.set(k, v),
+      removeItem: (k: string) => localMap.delete(k),
+    },
+  };
+  try {
+    const sampleState: PersistedWorkspaceState = {
+      version: 1,
+      rail: "workflows",
+      selectedContact: null,
+      stage: { kind: "room", roomId: "room_cea7ee62" },
+      settings: {
+        open: false,
+        tab: "general",
+        subTabs: { dashboard: "overview", sop: "hub", plugins: "ui", archive: "trash" },
+      },
+      overlays: {
+        infoSheet: false,
+        summaryBaton: false,
+        historySearch: false,
+        profilePersonaId: null,
+      },
+      rightPane: {
+        open: false,
+        expanded: false,
+        tabs: [],
+        activeTabId: null,
+      },
+    };
+    savePersistedWorkspaceState(sampleState);
+    const loaded = loadPersistedWorkspaceState();
+    assert.ok(loaded);
+    assert.equal(loaded.rail, "workflows");
+  } finally {
+    if (prevWindow === undefined) {
+      delete (globalThis as Record<string, unknown>).window;
+    } else {
+      (globalThis as Record<string, unknown>).window = prevWindow;
+    }
+  }
+});
+
+test("mergeWorkflowStageLivePatch preserves activeStepTitle and liveText across partial deltas in the same execution", () => {
+  const startedAt = 1_700_000_000_000;
+  const first = mergeWorkflowStageLivePatch(undefined, {
+    runId: "wf_live_1",
+    stage: "review",
+    subRoomId: "sub_r1",
+    status: "running",
+    activeStepTitle: "独立审阅执行中（codex/gpt-5）",
+    startedAt,
+  });
+  assert.equal(first.activeStepTitle, "独立审阅执行中（codex/gpt-5）");
+  assert.equal(first.liveText, undefined);
+
+  // Subsequent streaming text delta omits activeStepTitle -> must preserve previous title
+  const second = mergeWorkflowStageLivePatch(first, {
+    runId: "wf_live_1",
+    stage: "review",
+    subRoomId: "sub_r1",
+    status: "running",
+    liveText: "正在核对契约与边界条件...",
+    activeStepTitle: undefined,
+    startedAt,
+  });
+  assert.equal(second.activeStepTitle, "独立审阅执行中（codex/gpt-5）");
+  assert.equal(second.liveText, "正在核对契约与边界条件...");
+
+  // Subsequent step update omits liveText -> preserves liveText and updates activeStepTitle
+  const third = mergeWorkflowStageLivePatch(second, {
+    runId: "wf_live_1",
+    stage: "review",
+    subRoomId: "sub_r1",
+    status: "waiting_approval",
+    activeStepTitle: "运行前端测试",
+    liveText: undefined,
+    startedAt,
+  });
+  assert.equal(third.activeStepTitle, "运行前端测试");
+  assert.equal(third.liveText, "正在核对契约与边界条件...");
+  assert.equal(third.status, "waiting_approval");
+
+  // New attempt (different startedAt) clears stale title/text
+  const nextAttempt = mergeWorkflowStageLivePatch(third, {
+    runId: "wf_live_1",
+    stage: "review",
+    subRoomId: "sub_r1",
+    status: "running",
+    liveText: "新一轮输出",
+    activeStepTitle: undefined,
+    startedAt: startedAt + 5_000,
+  });
+  assert.equal(nextAttempt.activeStepTitle, undefined);
+  assert.equal(nextAttempt.liveText, "新一轮输出");
+
+  // Replacement subRoom clears stale title/text even if startedAt matches
+  const nextSubRoom = mergeWorkflowStageLivePatch(third, {
+    runId: "wf_live_1",
+    stage: "review",
+    subRoomId: "sub_r2",
+    status: "running",
+    activeStepTitle: undefined,
+    liveText: undefined,
+    startedAt,
+  });
+  assert.equal(nextSubRoom.activeStepTitle, undefined);
+  assert.equal(nextSubRoom.liveText, undefined);
+});
