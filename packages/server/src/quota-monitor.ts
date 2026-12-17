@@ -11,7 +11,7 @@ type QuotaError = "timeout" | "unavailable" | "invalid_response" | "provider_err
 const SOURCES = ["magpie", "agy"] as const;
 const TTL_MS = 5 * 60_000;
 const TTL_CHECK_MS = 15_000;
-const DEBOUNCE_MS = 20_000;
+const DEBOUNCE_MS = 6_000;
 const exec = promisify(execFile);
 
 interface QuotaWindow {
@@ -28,13 +28,52 @@ interface QuotaWindow {
   stale?: boolean;
 }
 
+export interface QuotaResetCard {
+  until?: string;
+}
+
+export interface QuotaResets {
+  count: number;
+  until?: string;
+  cards: QuotaResetCard[];
+}
+
+export interface QuotaResetResult {
+  ok: true;
+  message: string;
+  snapshot: ReturnType<QuotaMonitor["snapshot"]>;
+}
+
+export type QuotaResetErrorCode =
+  | "invalid_target"
+  | "invalid_card_index"
+  | "reset_in_progress"
+  | "not_found"
+  | "no_reset_cards"
+  | "timeout"
+  | "unavailable"
+  | "reset_failed";
+
+export class QuotaResetError extends Error {
+  constructor(
+    public readonly code: QuotaResetErrorCode,
+    public readonly status: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = "QuotaResetError";
+  }
+}
+
 interface QuotaEntry {
   id: string;
   source: QuotaSource;
   kind: "subscription" | "balance" | "plan";
   plan?: string;
   account?: string;
+  pin?: string;
   windows: QuotaWindow[];
+  resets?: QuotaResets;
   balance?: string | number;
   asOf?: string;
   readError: QuotaError | null;
@@ -101,12 +140,33 @@ function windowFrom(raw: unknown): QuotaWindow | undefined {
   };
 }
 
+function pinValue(value: unknown): string | undefined {
+  return typeof value === "string" && /^[a-z0-9][a-z0-9_-]{0,48}(?:\/[a-z0-9_-]{1,64})?$/i.test(value)
+    ? value : undefined;
+}
+
+function resetsFrom(raw: unknown): QuotaResets | undefined {
+  const row = record(raw);
+  const rawCards = Array.isArray(row.each) ? row.each : Array.isArray(row.cards) ? row.cards : [];
+  const cards: QuotaResetCard[] = rawCards.flatMap((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return [];
+    const card = record(item);
+    const until = date(card.until ?? card.expiresAt ?? card.expires_at);
+    return until ? [{ until }] : [{}];
+  });
+  const rawCount = finite(row.count);
+  const count = rawCount !== undefined ? Math.floor(rawCount) : cards.length;
+  if (count <= 0) return undefined;
+  const until = date(row.until ?? row.expiresAt ?? row.expires_at) ?? cards.find((c) => c.until)?.until;
+  return { count, ...(until ? { until } : {}), cards };
+}
+
 function hasWindowMetrics(window: QuotaWindow): boolean {
   return window.remainingPercent !== undefined || window.amount !== undefined || window.disabled === true;
 }
 
 function hasQuotaPayload(entry: QuotaEntry): boolean {
-  return entry.balance !== undefined || entry.windows.some(hasWindowMetrics);
+  return entry.balance !== undefined || entry.windows.some(hasWindowMetrics) || Boolean(entry.resets && entry.resets.count > 0);
 }
 
 function staleEntry(entry: QuotaEntry, readError: QuotaError): QuotaEntry {
@@ -145,7 +205,9 @@ function entryFrom(raw: unknown, source: QuotaSource): QuotaEntry | undefined {
   return {
     id, source, kind, plan: label(row.plan),
     account: typeof (row.account ?? row.user) === "string" && (row.account ?? row.user) ? "••••" : undefined,
+    pin: pinValue(row.pin),
     windows: Array.isArray(row.windows) ? row.windows.flatMap((w) => windowFrom(w) ?? []) : [],
+    resets: resetsFrom(row.resets),
     balance, asOf: date(row.asOf ?? row.readAt ?? row.lastServedAt), readError, stale: Boolean(readError || row.stale),
   };
 }
@@ -155,7 +217,7 @@ export function parseMagpieQuotas(stdout: string): QuotaEntry[] {
   const entries = raw.flatMap((value) => {
     const entry = entryFrom(value, "magpie");
     if (!entry) return [];
-    if (entry.readError || entry.windows.length > 0 || entry.balance !== undefined) return entry;
+    if (entry.readError || entry.windows.length > 0 || entry.balance !== undefined || (entry.resets && entry.resets.count > 0)) return entry;
     const row = record(value);
     // OpenCode Zen Free is a known subscription without quota windows.
     const knownFreeSubscription = entry.id === "opencode-zen-free" && entry.kind === "subscription";
@@ -164,6 +226,64 @@ export function parseMagpieQuotas(stdout: string): QuotaEntry[] {
   });
   if (raw.length && !entries.length) throw new SyntaxError("Unexpected Magpie quota schema");
   return entries;
+}
+
+interface MagpieResetTarget {
+  provider: string;
+  account?: string;
+}
+
+function extractMagpieResetTargets(stdout: string): Map<string, MagpieResetTarget> {
+  const targets = new Map<string, MagpieResetTarget>();
+  let raw: unknown;
+  try {
+    raw = decodeLines(stdout, "[");
+  } catch {
+    return targets;
+  }
+  if (!Array.isArray(raw)) return targets;
+  const providerCounts = new Map<string, number>();
+  const parsedRows: Array<{ provider: string; pin?: string; account?: string }> = [];
+  for (const value of raw) {
+    const row = record(value);
+    const provider = label(row.id ?? row.provider ?? row.providerId);
+    if (!provider || !/^[a-z0-9][a-z0-9_-]{0,48}$/.test(provider)) continue;
+    const pin = pinValue(row.pin);
+    const rawUser = typeof (row.user ?? row.account) === "string" ? String(row.user ?? row.account).trim() : "";
+    // Exclude placeholder strings like "Signed in" or masked accounts, and reject newlines/control chars.
+    const account = rawUser && rawUser !== "Signed in" && !/^[•*]+$/.test(rawUser) && !/[\r\n\0]/.test(rawUser) && rawUser.length <= 128
+      ? rawUser : undefined;
+    providerCounts.set(provider, (providerCounts.get(provider) ?? 0) + 1);
+    parsedRows.push({ provider, pin, account });
+  }
+  for (const item of parsedRows) {
+    const target: MagpieResetTarget = { provider: item.provider, ...(item.account ? { account: item.account } : {}) };
+    if (item.pin) targets.set(item.pin, target);
+    if ((providerCounts.get(item.provider) ?? 0) === 1) {
+      targets.set(item.provider, target);
+    }
+  }
+  return targets;
+}
+
+function sanitizeResetOutput(raw: string): string {
+  const cleaned = raw
+    .replace(/\x1b\[[0-9;]*[A-Za-z]/g, "")
+    .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, "••••")
+    .trim();
+  const lines = cleaned.split(/\r?\n/).map((line) => line.trim()).filter((line) => line && !/^\d{4}\/\d{2}\/\d{2}\s+\d{2}:\d{2}:\d{2}\s+plugin:/i.test(line));
+  const summary = lines.slice(-3).join(" ").trim();
+  return summary.length > 240 ? `${summary.slice(0, 240)}…` : summary;
+}
+
+async function execMagpieReset(args: string[], signal: AbortSignal): Promise<string> {
+  const { stdout, stderr } = await exec("magpie", args, {
+    timeout: 30_000,
+    signal,
+    maxBuffer: 1024 * 1024,
+    windowsHide: true,
+  });
+  return [stdout, stderr].filter(Boolean).join("\n");
 }
 
 export function parseAgyQuotas(stdout: string): QuotaEntry[] {
@@ -199,13 +319,19 @@ export class QuotaMonitor {
     agy: { asOf: null, stale: true, readError: null },
   };
   private pending = new Map<QuotaSource, Promise<void>>();
+  private resetTargets = new Map<string, MagpieResetTarget>();
+  private resetPending = new Map<string, Promise<QuotaResetResult>>();
   private lastAttempt: Partial<Record<QuotaSource, number>> = {};
   private debounce = new Map<QuotaSource, NodeJS.Timeout>();
   private controller = new AbortController();
   private timer?: NodeJS.Timeout;
   private write = Promise.resolve();
 
-  constructor(private file: string, private collect = readQuota) {
+  constructor(
+    private file: string,
+    private collect = readQuota,
+    private runReset = execMagpieReset,
+  ) {
     try {
       const raw = JSON.parse(readFileSync(file, "utf8"));
       this.entries = Array.isArray(raw.entries) ? raw.entries.flatMap((value: unknown) => {
@@ -277,6 +403,85 @@ export class QuotaMonitor {
     return this.snapshot();
   }
 
+  async useResetCard(options: { targetKey: string; cardIndex?: number }): Promise<QuotaResetResult> {
+    const targetKey = pinValue(options.targetKey);
+    if (!targetKey) {
+      throw new QuotaResetError("invalid_target", 400, "Invalid reset target");
+    }
+    const cardIndex = options.cardIndex;
+    if (cardIndex !== undefined && (!Number.isInteger(cardIndex) || cardIndex < 1 || cardIndex > 99)) {
+      throw new QuotaResetError("invalid_card_index", 400, "Invalid reset card index");
+    }
+    if (this.resetPending.has(targetKey)) {
+      throw new QuotaResetError("reset_in_progress", 409, "Reset card redemption is already in progress");
+    }
+
+    const task = (async (): Promise<QuotaResetResult> => {
+      const findEntry = () =>
+        this.entries.find((entry) => entry.source === "magpie" && (entry.pin === targetKey || entry.id === targetKey));
+
+      let entry = findEntry();
+      let target = this.resetTargets.get(targetKey) ?? (entry?.pin ? this.resetTargets.get(entry.pin) : undefined) ?? (entry ? this.resetTargets.get(entry.id) : undefined);
+
+      // On cold boot from disk snapshot, refresh Magpie once so we have the real account target and live card count.
+      if (!entry || !target) {
+        await this.refresh("magpie");
+        entry = findEntry();
+        target = this.resetTargets.get(targetKey) ?? (entry?.pin ? this.resetTargets.get(entry.pin) : undefined) ?? (entry ? this.resetTargets.get(entry.id) : undefined);
+      }
+
+      if (!entry || !target) {
+        throw new QuotaResetError("not_found", 404, "Subscription reset target not found");
+      }
+      if (!entry.resets || entry.resets.count <= 0) {
+        throw new QuotaResetError("no_reset_cards", 400, "No reset cards available for this subscription");
+      }
+      if (cardIndex !== undefined && cardIndex > entry.resets.count) {
+        throw new QuotaResetError("invalid_card_index", 400, "Requested reset card index exceeds available cards");
+      }
+
+      const targetArg = target.account ? `${target.provider}/${target.account}` : target.provider;
+      const args = ["quota", "reset", targetArg];
+      if (cardIndex !== undefined && (cardIndex > 1 || target.provider === "codex")) {
+        args.push("--card", String(cardIndex));
+      }
+      args.push("--yes");
+
+      let output = "";
+      try {
+        output = await this.runReset(args, this.controller.signal);
+      } catch (error) {
+        const errRecord = record(error);
+        if (errRecord.killed === true) {
+          throw new QuotaResetError("timeout", 504, "Reset card request timed out");
+        }
+        if (errRecord.code === "ENOENT") {
+          throw new QuotaResetError("unavailable", 503, "Magpie CLI is unavailable");
+        }
+        const detail = sanitizeResetOutput(
+          [typeof errRecord.stderr === "string" ? errRecord.stderr : "", typeof errRecord.stdout === "string" ? errRecord.stdout : "", error instanceof Error ? error.message : ""]
+            .filter(Boolean)
+            .join("\n"),
+        );
+        throw new QuotaResetError("reset_failed", 502, detail || "Failed to redeem reset card");
+      }
+
+      await this.refresh("magpie").catch(() => {});
+      return {
+        ok: true,
+        message: sanitizeResetOutput(output) || "Reset card redeemed",
+        snapshot: this.snapshot(),
+      };
+    })();
+
+    this.resetPending.set(targetKey, task);
+    try {
+      return await task;
+    } finally {
+      this.resetPending.delete(targetKey);
+    }
+  }
+
   private async refreshSource(source: QuotaSource) {
     const old = this.entries.filter((entry) => entry.source === source);
     let entries: QuotaEntry[];
@@ -284,6 +489,9 @@ export class QuotaMonitor {
       const stdout = await this.collect(source, this.controller.signal);
       const parsed = source === "agy" ? parseAgyQuotas(stdout) : parseMagpieQuotas(stdout);
       if (this.controller.signal.aborted) return;
+      if (source === "magpie") {
+        this.resetTargets = extractMagpieResetTargets(stdout);
+      }
       const now = new Date().toISOString();
       if (parsed.length === 0 && old.length > 0) {
         this.sources[source] = { ...this.sources[source], readError: "invalid_response", stale: true };

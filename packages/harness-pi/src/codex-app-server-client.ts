@@ -66,6 +66,55 @@ export function mapAuthPresetToCodexAppServer(authPreset?: "readonly" | "workspa
   return { sandbox: "workspace-write", approvalPolicy: "on-request" };
 }
 
+const CODEX_READONLY_MCP_TOOL_ALLOWLIST = new Set([
+  "tedcub_workflow_submit_review",
+]);
+
+function extractCodexMcpElicitationToolName(params: Record<string, unknown>): string {
+  const meta =
+    params._meta && typeof params._meta === "object" && !Array.isArray(params._meta)
+      ? (params._meta as Record<string, unknown>)
+      : null;
+  for (const candidate of [
+    params.toolName,
+    params.tool,
+    meta?.toolName,
+    meta?.tool,
+    meta?.tool_name,
+  ]) {
+    if (typeof candidate === "string" && candidate.trim()) {
+      return candidate.trim();
+    }
+  }
+  const message = typeof params.message === "string" ? params.message : "";
+  for (const allowed of CODEX_READONLY_MCP_TOOL_ALLOWLIST) {
+    if (message.includes(allowed)) return allowed;
+  }
+  return "";
+}
+
+/**
+ * Resolves Codex app-server bidirectional requests other than commandExecution/fileChange.
+ * Allows read-only review submission via Tedcub's MCP bridge while declining unknown requests.
+ */
+export function resolveCodexNonExecServerRequest(
+  method: string,
+  params: Record<string, unknown>,
+): Record<string, unknown> {
+  if (method === "mcpServer/elicitation/request") {
+    const serverName = typeof params.serverName === "string" ? params.serverName.trim().toLowerCase() : "";
+    const toolName = extractCodexMcpElicitationToolName(params);
+    if (
+      (serverName === "tedcub-memory" || serverName === "tedcub_memory" || serverName.includes("tedcub")) &&
+      CODEX_READONLY_MCP_TOOL_ALLOWLIST.has(toolName)
+    ) {
+      return { action: "accept", content: {} };
+    }
+    return { action: "decline" };
+  }
+  return { decision: "decline" };
+}
+
 export function buildCodexMcpConfigMap(
   servers?: AcpMcpServerConfig[],
 ): Record<string, unknown> | undefined {
@@ -704,7 +753,7 @@ export async function runCodexAppServerTurn(input: {
           method !== "item/commandExecution/requestApproval" &&
           method !== "item/fileChange/requestApproval"
         ) {
-          return { decision: "decline" };
+          return resolveCodexNonExecServerRequest(method, params);
         }
         const toolName = method === "item/commandExecution/requestApproval" ? "run_command" : "file_change";
         const command = typeof params.command === "string" ? params.command : undefined;

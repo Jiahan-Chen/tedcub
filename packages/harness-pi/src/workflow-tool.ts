@@ -20,6 +20,7 @@ export interface WorkflowStartToolRequest {
   baseRef?: string;
   maxRounds?: number;
   gateMode?: "bot-auto" | "human";
+  notificationMode?: "quiet" | "verbose";
   maxBotAutoGateRounds?: number;
   maxBotAutoHandoffRetries?: number;
   maxBotAutoLongTaskContinues?: number;
@@ -130,6 +131,11 @@ export const TEDCUB_WORKFLOW_TOOL: McpToolDefinition = {
         enum: ["bot-auto", "human"],
         description: "关口模式：bot-auto（默认，常规关口项目 bot 可答）或 human（仅主人拍板）",
       },
+      notificationMode: {
+        type: "string",
+        enum: ["quiet", "verbose"],
+        description: "母房通知模式：quiet（默认，常规阶段进度仅更新右侧工作流面板，仅关口/异常/最终总审通知母房）或 verbose（全量阶段进度通知母房）",
+      },
       maxBotAutoGateRounds: { type: "number", description: "项目 bot 自主续修额度（默认 3）" },
       skillMode: {
         type: "string",
@@ -168,6 +174,12 @@ export const TEDCUB_WORKFLOW_SUBMIT_REVIEW_TOOL: McpToolDefinition = {
   name: "tedcub_workflow_submit_review",
   description:
     "工作流审阅阶段专用提交工具：提交结构化代码审阅结论（WorkflowReviewOutput）。在完成对前后端 worktree diff、测试与接口契约的独立审阅后必须调用此工具提交结构化 findings。",
+  annotations: {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
   inputSchema: {
     type: "object",
     properties: {
@@ -322,6 +334,10 @@ export async function executeWorkflowTool(
       maxRounds: typeof args.maxRounds === "number" ? args.maxRounds : undefined,
       gateMode:
         args.gateMode === "human" || args.gateMode === "bot-auto" ? args.gateMode : undefined,
+      notificationMode:
+        args.notificationMode === "quiet" || args.notificationMode === "verbose"
+          ? args.notificationMode
+          : undefined,
       maxBotAutoGateRounds:
         typeof args.maxBotAutoGateRounds === "number" ? args.maxBotAutoGateRounds : undefined,
       skillMode:

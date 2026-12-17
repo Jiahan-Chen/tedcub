@@ -2191,6 +2191,13 @@ export const api = {
   /** Trigger a read-only quota refresh; the server coalesces concurrent calls (single-flight). */
   refreshQuotas: () => jsonFetch<unknown>("/api/quotas/refresh", { method: "POST", body: "{}" }),
 
+  /** Redeem one subscription reset card via Magpie and return the updated quota snapshot. */
+  useQuotaResetCard: (payload: { targetKey: string; cardIndex?: number }) =>
+    jsonFetch<{ ok: boolean; message?: string; snapshot?: unknown }>("/api/quotas/reset", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
   updateProviderModule: (
     id: LlmProviderMode,
     payload: {

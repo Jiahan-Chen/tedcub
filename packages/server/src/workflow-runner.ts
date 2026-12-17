@@ -155,6 +155,7 @@ export interface StartWorkflowRunInput {
   baseRef?: string;
   maxRounds?: number;
   gateMode?: "bot-auto" | "human";
+  notificationMode?: "quiet" | "verbose";
   autoResumeAfterRestart?: boolean;
   maxBotAutoGateRounds?: number;
   maxBotAutoHandoffRetries?: number;
@@ -462,7 +463,22 @@ export class WorkflowRunner {
     }
   }
 
+  private static readonly ROUTINE_PROGRESS_EVENT_TAGS = new Set([
+    "research_done",
+    "dev_done",
+    "auto_repair_started",
+    "auto_resume_scheduled",
+    "gate_switch_model",
+  ]);
+
   private postMotherRoomNotice(run: WorkflowRunState, content: string, eventTag: string): void {
+    const notificationMode = run.options.notificationMode ?? "quiet";
+    if (
+      notificationMode === "quiet" &&
+      WorkflowRunner.ROUTINE_PROGRESS_EVENT_TAGS.has(eventTag)
+    ) {
+      return;
+    }
     const motherRoom = this.deps.kernel.getRoom(run.projectRoomId);
     if (!motherRoom) return;
     try {
@@ -616,6 +632,7 @@ export class WorkflowRunner {
         baseRef,
         maxRounds,
         gateMode: input.gateMode === "human" ? "human" : "bot-auto",
+        notificationMode: input.notificationMode === "verbose" ? "verbose" : "quiet",
         ...(input.autoResumeAfterRestart !== undefined
           ? { autoResumeAfterRestart: input.autoResumeAfterRestart }
           : {}),

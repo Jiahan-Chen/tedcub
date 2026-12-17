@@ -5,7 +5,7 @@ import { parseQuotaSnapshot, type QuotaSnapshotView } from "./quota-view";
 /**
  * Shared quota snapshot store so the composer pill, the rail badge and the overview stage
  * read one cached snapshot instead of each polling the server.
- * - GET /api/quotas is cheap (memory/disk snapshot); polled every 60s while anything is mounted.
+ * - GET /api/quotas is cheap (memory/disk snapshot); polled every 15s while anything is mounted.
  * - POST /api/quotas/refresh is guarded client-side (one in flight) on top of the server single-flight.
  */
 
@@ -19,8 +19,8 @@ export interface QuotaStoreState {
   unavailable: boolean;
 }
 
-const POLL_MS = 60_000;
-const AFTER_TURN_DELAY_MS = 35_000;
+const POLL_MS = 15_000;
+const AFTER_TURN_DELAY_MS = 10_000;
 
 let state: QuotaStoreState = {
   snapshot: null,
@@ -88,7 +88,23 @@ export function refreshQuotas(): Promise<void> {
   return refreshInflight;
 }
 
-/** Server refreshes 15-30s after a turn ends; re-read the snapshot once that has landed. */
+export async function useQuotaResetCard(
+  targetKey: string,
+  cardIndex?: number,
+): Promise<{ ok: boolean; message: string }> {
+  const res = await api.useQuotaResetCard({
+    targetKey,
+    ...(cardIndex !== undefined ? { cardIndex } : {}),
+  });
+  if (res.snapshot) {
+    setState({ snapshot: parseQuotaSnapshot(res.snapshot), error: null, unavailable: false });
+  } else {
+    void loadQuotas();
+  }
+  return { ok: res.ok !== false, message: res.message || "" };
+}
+
+/** Server refreshes ~6s after a turn ends; re-read the snapshot once that has landed. */
 export function notifyQuotaTurnFinished() {
   if (afterTurnTimer) clearTimeout(afterTurnTimer);
   afterTurnTimer = setTimeout(() => {

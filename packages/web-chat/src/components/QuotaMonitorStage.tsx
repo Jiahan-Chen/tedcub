@@ -1,8 +1,8 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { AlertTriangle, CreditCard, Loader2, Menu, RefreshCw, Timer, Wallet } from "lucide-react";
+import { AlertTriangle, CheckCircle2, CreditCard, Loader2, Menu, RefreshCw, RotateCcw, Timer, Wallet } from "lucide-react";
 import { useAppPreferences } from "../preferences";
 import { handleFramelessTopbarMouseDown } from "../shell-bridge";
-import { loadQuotas, refreshQuotas, useQuotaStore } from "../utils/quota-store";
+import { loadQuotas, refreshQuotas, useQuotaResetCard, useQuotaStore } from "../utils/quota-store";
 import {
   QUOTA_PACE_TEXT,
   QUOTA_TONE_BAR,
@@ -14,6 +14,7 @@ import {
   formatQuotaReadError,
   formatQuotaUsed,
   formatRelativeAgo,
+  formatResetCardExpiry,
   formatResetCountdown,
   groupQuotaOverview,
   isQuotaPlaceholder,
@@ -21,6 +22,7 @@ import {
   quotaTone,
   quotaEmptyState,
   type QuotaItemView,
+  type QuotaResetsView,
   type QuotaSourceView,
 } from "../utils/quota-view";
 
@@ -200,6 +202,150 @@ function BalanceCard({ item, now, isZh }: { item: QuotaItemView; now: number; is
   );
 }
 
+function ResetCardBanner({
+  groupLabel,
+  resets,
+  now,
+  isZh,
+  onRedeemed,
+}: {
+  groupLabel: string;
+  resets: QuotaResetsView;
+  now: number;
+  isZh: boolean;
+  onRedeemed: (notice: { kind: "success" | "error"; text: string }) => void;
+}) {
+  const [confirming, setConfirming] = useState(false);
+  const [selectedCard, setSelectedCard] = useState(1);
+  const [submitting, setSubmitting] = useState(false);
+
+  const cardCount = resets.count;
+  const effectiveIndex = Math.min(Math.max(1, selectedCard), cardCount);
+  const selectedUntil = resets.cards[effectiveIndex - 1]?.until ?? resets.until;
+  const expiryText = formatResetCardExpiry(resets.until, now, isZh);
+
+  const handleConfirm = async () => {
+    if (submitting) return;
+    setSubmitting(true);
+    try {
+      const result = await useQuotaResetCard(resets.targetKey, resets.cards.length > 1 ? effectiveIndex : 1);
+      setConfirming(false);
+      onRedeemed({
+        kind: "success",
+        text: isZh
+          ? `${groupLabel} 已使用 1 张重置卡，额度正在刷新。`
+          : `${groupLabel}: redeemed 1 reset card. Quotas refreshed.${result.message ? ` (${result.message})` : ""}`,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      onRedeemed({
+        kind: "error",
+        text: isZh
+          ? `${groupLabel} 使用重置卡失败：${message}`
+          : `${groupLabel}: failed to use reset card: ${message}`,
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="mt-2 rounded-xl border border-amber-200/80 bg-amber-50/55 px-3.5 py-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2 text-[11.5px]">
+          <span className="inline-flex items-center gap-1.5 font-medium text-amber-900">
+            <RotateCcw className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+            {isZh ? `可用重置卡 ×${cardCount}` : `Reset cards ×${cardCount}`}
+          </span>
+          <span className="rounded-md bg-white/80 px-1.5 py-0.5 text-[10.5px] text-amber-800">
+            {isZh ? `最快 ${expiryText}` : `Soonest: ${expiryText}`}
+          </span>
+        </div>
+        {!confirming && (
+          <button
+            type="button"
+            onClick={() => {
+              setSelectedCard(1);
+              setConfirming(true);
+            }}
+            disabled={submitting}
+            className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-amber-300 bg-white px-2.5 text-[11px] font-medium text-amber-900 transition hover:bg-amber-100/70 disabled:opacity-50"
+          >
+            <RotateCcw className="h-3 w-3" />
+            {isZh ? "使用重置卡" : "Use reset card"}
+          </button>
+        )}
+      </div>
+
+      {confirming && (
+        <div className="mt-2.5 flex flex-col gap-2 border-t border-amber-200/70 pt-2.5 text-[11px] text-amber-950">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span>
+              {isZh
+                ? "确认消耗 1 张重置卡？将立即重置当前限额窗口，此操作不可撤销。"
+                : "Spend 1 reset card now? This immediately resets the current limit windows and cannot be undone."}
+            </span>
+          </div>
+          {resets.cards.length > 1 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[10.5px] text-amber-800">{isZh ? "选择卡片：" : "Select card:"}</span>
+              {resets.cards.map((card, idx) => {
+                const cardNo = idx + 1;
+                const active = effectiveIndex === cardNo;
+                return (
+                  <button
+                    key={`${resets.targetKey}-card-${cardNo}`}
+                    type="button"
+                    onClick={() => setSelectedCard(cardNo)}
+                    disabled={submitting}
+                    className={`rounded-md border px-2 py-0.5 text-[10.5px] transition ${
+                      active
+                        ? "border-amber-500 bg-amber-600 font-medium text-white"
+                        : "border-amber-200 bg-white text-amber-900 hover:bg-amber-100/60"
+                    }`}
+                  >
+                    {isZh
+                      ? `#${cardNo} · ${formatResetCardExpiry(card.until, now, true)}`
+                      : `#${cardNo} · ${formatResetCardExpiry(card.until, now, false)}`}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[10.5px] text-amber-800">
+              {isZh
+                ? `即将消耗第 ${effectiveIndex} 张（${formatResetCardExpiry(selectedUntil, now, true)}）`
+                : `Using card #${effectiveIndex} (${formatResetCardExpiry(selectedUntil, now, false)})`}
+            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setConfirming(false)}
+                disabled={submitting}
+                className="inline-flex h-7 items-center rounded-lg border border-slate-200 bg-white px-2.5 text-[11px] font-medium text-slate-600 transition hover:bg-slate-50 disabled:opacity-50"
+              >
+                {isZh ? "取消" : "Cancel"}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirm()}
+                disabled={submitting}
+                className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-amber-600 px-2.5 text-[11px] font-medium text-white transition hover:bg-amber-700 disabled:opacity-50"
+              >
+                {submitting && <Loader2 className="h-3 w-3 animate-spin" />}
+                {submitting
+                  ? (isZh ? "正在使用…" : "Redeeming…")
+                  : (isZh ? "确认使用" : "Confirm reset")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function SourceStatusRow({ source, now, isZh }: { source: QuotaSourceView; now: number; isZh: boolean }) {
   const ago = formatRelativeAgo(source.fetchedAt, now, isZh);
   const failed = !source.ok || Boolean(source.readError);
@@ -232,6 +378,7 @@ export const QuotaMonitorStage = React.memo(function QuotaMonitorStage({ onToggl
   const isZh = language !== "en";
   const { snapshot, loading, refreshing, error, unavailable } = useQuotaStore(true);
   const [now, setNow] = useState(() => Date.now());
+  const [resetNotice, setResetNotice] = useState<{ kind: "success" | "error"; text: string } | null>(null);
 
   useEffect(() => {
     void loadQuotas();
@@ -378,6 +525,33 @@ export const QuotaMonitorStage = React.memo(function QuotaMonitorStage({ onToggl
                 </div>
               )}
 
+              {resetNotice && (
+                <div
+                  role={resetNotice.kind === "error" ? "alert" : "status"}
+                  className={`flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2 text-[11.5px] ${
+                    resetNotice.kind === "success"
+                      ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                      : "border-rose-200 bg-rose-50 text-rose-800"
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    {resetNotice.kind === "success" ? (
+                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+                    ) : (
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-600" />
+                    )}
+                    {resetNotice.text}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setResetNotice(null)}
+                    className="shrink-0 rounded-md px-1.5 py-0.5 text-[11px] font-medium opacity-75 hover:opacity-100"
+                  >
+                    {isZh ? "关闭" : "Dismiss"}
+                  </button>
+                </div>
+              )}
+
               <section aria-labelledby="quota-subscriptions">
                 <h2 id="quota-subscriptions" className="mb-2.5 inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-slate-900">
                   <Timer className="h-3.5 w-3.5 text-sky-500" />
@@ -397,6 +571,16 @@ export const QuotaMonitorStage = React.memo(function QuotaMonitorStage({ onToggl
                             <WindowCard key={item.key} item={item} now={now} isZh={isZh} />
                           ))}
                         </div>
+                        {group.resets.map((resets) => (
+                          <ResetCardBanner
+                            key={`reset-${resets.targetKey}`}
+                            groupLabel={group.label}
+                            resets={resets}
+                            now={now}
+                            isZh={isZh}
+                            onRedeemed={setResetNotice}
+                          />
+                        ))}
                       </div>
                     ))}
                   </div>
@@ -431,8 +615,8 @@ export const QuotaMonitorStage = React.memo(function QuotaMonitorStage({ onToggl
                   </ul>
                   <div className="mt-1 text-[10.5px] text-slate-400">
                     {isZh
-                      ? "只读采集，后台每 5 分钟静默刷新，对话结束后自动补刷。"
-                      : "Read-only collection; refreshed silently every 5 minutes and after each conversation turn."}
+                      ? "后台每 5 分钟静默刷新，对话结束后自动补刷；使用重置卡后会立即刷新。"
+                      : "Refreshed silently every 5 minutes and after each conversation turn; refreshes immediately after redeeming a reset card."}
                   </div>
                 </section>
               )}

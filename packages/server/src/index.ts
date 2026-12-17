@@ -54,7 +54,7 @@ import {
 } from "@chat-sop/harness-pi";
 import { isExternalCliMode, type ProviderModuleConfig } from "@chat-sop/provider-plugins";
 import { LlmCatalog } from "./llm-catalog.js";
-import { QuotaMonitor } from "./quota-monitor.js";
+import { QuotaMonitor, QuotaResetError } from "./quota-monitor.js";
 import { buildContextTelemetry } from "./context-telemetry.js";
 import { ActiveTurnHub, type ActiveTurnRun } from "./active-turns.js";
 import {
@@ -2577,6 +2577,10 @@ app.post("/api/workflows/runs", async (c) => {
       baseRef: typeof body.baseRef === "string" ? body.baseRef : undefined,
       maxRounds: typeof body.maxRounds === "number" ? body.maxRounds : undefined,
       gateMode: body.gateMode === "human" || body.gateMode === "bot-auto" ? body.gateMode : undefined,
+      notificationMode:
+        body.notificationMode === "quiet" || body.notificationMode === "verbose"
+          ? body.notificationMode
+          : undefined,
       maxBotAutoGateRounds:
         typeof body.maxBotAutoGateRounds === "number" ? body.maxBotAutoGateRounds : undefined,
       maxBotAutoHandoffRetries:
@@ -4205,6 +4209,31 @@ app.post("/api/quotas/refresh", async (c) => {
   }
   c.header("Cache-Control", "no-store");
   return c.json(await quotaMonitor.refresh(source));
+});
+
+app.post("/api/quotas/reset", async (c) => {
+  const raw = await c.req.text();
+  let body: unknown;
+  try { body = raw ? JSON.parse(raw) : {}; } catch { return c.json({ error: "Invalid JSON object" }, 400); }
+  if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).some((key) => key !== "targetKey" && key !== "cardIndex")) {
+    return c.json({ error: "Invalid reset payload" }, 400);
+  }
+  const { targetKey, cardIndex } = body as { targetKey?: unknown; cardIndex?: unknown };
+  if (typeof targetKey !== "string" || !targetKey.trim()) {
+    return c.json({ error: "Missing targetKey" }, 400);
+  }
+  if (cardIndex !== undefined && (typeof cardIndex !== "number" || !Number.isInteger(cardIndex) || cardIndex < 1 || cardIndex > 99)) {
+    return c.json({ error: "Invalid cardIndex" }, 400);
+  }
+  c.header("Cache-Control", "no-store");
+  try {
+    return c.json(await quotaMonitor.useResetCard({ targetKey: targetKey.trim(), cardIndex }));
+  } catch (error) {
+    if (error instanceof QuotaResetError) {
+      return c.json({ error: error.message, code: error.code }, error.status as 400 | 404 | 409 | 502 | 503 | 504);
+    }
+    return c.json({ error: "Failed to redeem reset card" }, 500);
+  }
 });
 
 app.get("/api/config/llm", async (c) => {

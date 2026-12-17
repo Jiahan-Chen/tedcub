@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parseMagpieQuotas, parseAgyQuotas, QuotaMonitor } from "./quota-monitor.js";
+import { parseMagpieQuotas, parseAgyQuotas, QuotaMonitor, QuotaResetError } from "./quota-monitor.js";
 
 const magpie = '12:00 [info] read quota\n[{"provider":"codex","windows":[{"name":"7 days","used":29,"remaining":71}],"apiKey":"SECRET"}]';
 const agyGroups = [
@@ -412,6 +412,123 @@ test("windows without usage do not replace a valid snapshot", async () => {
     assert.equal(recovered.entries[0].windows[0].remainingPercent, 0);
     assert.equal(recovered.entries[1].windows[0].disabled, true);
     assert.ok(recovered.entries.every((entry) => !entry.stale && entry.readError === null));
+  } finally {
+    monitor.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("parseMagpieQuotas preserves reset cards and pin without leaking raw user or internal credit ids", () => {
+  const stdout = JSON.stringify([
+    {
+      provider: "codex",
+      plan: "prolite",
+      user: "secret-owner@example.com",
+      pin: "codex/dc4d7b2a31d88942",
+      windows: [{ name: "7 days", used: 55, remaining: 45, resetsAt: "2026-12-22T08:35:41Z" }],
+      resets: {
+        count: 2,
+        until: "2026-12-26T06:28:40Z",
+        each: [
+          { until: "2026-12-26T06:28:40Z", id: "RateLimitResetCredit_secret_1" },
+          { id: "RateLimitResetCredit_secret_2" },
+        ],
+      },
+    },
+  ]);
+  const [entry] = parseMagpieQuotas(stdout);
+  assert.equal(entry.pin, "codex/dc4d7b2a31d88942");
+  assert.equal(entry.account, "••••");
+  assert.deepEqual(entry.resets, {
+    count: 2,
+    until: "2026-12-26T06:28:40.000Z",
+    cards: [{ until: "2026-12-26T06:28:40.000Z" }, {}],
+  });
+  const serialized = JSON.stringify(entry);
+  assert.doesNotMatch(serialized, /secret-owner@example\.com/);
+  assert.doesNotMatch(serialized, /RateLimitResetCredit_secret/);
+});
+
+test("QuotaMonitor.useResetCard redeems a card, refreshes snapshot, and blocks concurrent or invalid requests", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tedcub-quota-reset-"));
+  const file = join(dir, "snapshot.json");
+  let cardsLeft = 2;
+  const resetCalls: string[][] = [];
+  let releaseFirstReset!: () => void;
+  const firstResetGate = new Promise<void>((resolve) => { releaseFirstReset = resolve; });
+
+  const collect = async (source: "magpie" | "agy") => {
+    if (source === "agy") return '{"command":{"data":{"groups":[]}}}';
+    return JSON.stringify([
+      {
+        provider: "codex",
+        plan: "prolite",
+        user: "owner@example.com",
+        pin: "codex/dc4d7b2a31d88942",
+        windows: [{ name: "7 days", used: cardsLeft === 2 ? 90 : 0, remaining: cardsLeft === 2 ? 10 : 100 }],
+        ...(cardsLeft > 0
+          ? {
+              resets: {
+                count: cardsLeft,
+                until: "2026-12-26T06:28:40Z",
+                each: Array.from({ length: cardsLeft }, () => ({ until: "2026-12-26T06:28:40Z" })),
+              },
+            }
+          : {}),
+      },
+    ]);
+  };
+
+  const runReset = async (args: string[]) => {
+    resetCalls.push(args);
+    if (resetCalls.length === 1) await firstResetGate;
+    cardsLeft = Math.max(0, cardsLeft - 1);
+    return "Reset spent for owner@example.com";
+  };
+
+  const monitor = new QuotaMonitor(file, collect, runReset);
+  try {
+    await monitor.refresh("magpie");
+
+    // Start first redemption and verify concurrent call is rejected with 409.
+    const inflight = monitor.useResetCard({ targetKey: "codex/dc4d7b2a31d88942", cardIndex: 2 });
+    await assert.rejects(
+      monitor.useResetCard({ targetKey: "codex/dc4d7b2a31d88942" }),
+      (err: unknown) => err instanceof QuotaResetError && err.code === "reset_in_progress" && err.status === 409,
+    );
+    releaseFirstReset();
+    const res = await inflight;
+    assert.equal(res.ok, true);
+    assert.doesNotMatch(res.message, /owner@example\.com/);
+    assert.deepEqual(resetCalls[0], ["quota", "reset", "codex/owner@example.com", "--card", "2", "--yes"]);
+    assert.equal(res.snapshot.entries[0].resets?.count, 1);
+    assert.equal(res.snapshot.entries[0].windows[0].remainingPercent, 100);
+
+    // Out-of-range card index is rejected.
+    await assert.rejects(
+      monitor.useResetCard({ targetKey: "codex/dc4d7b2a31d88942", cardIndex: 2 }),
+      (err: unknown) => err instanceof QuotaResetError && err.code === "invalid_card_index" && err.status === 400,
+    );
+
+    // Invalid targetKey syntax is rejected.
+    await assert.rejects(
+      monitor.useResetCard({ targetKey: "codex; rm -rf /" }),
+      (err: unknown) => err instanceof QuotaResetError && err.code === "invalid_target" && err.status === 400,
+    );
+
+    // Cold-boot monitor restored from disk refreshes Magpie first to resolve target account.
+    const cold = new QuotaMonitor(file, collect, runReset);
+    try {
+      const res2 = await cold.useResetCard({ targetKey: "codex/dc4d7b2a31d88942", cardIndex: 1 });
+      assert.equal(res2.ok, true);
+      assert.equal(res2.snapshot.entries[0].resets, undefined);
+      await assert.rejects(
+        cold.useResetCard({ targetKey: "codex/dc4d7b2a31d88942" }),
+        (err: unknown) => err instanceof QuotaResetError && err.code === "no_reset_cards" && err.status === 400,
+      );
+    } finally {
+      cold.close();
+    }
   } finally {
     monitor.close();
     await rm(dir, { recursive: true, force: true });

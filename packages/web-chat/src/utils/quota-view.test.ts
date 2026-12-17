@@ -7,6 +7,7 @@ import {
   formatQuotaReadError,
   formatQuotaUsed,
   formatRelativeAgo,
+  formatResetCardExpiry,
   formatResetCountdown,
   formatQuotaShort,
   groupQuotaOverview,
@@ -491,4 +492,43 @@ test("computeQuotaPace calculates reset-time tick position and slow/steady/fast 
     computeQuotaPace({ kind: "window", window: "5h", resetsAt: reset7d, remainingPercent: 50, disabled: false }, now),
     null,
   );
+});
+
+test("parseQuotaSnapshot and groupQuotaOverview parse and deduplicate subscription reset cards", () => {
+  const snap = parseQuotaSnapshot({
+    entries: [
+      {
+        id: "codex",
+        source: "magpie",
+        kind: "subscription",
+        plan: "prolite",
+        pin: "codex/dc4d7b2a31d88942",
+        windows: [
+          { name: "5 hours", windowKey: "5h", remainingPercent: 80, usedPercent: 20 },
+          { name: "7 days", windowKey: "weekly", remainingPercent: 45, usedPercent: 55 },
+        ],
+        resets: {
+          count: 2,
+          until: "2026-12-26T06:28:40.000Z",
+          cards: [{ until: "2026-12-26T06:28:40.000Z" }, {}],
+        },
+      },
+    ],
+  });
+  const { windows } = groupQuotaOverview(snap.items);
+  assert.equal(windows.length, 1);
+  assert.equal(windows[0].items.length, 2);
+  assert.equal(windows[0].resets.length, 1);
+  assert.deepEqual(windows[0].resets[0], {
+    targetKey: "codex/dc4d7b2a31d88942",
+    count: 2,
+    until: "2026-12-26T06:28:40.000Z",
+    cards: [{ until: "2026-12-26T06:28:40.000Z" }, { until: null }],
+  });
+
+  const now = Date.parse("2026-12-17T00:00:00.000Z");
+  assert.equal(formatResetCardExpiry("2026-12-26T06:00:00.000Z", now, true), "9天6小时后过期");
+  assert.equal(formatResetCardExpiry("2026-12-17T03:30:00.000Z", now, false), "expires in 3h 30m");
+  assert.equal(formatResetCardExpiry(null, now, true), "永不过期");
+  assert.equal(formatResetCardExpiry("2026-12-16T00:00:00.000Z", now, true), "已过期");
 });

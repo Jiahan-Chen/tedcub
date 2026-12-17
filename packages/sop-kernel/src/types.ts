@@ -1090,6 +1090,8 @@ export interface WorkflowFinalReviewState {
   finalizedAt: string | null;
 }
 
+export type WorkflowNotificationMode = "quiet" | "verbose";
+
 export interface WorkflowRunOptions {
   skipFrontend: boolean;
   skipBackend: boolean;
@@ -1098,6 +1100,8 @@ export interface WorkflowRunOptions {
   baseRef: string;
   maxRounds: number;
   gateMode: "bot-auto" | "human";
+  /** Mother-room notice verbosity: "quiet" (default, progress on panel only; gates/failures/final review notify room) or "verbose". */
+  notificationMode?: WorkflowNotificationMode;
   /** Phase 2: bot-auto governance quotas (defaults: 3 / 2 / 2). */
   maxBotAutoGateRounds?: number;
   maxBotAutoHandoffRetries?: number;

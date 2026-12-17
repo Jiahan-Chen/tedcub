@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { SopKernel, isHiddenChildSubRoom, WORKFLOW_STAGE_MARKER } from "@chat-sop/sop-kernel";
 import type { WorkflowModelCandidate, WorkflowRunState, WorkflowStageId } from "@chat-sop/sop-kernel";
-import { buildCliInvocation } from "@chat-sop/harness-pi";
+import { buildCliInvocation, resolveCodexNonExecServerRequest } from "@chat-sop/harness-pi";
 import {
   ProviderConcurrencyGate,
   loadOrInitWorkflowProfiles,
@@ -917,4 +917,140 @@ test("Multi-draft concurrent runs in same direct project room stay isolated and 
     fs.rmSync(repoDir, { recursive: true, force: true });
     fs.rmSync(worktreeBaseDir, { recursive: true, force: true });
   }
+});
+
+test("WorkflowRunner notificationMode quiet suppresses routine mother-room progress while preserving gates and final review", async () => {
+  const dataDir = makeTempDir("tedcub-wf-notify-data-");
+  const repoDir = makeTempDir("tedcub-wf-notify-repo-");
+  const worktreeBaseDir = makeTempDir("tedcub-wf-notify-wt-");
+
+  try {
+    initSandboxGitRepo(repoDir);
+    const kernel = makeKernel(dataDir);
+    const projectRoom = kernel.createRoom({
+      name: "Notify Project",
+      kind: "direct",
+    });
+    const runner = new WorkflowRunner({
+      kernel,
+      dataDir,
+      worktreeBaseDir,
+      getEnabledModes: () => new Set(["openai-compatible", "gemini-cli", "codex-cli", "claude-cli"]),
+      executeTurn: async (req) => {
+        if (req.stage === "review") {
+          return {
+            ok: true,
+            text: '```json:workflow-review\n{"verdict":"PASS","summary":"Clean","contractCheck":"OK","findings":[],"requiredChecks":["npm test"]}\n```',
+          };
+        }
+        return { ok: true, text: `completed ${req.stage}` };
+      },
+    });
+
+    // 1) Default quiet mode: routine progress (research_done / dev_done) is suppressed; gate_opened & awaiting_final_review are delivered.
+    const quietRun = await runner.startRun({
+      projectRoomId: projectRoom.id,
+      projectRoot: repoDir,
+      task: "Quiet mode check",
+      profile: "default",
+      useWorktree: false,
+      skipFrontend: true,
+      gateMode: "bot-auto",
+    });
+    const atQuietGate = await runner.waitForSettled(quietRun.runId, 15_000);
+    assert.equal(atQuietGate?.status, "waiting_gate");
+    const quietGate = atQuietGate!.activeGate!;
+    await runner.answerGate({
+      runId: quietRun.runId,
+      gateId: quietGate.gateId,
+      choice: "summarize",
+      decidedBy: "project-bot",
+    });
+    const settledQuiet = await runner.waitForSettled(quietRun.runId, 15_000);
+    assert.equal(settledQuiet?.status, "awaiting_final_review");
+
+    const quietEvents = kernel
+      .getSegmentMessages(projectRoom.id)
+      .messages.map((m) => (m.meta || {}) as Record<string, unknown>)
+      .filter((meta) => meta.source === "workflow" && meta.runId === quietRun.runId)
+      .map((meta) => String(meta.workflowEvent || ""));
+    assert.ok(!quietEvents.includes("research_done"), `quiet mode should suppress research_done, got: ${quietEvents.join(",")}`);
+    assert.ok(!quietEvents.includes("dev_done"), `quiet mode should suppress dev_done, got: ${quietEvents.join(",")}`);
+    assert.ok(quietEvents.includes("gate_opened"), "quiet mode must still emit gate_opened");
+    assert.ok(quietEvents.includes("awaiting_final_review"), "quiet mode must still emit awaiting_final_review");
+
+    // 2) Verbose mode: routine progress events are emitted to mother room.
+    const verboseRun = await runner.startRun({
+      projectRoomId: projectRoom.id,
+      projectRoot: repoDir,
+      task: "Verbose mode check",
+      profile: "default",
+      useWorktree: false,
+      skipFrontend: true,
+      gateMode: "bot-auto",
+      notificationMode: "verbose",
+    });
+    const atVerboseGate = await runner.waitForSettled(verboseRun.runId, 15_000);
+    assert.equal(atVerboseGate?.status, "waiting_gate");
+    const verboseGate = atVerboseGate!.activeGate!;
+    await runner.answerGate({
+      runId: verboseRun.runId,
+      gateId: verboseGate.gateId,
+      choice: "summarize",
+      decidedBy: "project-bot",
+    });
+    const settledVerbose = await runner.waitForSettled(verboseRun.runId, 15_000);
+    assert.equal(settledVerbose?.status, "awaiting_final_review");
+
+    const verboseEvents = kernel
+      .getSegmentMessages(projectRoom.id)
+      .messages.map((m) => (m.meta || {}) as Record<string, unknown>)
+      .filter((meta) => meta.source === "workflow" && meta.runId === verboseRun.runId)
+      .map((meta) => String(meta.workflowEvent || ""));
+    assert.ok(verboseEvents.includes("research_done"), "verbose mode should emit research_done");
+    assert.ok(verboseEvents.includes("dev_done"), "verbose mode should emit dev_done");
+    assert.ok(verboseEvents.includes("gate_opened"), "verbose mode should emit gate_opened");
+    assert.ok(verboseEvents.includes("awaiting_final_review"), "verbose mode should emit awaiting_final_review");
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(worktreeBaseDir, { recursive: true, force: true });
+  }
+});
+
+test("resolveCodexNonExecServerRequest allows tedcub_workflow_submit_review elicitation and declines others", () => {
+  assert.deepEqual(
+    resolveCodexNonExecServerRequest("mcpServer/elicitation/request", {
+      serverName: "tedcub-memory",
+      message: "Allow tool tedcub_workflow_submit_review?",
+    }),
+    { action: "accept", content: {} },
+  );
+  assert.deepEqual(
+    resolveCodexNonExecServerRequest("mcpServer/elicitation/request", {
+      serverName: "tedcub-memory",
+      _meta: { toolName: "tedcub_workflow_submit_review" },
+    }),
+    { action: "accept", content: {} },
+  );
+  assert.deepEqual(
+    resolveCodexNonExecServerRequest("mcpServer/elicitation/request", {
+      serverName: "tedcub-memory",
+      message: "Allow tool tedcub_workspace?",
+    }),
+    { action: "decline" },
+  );
+  assert.deepEqual(
+    resolveCodexNonExecServerRequest("mcpServer/elicitation/request", {
+      serverName: "external-server",
+      message: "Allow tool tedcub_workflow_submit_review?",
+    }),
+    { action: "decline" },
+  );
+  assert.deepEqual(
+    resolveCodexNonExecServerRequest("item/tool/requestUserInput", {
+      prompt: "anything",
+    }),
+    { decision: "decline" },
+  );
 });

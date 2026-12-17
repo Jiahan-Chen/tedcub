@@ -25,6 +25,17 @@
 
 export type QuotaTone = "ok" | "warn" | "low" | "exhausted" | "neutral";
 
+export interface QuotaResetCardView {
+  until: string | null;
+}
+
+export interface QuotaResetsView {
+  targetKey: string;
+  count: number;
+  until: string | null;
+  cards: QuotaResetCardView[];
+}
+
 export interface QuotaItemView {
   key: string;
   sourceId: string;
@@ -45,6 +56,7 @@ export interface QuotaItemView {
   status: "ok" | "low" | "exhausted" | "unknown";
   plan?: string | null;
   account?: string | null;
+  resets?: QuotaResetsView | null;
   disabled?: boolean;
   stale: boolean;
   readError: string | null;
@@ -207,6 +219,22 @@ function maskedAccount(value: unknown): string | null {
   return /^[•*]{2,}[a-z0-9]{0,4}$/i.test(account) ? account : "••••";
 }
 
+function parseResets(raw: unknown, targetKey: string): QuotaResetsView | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const rawList = Array.isArray(r.cards) ? r.cards : Array.isArray(r.each) ? r.each : [];
+  const cards: QuotaResetCardView[] = rawList.flatMap((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return [];
+    const c = item as Record<string, unknown>;
+    return [{ until: str(c.until) || str(c.expiresAt) || str(c.expires_at) }];
+  });
+  const countRaw = num(r.count);
+  const count = countRaw !== null ? Math.floor(countRaw) : cards.length;
+  if (count <= 0) return null;
+  const until = str(r.until) || str(r.expiresAt) || str(r.expires_at) || cards.find((c) => c.until)?.until || null;
+  return { targetKey, count, until, cards };
+}
+
 function expandBackendEntry(
   raw: unknown,
   source: Omit<QuotaSourceView, "items">,
@@ -226,6 +254,8 @@ function expandBackendEntry(
   const entryFetchedAt = str(e.asOf) || str(e.fetchedAt) || source.fetchedAt;
   const entryPlan = str(e.plan);
   const entryAccount = maskedAccount(e.account);
+  const entryTargetKey = str(e.pin) || entryId;
+  const entryResets = parseResets(e.resets, entryTargetKey);
   const entryKind = str(e.kind) || "subscription";
   const windows = Array.isArray(e.windows) ? e.windows : [];
   const parsedBal = parseCurrencyBalance(e.balance, str(e.currency));
@@ -310,6 +340,7 @@ function expandBackendEntry(
         status,
         plan: entryPlan,
         account: entryAccount,
+        resets: entryResets,
         disabled,
         stale: source.stale || (typeof w.stale === "boolean" ? w.stale : entryStale),
         readError: w.stale === false ? source.readError : entryError,
@@ -338,6 +369,7 @@ function expandBackendEntry(
       status: "unknown",
       plan: entryPlan,
       account: entryAccount,
+      resets: entryResets,
       disabled: false,
       stale: entryStale,
       readError: entryError,
@@ -467,6 +499,7 @@ export function isQuotaPlaceholder(item: QuotaItemView): boolean {
     (item.usedPercent ?? null) === null &&
     item.balance === null &&
     item.total === null &&
+    !(item.resets && item.resets.count > 0) &&
     !item.readError &&
     !item.stale
   );
@@ -576,6 +609,21 @@ export function formatResetCountdown(resetsAt: string | null, nowMs: number, isZ
   if (days > 0) return isZh ? `${days}天${hours}小时后重置` : `resets in ${days}d ${hours}h`;
   if (hours > 0) return isZh ? `${hours}小时${mins}分后重置` : `resets in ${hours}h ${mins}m`;
   return isZh ? `${mins}分钟后重置` : `resets in ${mins}m`;
+}
+
+export function formatResetCardExpiry(until: string | null, nowMs: number, isZh: boolean): string {
+  if (!until) return isZh ? "永不过期" : "Never expires";
+  const t = Date.parse(until);
+  if (!Number.isFinite(t)) return isZh ? "永不过期" : "Never expires";
+  const diff = t - nowMs;
+  if (diff <= 0) return isZh ? "已过期" : "Expired";
+  const totalMin = Math.ceil(diff / 60000);
+  const days = Math.floor(totalMin / 1440);
+  const hours = Math.floor((totalMin % 1440) / 60);
+  const mins = totalMin % 60;
+  if (days > 0) return isZh ? `${days}天${hours}小时后过期` : `expires in ${days}d ${hours}h`;
+  if (hours > 0) return isZh ? `${hours}小时${mins}分后过期` : `expires in ${hours}h ${mins}m`;
+  return isZh ? `${mins}分钟后过期` : `expires in ${mins}m`;
 }
 
 export type QuotaPace = "slow" | "steady" | "fast";
@@ -739,6 +787,7 @@ export interface QuotaWindowGroup {
   pool: string | null;
   label: string;
   items: QuotaItemView[];
+  resets: QuotaResetsView[];
 }
 
 /** Section title for an overview group: agy is split per model pool, other providers stay whole. */
@@ -770,10 +819,13 @@ export function groupQuotaOverview(items: readonly QuotaItemView[]): {
     const key = pool ? `${item.provider}:${pool}` : item.provider;
     let group = groups.get(key);
     if (!group) {
-      group = { key, provider: item.provider, pool, label: quotaGroupLabel(item.provider, pool), items: [] };
+      group = { key, provider: item.provider, pool, label: quotaGroupLabel(item.provider, pool), items: [], resets: [] };
       groups.set(key, group);
     }
     group.items.push(item);
+    if (item.resets && item.resets.count > 0 && !group.resets.some((r) => r.targetKey === item.resets!.targetKey)) {
+      group.resets.push(item.resets);
+    }
   }
   const windows = Array.from(groups.values());
   const order = (it: QuotaItemView) => (it.window ? WINDOW_ORDER[it.window] ?? 2 : 3);
