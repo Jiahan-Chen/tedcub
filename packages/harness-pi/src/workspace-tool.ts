@@ -136,19 +136,21 @@ function startOfLocalDay(now = new Date()): number {
   return d.getTime();
 }
 
-/** Counts today's accepted dispatches from the manager's own room log (no extra table). */
+/** Counts today's accepted dispatches from the source room log (no extra table). */
 export function countDispatchesToday(kernel: SopKernel, actorRoomId: string, now = new Date()): number {
   const since = startOfLocalDay(now);
   let count = 0;
-  try {
-    const win = kernel.getRoomMessagesWindow(actorRoomId, { limit: 400 });
-    for (const m of win.messages) {
-      if (m.meta?.workspaceEvent === "dispatch_out" && Date.parse(m.createdAt) >= since) count += 1;
+  let beforeTs: number | undefined;
+  let beforeId: string | undefined;
+  for (;;) {
+    const win = kernel.getRoomMessagesWindow(actorRoomId, { limit: 100, beforeTs, beforeId });
+    for (const message of win.messages) {
+      if (message.meta?.workspaceEvent === "dispatch_out" && Date.parse(message.createdAt) >= since) count += 1;
     }
-  } catch {
-    // ignore
+    if (!win.hasMoreOlder || win.nextBeforeTs == null || win.nextBeforeTs < since) return count;
+    beforeTs = win.nextBeforeTs;
+    beforeId = win.nextBeforeId ?? undefined;
   }
-  return count;
 }
 
 /** Whether the boss already granted a same-day dispatch budget override today (resets next local day). */
@@ -549,13 +551,9 @@ export async function executeWorkspaceTool(
           fromRoomId: actorRoomId,
           fromPersonaName: actorName,
           reason,
-          ...(isFixedRouteHandoff
-            ? {
-                fixedRoute: true,
-                routeChain: nextRouteChain,
-                routeHop: nextRouteHop,
-              }
-            : {}),
+          ...(isFixedRouteHandoff ? { fixedRoute: true } : {}),
+          routeChain: nextRouteChain,
+          routeHop: nextRouteHop,
         },
         onSettled: (res) => {
           if (isFixedRouteHandoff) {

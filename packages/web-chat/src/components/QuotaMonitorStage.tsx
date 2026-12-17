@@ -4,13 +4,20 @@ import { useAppPreferences } from "../preferences";
 import { handleFramelessTopbarMouseDown } from "../shell-bridge";
 import { loadQuotas, refreshQuotas, useQuotaStore } from "../utils/quota-store";
 import {
+  QUOTA_PACE_TEXT,
   QUOTA_TONE_BAR,
   QUOTA_TONE_TEXT,
+  computeQuotaPace,
   formatBalance,
+  formatQuotaPaceLabel,
+  formatQuotaPaceTooltip,
   formatQuotaReadError,
   formatQuotaUsed,
   formatRelativeAgo,
   formatResetCountdown,
+  groupQuotaOverview,
+  isQuotaPlaceholder,
+  isQuotaWindowNotApplicable,
   quotaTone,
   quotaEmptyState,
   type QuotaItemView,
@@ -21,23 +28,23 @@ interface QuotaMonitorStageProps {
   onToggleMobileSidebar?: () => void;
 }
 
-const PROVIDER_LABELS: Record<string, string> = {
-  agy: "Antigravity",
-  claude: "Claude",
-  codex: "Codex",
-  deepseek: "DeepSeek",
-  xiaomi: "Xiaomi MiMo",
-};
-
-function providerLabel(id: string): string {
-  return PROVIDER_LABELS[id] || id;
-}
-
 function WindowCard({ item, now, isZh }: { item: QuotaItemView; now: number; isZh: boolean }) {
   const tone = quotaTone(item);
-  const pct = item.remainingPercent;
+  const notApplicable = isQuotaWindowNotApplicable(item);
+  // Disabled windows never get a bar fill, even if an old snapshot still carries a placeholder percentage.
+  const pct = item.disabled ? null : item.remainingPercent;
+  const pace = computeQuotaPace(item, now);
+  const paceTooltip = pace && pct !== null ? formatQuotaPaceTooltip(pace, pct, isZh) : null;
   const countdown = formatResetCountdown(item.resetsAt, now, isZh);
   const itemAgo = formatRelativeAgo(item.fetchedAt, now, isZh);
+  const headline = notApplicable
+    ? isZh ? "暂不适用" : "N/A"
+    : item.disabled
+      ? isZh ? "已停用" : "Disabled"
+      : pct === null ? "--" : `${Math.round(pct)}%`;
+  const usageNote = notApplicable
+    ? isZh ? "该窗口当前不计量" : "Not metered right now"
+    : formatQuotaUsed(item, isZh) ?? (isZh ? "剩余比例" : "Remaining");
   return (
     <div className="rounded-xl border border-slate-200/80 bg-white px-3.5 py-3">
       <div className="flex items-center justify-between gap-2">
@@ -58,26 +65,45 @@ function WindowCard({ item, now, isZh }: { item: QuotaItemView; now: number; isZ
           )}
         </div>
         <span className={`shrink-0 text-[15px] font-semibold tabular-nums ${QUOTA_TONE_TEXT[tone]}`}>
-          {item.disabled ? (isZh ? "已停用" : "Disabled") : pct === null ? "--" : `${Math.round(pct)}%`}
+          {headline}
         </span>
       </div>
-      <div
-        className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-100"
-        role="progressbar"
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={pct === null ? undefined : Math.round(pct)}
-        aria-label={isZh ? `${item.label} 剩余` : `${item.label} remaining`}
-      >
-        <div
-          className={`h-full rounded-full transition-all duration-500 ${QUOTA_TONE_BAR[tone]}`}
-          style={{ width: `${pct === null ? 0 : Math.max(pct > 0 ? 2 : 0, pct)}%` }}
-        />
-      </div>
+      {item.disabled ? (
+        <div className="mt-2 h-1.5 w-full rounded-full bg-slate-100" aria-hidden="true" />
+      ) : (
+        <div className="relative mt-2 flex items-center" title={paceTooltip ?? undefined}>
+          <div
+            className="h-1.5 w-full overflow-hidden rounded-full bg-slate-100"
+            role="progressbar"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={pct === null ? undefined : Math.round(pct)}
+            aria-label={isZh ? `${item.label} 剩余` : `${item.label} remaining`}
+          >
+            <div
+              className={`h-full rounded-full transition-all duration-500 ${QUOTA_TONE_BAR[tone]}`}
+              style={{ width: `${pct === null ? 0 : Math.max(pct > 0 ? 2 : 0, pct)}%` }}
+            />
+          </div>
+          {pace && (
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute top-1/2 h-3 w-[2px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-slate-800/80 ring-1 ring-white"
+              style={{ left: `${pace.remainingTimePercent}%` }}
+            />
+          )}
+        </div>
+      )}
       <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10.5px] text-slate-400">
-        <span>
-          {formatQuotaUsed(item, isZh) ?? (isZh ? "剩余比例" : "Remaining")}
-        </span>
+        <span>{usageNote}</span>
+        {pace && (
+          <span
+            className={`font-medium ${tone === "exhausted" ? "text-rose-600" : QUOTA_PACE_TEXT[pace.pace]}`}
+            title={paceTooltip ?? undefined}
+          >
+            {isZh ? `节奏${formatQuotaPaceLabel(pace.pace, true)}` : formatQuotaPaceLabel(pace.pace, false)}
+          </span>
+        )}
         {countdown && (
           <span className="inline-flex items-center gap-1">
             <Timer className="h-3 w-3" />
@@ -87,7 +113,7 @@ function WindowCard({ item, now, isZh }: { item: QuotaItemView; now: number; isZ
         {itemAgo && (
           <span className="tabular-nums">{isZh ? `更新于 ${itemAgo}` : `updated ${itemAgo}`}</span>
         )}
-        {item.disabled ? (
+        {notApplicable ? null : item.disabled ? (
           <span className="font-medium text-rose-600">{isZh ? "已停用" : "Disabled"}</span>
         ) : (
           tone === "exhausted" && <span className="font-medium text-rose-600">{isZh ? "已耗尽" : "Exhausted"}</span>
@@ -213,21 +239,9 @@ export const QuotaMonitorStage = React.memo(function QuotaMonitorStage({ onToggl
     return () => clearInterval(timer);
   }, []);
 
-  const grouped = useMemo(() => {
-    const windows = new Map<string, QuotaItemView[]>();
-    const balances: QuotaItemView[] = [];
-    for (const item of snapshot?.items ?? []) {
-      if (item.kind === "balance") {
-        balances.push(item);
-      } else {
-        const key = item.provider;
-        windows.set(key, [...(windows.get(key) || []), item]);
-      }
-    }
-    return { windows: Array.from(windows.entries()), balances };
-  }, [snapshot]);
+  const grouped = useMemo(() => groupQuotaOverview(snapshot?.items ?? []), [snapshot]);
 
-  const hasData = (snapshot?.items.length ?? 0) > 0;
+  const hasData = (snapshot?.items ?? []).some((item) => !isQuotaPlaceholder(item));
   const backgroundRefreshing = snapshot?.refreshing === true && !error;
   const collecting = refreshing || backgroundRefreshing;
   const emptyState = quotaEmptyState(snapshot, refreshing, error);
@@ -375,11 +389,11 @@ export const QuotaMonitorStage = React.memo(function QuotaMonitorStage({ onToggl
                   </div>
                 ) : (
                   <div className="flex flex-col gap-4">
-                    {grouped.windows.map(([provider, items]) => (
-                      <div key={provider}>
-                        <div className="mb-1.5 text-[11px] font-medium text-slate-500">{providerLabel(provider)}</div>
+                    {grouped.windows.map((group) => (
+                      <div key={group.key}>
+                        <div className="mb-1.5 text-[11px] font-medium text-slate-500">{group.label}</div>
                         <div className="grid grid-cols-2 gap-2.5 max-md:grid-cols-1">
-                          {items.map((item) => (
+                          {group.items.map((item) => (
                             <WindowCard key={item.key} item={item} now={now} isZh={isZh} />
                           ))}
                         </div>

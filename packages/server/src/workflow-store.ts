@@ -379,6 +379,16 @@ export class WorkflowRunStore {
                 st.status = "pending";
                 st.queueReason = null;
               }
+              if (st && Array.isArray(st.attempts)) {
+                for (const att of st.attempts) {
+                  if (att && att.outcome === "running") {
+                    att.outcome = "aborted";
+                    att.failureCategory = "server_restarted";
+                    att.error = att.error || "服务重启导致该次执行中断";
+                    att.completedAt = now;
+                  }
+                }
+              }
             }
             this.saveRun(parsed);
             interruptedRunIds.push(parsed.runId);

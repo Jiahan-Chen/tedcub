@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { FIXED_ROUTE_ANY_USER } from "./types.js";
 import type {
   CommandRule,
   CreatedEmployeePresetPolicy,
@@ -13,6 +14,8 @@ import type {
   ToolCapability,
   WorkspaceGovernanceConfig,
 } from "./types.js";
+
+export { FIXED_ROUTE_ANY_USER } from "./types.js";
 
 export const DEFAULT_WORKSPACE_GOVERNANCE: WorkspaceGovernanceConfig = {
   dispatchDailyBudget: 30,
@@ -45,6 +48,9 @@ export function validateFixedRoutesDag(
     const toRoomId = typeof rec.toRoomId === "string" ? rec.toRoomId.trim() : "";
     if (!fromRoomId || !toRoomId) {
       return { ok: false, error: `fixedRoutes[${i}] 的 fromRoomId 与 toRoomId 不能为空。` };
+    }
+    if (toRoomId === FIXED_ROUTE_ANY_USER) {
+      return { ok: false, error: `fixedRoutes[${i}].toRoomId 不允许使用 ${FIXED_ROUTE_ANY_USER}；该通配值仅可作为 fromRoomId。` };
     }
     if (fromRoomId === toRoomId) {
       return { ok: false, error: `fixedRoutes 不允许自环（${fromRoomId} -> ${toRoomId}）。` };

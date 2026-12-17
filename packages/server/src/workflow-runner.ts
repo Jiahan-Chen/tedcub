@@ -7,6 +7,7 @@ import {
   type SopKernel,
   type ThinkingEffort,
   type VirtualRoom,
+  type WorkflowFailureCategory,
   type WorkflowGateAuthority,
   type WorkflowGateChoice,
   type WorkflowGateDecidedBy,
@@ -28,6 +29,11 @@ import {
 } from "@chat-sop/sop-kernel";
 import type { ChatSopEngine, WorkflowToolHost } from "@chat-sop/harness-pi";
 import type { ActiveTurnHub } from "./active-turns.js";
+import {
+  buildSwitchCandidateSuggestions,
+  classifyWorkflowTurnFailure,
+  formatFailureCategoryLabel,
+} from "./workflow-diagnostics.js";
 import {
   analyzeRoundEvolution,
   checkAndReopenOnBotOverreach,
@@ -121,6 +127,14 @@ export interface WorkflowRunnerDeps {
   /** Optional hook to notify UI/SSE when a room is created/updated/archived or receives messages. */
   onRoomMutated?: (roomId: string, room?: VirtualRoom) => void;
   onRoomMessagesUpdated?: (roomId: string, room?: VirtualRoom) => void;
+  /**
+   * Automatically resume runs that were interrupted mid-stage by a server restart.
+   * Defaults to `true` when a real `engine` is wired and `false` for mock/store-only setups
+   * unless explicitly specified.
+   */
+  autoResumeInterruptedRuns?: boolean;
+  /** Delay in milliseconds before auto-resuming interrupted runs on startup (default 1500ms). */
+  autoResumeDelayMs?: number;
   /** Optional hook to wake the project bot for a single controlled turn on bot-auto gates. */
   wakeProjectBotForGate?: (req: {
     projectRoomId: string;
@@ -141,6 +155,7 @@ export interface StartWorkflowRunInput {
   baseRef?: string;
   maxRounds?: number;
   gateMode?: "bot-auto" | "human";
+  autoResumeAfterRestart?: boolean;
   maxBotAutoGateRounds?: number;
   maxBotAutoHandoffRetries?: number;
   maxBotAutoLongTaskContinues?: number;
@@ -255,6 +270,7 @@ export class WorkflowRunner {
   private concurrencyGate: ProviderConcurrencyGate;
   private readonly runs = new Map<string, WorkflowRunState>();
   private readonly execContexts = new Map<string, RunExecutionContext>();
+  private readonly pendingAutoResumeTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Pending tool-submitted review output keyed by review subRoomId. */
   private readonly pendingSubmittedReviews = new Map<
     string,
@@ -279,16 +295,71 @@ export class WorkflowRunner {
       }
     }
     if (recovered.interruptedRunIds.length > 0) {
+      const globalAutoResume =
+        deps.autoResumeInterruptedRuns !== undefined
+          ? deps.autoResumeInterruptedRuns
+          : Boolean(deps.engine);
+      const delayMs =
+        typeof deps.autoResumeDelayMs === "number" && Number.isFinite(deps.autoResumeDelayMs) && deps.autoResumeDelayMs >= 0
+          ? deps.autoResumeDelayMs
+          : 1500;
+
       for (const runId of recovered.interruptedRunIds) {
         const run = this.runs.get(runId);
         if (!run) continue;
-        this.postMotherRoomNotice(
-          run,
-          `工作流 ${run.runId} 因服务重启在「${run.currentStage || "执行中"}」阶段自动暂停。\n\n依据：已从 run.yaml 恢复完整状态，原有阶段子房与 worktree 现场保持不动。\n\n下一步：请在右侧「工作流」面板点击「恢复执行」继续，或点击「停止」保留现场。`,
-          "paused_after_restart",
-        );
+        const shouldAutoResume = globalAutoResume && run.options.autoResumeAfterRestart !== false;
+        if (shouldAutoResume) {
+          this.postMotherRoomNotice(
+            run,
+            `工作流 ${run.runId} 因服务重启在「${run.currentStage || "执行中"}」阶段中断。\n\n依据：已从 run.yaml 恢复完整状态，原有阶段子房与 worktree 现场保持不动。\n\n下一步：系统将在 ${Math.max(1, Math.round(delayMs / 1000))} 秒后自动复核并接力继续（你也可随时点击「停止」）。`,
+            "auto_resume_scheduled",
+          );
+          this.scheduleRestartAutoResume(runId, delayMs);
+        } else {
+          this.postMotherRoomNotice(
+            run,
+            `工作流 ${run.runId} 因服务重启在「${run.currentStage || "执行中"}」阶段自动暂停。\n\n依据：已从 run.yaml 恢复完整状态，原有阶段子房与 worktree 现场保持不动。\n\n下一步：请在右侧「工作流」面板点击「恢复执行」继续，或点击「停止」保留现场。`,
+            "paused_after_restart",
+          );
+        }
       }
     }
+  }
+
+  private scheduleRestartAutoResume(runId: string, delayMs: number): void {
+    const existingTimer = this.pendingAutoResumeTimers.get(runId);
+    if (existingTimer) clearTimeout(existingTimer);
+    const timer = setTimeout(() => {
+      this.pendingAutoResumeTimers.delete(runId);
+      void this.performRestartAutoResume(runId);
+    }, delayMs);
+    timer.unref?.();
+    this.pendingAutoResumeTimers.set(runId, timer);
+  }
+
+  private async performRestartAutoResume(runId: string): Promise<void> {
+    const run = this.runs.get(runId);
+    if (!run || run.status !== "paused" || run.pauseReason !== "server_restarted_mid_stage") {
+      return;
+    }
+    if (run.longTasks && run.longTasks.length > 0) {
+      await this.probeRunLongTasks(runId).catch(() => {});
+    }
+    const res = await this.resumeRun(runId);
+    if (!res.ok) {
+      this.postMotherRoomNotice(
+        run,
+        `工作流 ${run.runId} 重启后自动接力未能启动，已保持暂停等待人工处理。\n\n依据：${res.message}\n\n下一步：解决冲突后可在右侧「工作流」面板点击「恢复执行」。`,
+        "auto_resume_failed",
+      );
+    }
+  }
+
+  dispose(): void {
+    for (const timer of this.pendingAutoResumeTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.pendingAutoResumeTimers.clear();
   }
 
   getProfilesFile(): WorkflowProfilesFile {
@@ -545,6 +616,9 @@ export class WorkflowRunner {
         baseRef,
         maxRounds,
         gateMode: input.gateMode === "human" ? "human" : "bot-auto",
+        ...(input.autoResumeAfterRestart !== undefined
+          ? { autoResumeAfterRestart: input.autoResumeAfterRestart }
+          : {}),
         maxBotAutoGateRounds,
         maxBotAutoHandoffRetries,
         maxBotAutoLongTaskContinues,
@@ -928,7 +1002,18 @@ export class WorkflowRunner {
         | { ok: false; correctionPrompt?: string; error: string }
       >;
     },
-  ): Promise<{ ok: true; subRoomId: string; text: string; validated?: unknown } | { ok: false; error: string; aborted?: boolean }> {
+  ): Promise<
+    | { ok: true; subRoomId: string; text: string; validated?: unknown }
+    | {
+        ok: false;
+        error: string;
+        aborted?: boolean;
+        exhausted?: boolean;
+        failedStage?: WorkflowStageId;
+        triedCandidates?: WorkflowModelCandidate[];
+        lastFailureCategory?: WorkflowFailureCategory;
+      }
+  > {
     const profiles = this.getProfilesFile();
     const profile = profiles.profiles[run.profileName] || profiles.profiles.default;
     const { template, candidates } = resolveStageCandidateChain(profile, stage, run.options.models);
@@ -937,7 +1022,13 @@ export class WorkflowRunner {
     if (candidates.length === 0) {
       st.status = "failed";
       this.persistRun(run);
-      return { ok: false, error: `阶段 ${stage} 没有配置任何可用候选模型` };
+      return {
+        ok: false,
+        error: `阶段 ${stage} 没有配置任何可用候选模型`,
+        exhausted: true,
+        failedStage: stage,
+        triedCandidates: [],
+      };
     }
 
     st.status = "running";
@@ -945,8 +1036,11 @@ export class WorkflowRunner {
     this.persistRun(run);
 
     // If stage already has an active sub-room with a working candidate, keep that candidate first for continuation.
+    // Note: if the user explicitly overrode `run.options.models[stage]` (e.g. via switch-model gate),
+    // `candidates` already starts with the override and must NOT be reordered back to an old failed model.
     const orderedCandidates = [...candidates];
-    if (st.activeSubRoomId) {
+    const hasExplicitStageOverride = Boolean(run.options.models?.[stage]);
+    if (!hasExplicitStageOverride && st.activeSubRoomId) {
       const existingRoom = this.deps.kernel.getRoom(st.activeSubRoomId);
       const assigned = existingRoom?.workflowMeta?.assignedModel;
       if (assigned) {
@@ -961,7 +1055,9 @@ export class WorkflowRunner {
     }
 
     let lastError = "未知错误";
+    let lastFailureCategory: WorkflowFailureCategory | undefined;
     let switchedCandidate = false;
+    const triedCandidates: WorkflowModelCandidate[] = [];
 
     for (let cIdx = 0; cIdx < orderedCandidates.length; cIdx += 1) {
       if (ctx.abortController.signal.aborted) {
@@ -969,6 +1065,7 @@ export class WorkflowRunner {
       }
 
       const candidate = orderedCandidates[cIdx];
+      triedCandidates.push(candidate);
       const maxSameTries = Math.max(0, template.sameModelRetries || 0) + 1;
 
       for (let sameTry = 0; sameTry < maxSameTries; sameTry += 1) {
@@ -977,7 +1074,13 @@ export class WorkflowRunner {
         }
 
         const hadActiveSubRoom = Boolean(st.activeSubRoomId);
-        const isReplacement = switchedCandidate && sameTry === 0;
+        const existingRoom = st.activeSubRoomId ? this.deps.kernel.getRoom(st.activeSubRoomId) : undefined;
+        const modelChangedFromExisting = Boolean(
+          existingRoom?.workflowMeta?.assignedModel &&
+            (existingRoom.workflowMeta.assignedModel.mode !== candidate.mode ||
+              existingRoom.workflowMeta.assignedModel.model !== candidate.model),
+        );
+        const isReplacement = (switchedCandidate || modelChangedFromExisting) && sameTry === 0;
         const nextAttemptNum =
           isReplacement || !hadActiveSubRoom
             ? st.attempts.length + 1
@@ -1009,9 +1112,15 @@ export class WorkflowRunner {
         if (isReplacement) {
           const prevExcerpt = st.latestOutputExcerpt || "（原阶段尚无有效文本输出）";
           const latestReview = run.reviews[run.reviews.length - 1];
+          const failureHint = lastFailureCategory
+            ? `上一候选失败分类：${formatFailureCategoryLabel(lastFailureCategory)}（${lastError}）`
+            : lastError && lastError !== "未知错误"
+              ? `上一候选失败原因：${lastError}`
+              : "";
           effectivePrompt = [
             `【接替子房上下文交接（第 ${nextAttemptNum} 次尝试）】`,
-            `上一候选模型因故障未能完成本阶段，你已接替继续，工作区保持在：${cwd}`,
+            `上一候选模型未能完成本阶段，你已接替继续，工作区保持在：${cwd}`,
+            failureHint,
             `上一尝试摘要：${prevExcerpt}`,
             latestReview
               ? `最新审阅摘要（第 ${latestReview.round} 轮）：${latestReview.summary}`
@@ -1076,6 +1185,8 @@ export class WorkflowRunner {
         });
 
         let turnRes: WorkflowTurnExecutionResult;
+        let skipRemainingSameModelRetries = false;
+        let attemptFailureCategory: WorkflowFailureCategory | undefined;
         try {
           turnRes = await this.runEngineTurn({
             runId: run.runId,
@@ -1101,7 +1212,9 @@ export class WorkflowRunner {
             },
           });
 
-          if (turnRes.aborted || ctx.abortController.signal.aborted) {
+          // Only a workflow-level cancel aborts the entire pipeline; a single-turn abort
+          // falls through to candidate failover.
+          if (ctx.abortController.signal.aborted) {
             attemptRecord.outcome = "aborted";
             attemptRecord.error = turnRes.error || "已手动停止";
             attemptRecord.completedAt = new Date().toISOString();
@@ -1109,7 +1222,25 @@ export class WorkflowRunner {
             return { ok: false, error: "已手动停止", aborted: true };
           }
 
-          if (turnRes.ok && options?.validateResult) {
+          const diagnosis = classifyWorkflowTurnFailure({
+            ok: turnRes.ok,
+            text: turnRes.text,
+            error: turnRes.error,
+            aborted: turnRes.aborted,
+            workflowAborted: false,
+            hasStructuredToolSubmission:
+              stage === "review" && this.pendingSubmittedReviews.has(subRoom.id),
+          });
+
+          if (diagnosis.failed) {
+            attemptFailureCategory = diagnosis.category;
+            skipRemainingSameModelRetries = diagnosis.skipSameModelRetries;
+            turnRes = {
+              ok: false,
+              text: turnRes.text,
+              error: diagnosis.reason || turnRes.error || "阶段执行失败",
+            };
+          } else if (options?.validateResult) {
             let check = await options.validateResult(subRoom.id, turnRes.text);
             if (!check.ok && check.correctionPrompt) {
               // At most 1 format-correction continuation in the SAME review sub-room; NEVER downgrade to PASS.
@@ -1123,21 +1254,33 @@ export class WorkflowRunner {
                 authPreset: template.authPreset,
                 signal: ctx.abortController.signal,
               });
-              if (retryRes.aborted || ctx.abortController.signal.aborted) {
+              if (ctx.abortController.signal.aborted) {
                 attemptRecord.outcome = "aborted";
                 attemptRecord.error = "已手动停止";
                 attemptRecord.completedAt = new Date().toISOString();
                 this.persistRun(run);
                 return { ok: false, error: "已手动停止", aborted: true };
               }
-              if (retryRes.ok) {
+              const retryDiagnosis = classifyWorkflowTurnFailure({
+                ok: retryRes.ok,
+                text: retryRes.text,
+                error: retryRes.error,
+                aborted: retryRes.aborted,
+                workflowAborted: false,
+                hasStructuredToolSubmission:
+                  stage === "review" && this.pendingSubmittedReviews.has(subRoom.id),
+              });
+              if (!retryDiagnosis.failed) {
                 turnRes = retryRes;
                 check = await options.validateResult(subRoom.id, retryRes.text);
               } else {
-                check = { ok: false, error: retryRes.error || check.error };
+                attemptFailureCategory = retryDiagnosis.category;
+                skipRemainingSameModelRetries = retryDiagnosis.skipSameModelRetries;
+                check = { ok: false, error: retryDiagnosis.reason || retryRes.error || check.error };
               }
             }
             if (!check.ok) {
+              attemptFailureCategory = attemptFailureCategory || "validation_failed";
               turnRes = { ok: false, text: turnRes.text, error: check.error };
             } else {
               attemptRecord.outcome = "ok";
@@ -1147,7 +1290,7 @@ export class WorkflowRunner {
               this.persistRun(run);
               return { ok: true, subRoomId: subRoom.id, text: turnRes.text, validated: check.value };
             }
-          } else if (turnRes.ok) {
+          } else {
             attemptRecord.outcome = "ok";
             attemptRecord.completedAt = new Date().toISOString();
             st.status = "done";
@@ -1160,15 +1303,23 @@ export class WorkflowRunner {
         }
 
         lastError = turnRes.error || "阶段执行失败";
+        lastFailureCategory = attemptFailureCategory;
         const hasMoreCandidates = cIdx < orderedCandidates.length - 1;
-        const hasMoreSameRetries = sameTry < maxSameTries - 1;
+        const hasMoreSameRetries = !skipRemainingSameModelRetries && sameTry < maxSameTries - 1;
         attemptRecord.outcome = !hasMoreSameRetries && hasMoreCandidates ? "superseded" : "failed";
+        if (attemptFailureCategory) {
+          attemptRecord.failureCategory = attemptFailureCategory;
+        }
         attemptRecord.error = lastError;
         attemptRecord.completedAt = new Date().toISOString();
         if (turnRes.text) {
           st.latestOutputExcerpt = excerptText(turnRes.text);
         }
         this.persistRun(run);
+
+        if (skipRemainingSameModelRetries) {
+          break;
+        }
       }
 
       switchedCandidate = true;
@@ -1176,7 +1327,14 @@ export class WorkflowRunner {
 
     st.status = "failed";
     this.persistRun(run);
-    return { ok: false, error: `阶段「${STAGE_LABEL_ZH[stage]}」候选模型链已全部耗尽：${lastError}` };
+    return {
+      ok: false,
+      error: `阶段「${STAGE_LABEL_ZH[stage]}」候选模型链已全部耗尽：${lastError}`,
+      exhausted: true,
+      failedStage: stage,
+      triedCandidates,
+      lastFailureCategory,
+    };
   }
 
   private openGate(run: WorkflowRunState, gate: WorkflowGateState): void {
@@ -1367,6 +1525,7 @@ export class WorkflowRunner {
     const failToHumanGate = (reason: string) => {
       this.openGate(run, {
         gateId: `gate-err-r${run.currentRound}-${Date.now().toString(36).slice(-3)}`,
+        gateKind: "error",
         round: run.currentRound,
         reason,
         humanOnly: true,
@@ -1386,6 +1545,45 @@ export class WorkflowRunner {
       });
     };
 
+    const openSwitchGate = (
+      failedStage: WorkflowStageId,
+      failedEntryPoint: "research" | "dev" | "review" | "summary" | "repair",
+      reason: string,
+      triedCandidates: WorkflowModelCandidate[] = [],
+    ) => {
+      const authority = evaluateSwitchGateAuthority(run.options.gateMode);
+      const switchCandidates = buildSwitchCandidateSuggestions(
+        this.getProfilesFile(),
+        failedStage,
+        triedCandidates,
+        this.deps.getEnabledModes?.(),
+      );
+      const gateId = `${failedStage}-switch-r${run.currentRound}-${Date.now().toString(36).slice(-3)}`;
+      const candidateLines =
+        switchCandidates.length > 0
+          ? `\n可选接替模型：${switchCandidates.slice(0, 6).map((c) => `${c.mode}/${c.model}`).join("、")}`
+          : "";
+      this.openGate(run, {
+        gateId,
+        baseGateId: gateId,
+        gateKind: "switch",
+        reopenAttempt: 0,
+        round: run.currentRound,
+        reason,
+        humanOnly: authority.mustEscalateToHuman,
+        recommendedChoice: switchCandidates.length > 0 ? "switch-model" : "retry",
+        allowedChoices: ["switch-model", "retry", "stop"],
+        summary: `${reason}${candidateLines}\n\n请选择一个新模型接替继续（复用当前工作区与已有进度），或选择重试 / 停止。`,
+        blockingCount: 1,
+        noteCount: 0,
+        openedAt: new Date().toISOString(),
+        authority,
+        failedStage,
+        failedEntryPoint,
+        switchCandidates,
+      });
+    };
+
     try {
       // Phase 1: Research
       if (entryPoint === "research") {
@@ -1398,7 +1596,13 @@ export class WorkflowRunner {
           ctx,
         );
         if (!res.ok) {
-          if (!res.aborted) failToHumanGate(res.error);
+          if (!res.aborted) {
+            if (res.exhausted) {
+              openSwitchGate("research", "research", res.error, res.triedCandidates);
+            } else {
+              failToHumanGate(res.error);
+            }
+          }
           return;
         }
         run.stages.research.contractVersion = (run.stages.research.contractVersion || 0) + 1;
@@ -1414,8 +1618,16 @@ export class WorkflowRunner {
       if (entryPoint === "research" || entryPoint === "dev") {
         run.currentStage = "dev";
         this.persistRun(run);
-        const devTasks: Array<() => Promise<{ role: "backend" | "frontend"; ok: boolean; error?: string; aborted?: boolean }>> = [];
-        if (!run.options.skipBackend) {
+        type DevTaskResult = {
+          role: "backend" | "frontend";
+          ok: boolean;
+          error?: string;
+          aborted?: boolean;
+          exhausted?: boolean;
+          triedCandidates?: WorkflowModelCandidate[];
+        };
+        const devTasks: Array<() => Promise<DevTaskResult>> = [];
+        if (!run.options.skipBackend && run.stages.backend.status !== "done") {
           devTasks.push(async () => {
             const r = await this.executeStageWithFailover(
               run,
@@ -1423,10 +1635,17 @@ export class WorkflowRunner {
               this.buildDevPrompt(run, "backend"),
               ctx,
             );
-            return { role: "backend", ok: r.ok, error: r.ok ? undefined : r.error, aborted: !r.ok ? r.aborted : false };
+            return {
+              role: "backend",
+              ok: r.ok,
+              error: r.ok ? undefined : r.error,
+              aborted: !r.ok ? r.aborted : false,
+              exhausted: !r.ok ? r.exhausted : false,
+              triedCandidates: !r.ok ? r.triedCandidates : undefined,
+            };
           });
         }
-        if (!run.options.skipFrontend) {
+        if (!run.options.skipFrontend && run.stages.frontend.status !== "done") {
           devTasks.push(async () => {
             const r = await this.executeStageWithFailover(
               run,
@@ -1434,14 +1653,21 @@ export class WorkflowRunner {
               this.buildDevPrompt(run, "frontend"),
               ctx,
             );
-            return { role: "frontend", ok: r.ok, error: r.ok ? undefined : r.error, aborted: !r.ok ? r.aborted : false };
+            return {
+              role: "frontend",
+              ok: r.ok,
+              error: r.ok ? undefined : r.error,
+              aborted: !r.ok ? r.aborted : false,
+              exhausted: !r.ok ? r.exhausted : false,
+              triedCandidates: !r.ok ? r.triedCandidates : undefined,
+            };
           });
         }
 
         const results = run.options.useWorktree
           ? await Promise.all(devTasks.map((fn) => fn()))
           : await (async () => {
-              const out: Array<{ role: "backend" | "frontend"; ok: boolean; error?: string; aborted?: boolean }> = [];
+              const out: DevTaskResult[] = [];
               for (const fn of devTasks) {
                 const one = await fn();
                 out.push(one);
@@ -1453,15 +1679,26 @@ export class WorkflowRunner {
         const failed = results.find((r) => !r.ok);
         if (failed) {
           if (!failed.aborted) {
-            failToHumanGate(failed.error || `${failed.role} 开发阶段失败`);
+            if (failed.exhausted) {
+              openSwitchGate(
+                failed.role,
+                "dev",
+                failed.error || `${failed.role} 开发阶段失败`,
+                failed.triedCandidates,
+              );
+            } else {
+              failToHumanGate(failed.error || `${failed.role} 开发阶段失败`);
+            }
           }
           return;
         }
-        this.postMotherRoomNotice(
-          run,
-          `工作流 ${run.runId} 已完成开发阶段（${run.options.useWorktree ? "独立 worktree 并行" : "工作区串行"}）。\n\n依据：${results.map((r) => `${STAGE_LABEL_ZH[r.role]}已完成`).join("、")}。\n\n下一步：自动进入第 ${run.currentRound} 轮独立代码审阅。`,
-          "dev_done",
-        );
+        if (results.length > 0) {
+          this.postMotherRoomNotice(
+            run,
+            `工作流 ${run.runId} 已完成开发阶段（${run.options.useWorktree ? "独立 worktree 并行" : "工作区串行"}）。\n\n依据：${results.map((r) => `${STAGE_LABEL_ZH[r.role]}已完成`).join("、")}。\n\n下一步：自动进入第 ${run.currentRound} 轮独立代码审阅。`,
+            "dev_done",
+          );
+        }
       }
 
       // Optional explicit repair entry (from gate decision or finalize request_changes)
@@ -1478,7 +1715,18 @@ export class WorkflowRunner {
           ctx,
         );
         if (!repairOk.ok) {
-          if (!repairOk.aborted) failToHumanGate(repairOk.error || "定向返修失败");
+          if (!repairOk.aborted) {
+            if (repairOk.exhausted && repairOk.failedStage) {
+              openSwitchGate(
+                repairOk.failedStage,
+                "repair",
+                repairOk.error || "定向返修失败",
+                repairOk.triedCandidates,
+              );
+            } else {
+              failToHumanGate(repairOk.error || "定向返修失败");
+            }
+          }
           return;
         }
       }
@@ -1534,7 +1782,16 @@ export class WorkflowRunner {
 
           if (!reviewRes.ok) {
             if (!reviewRes.aborted) {
-              failToHumanGate(`审阅阶段失败（严禁降级为 PASS）：${reviewRes.error}`);
+              if (reviewRes.exhausted) {
+                openSwitchGate(
+                  "review",
+                  "review",
+                  `审阅阶段失败（严禁降级为 PASS）：${reviewRes.error}`,
+                  reviewRes.triedCandidates,
+                );
+              } else {
+                failToHumanGate(`审阅阶段失败（严禁降级为 PASS）：${reviewRes.error}`);
+              }
             }
             return;
           }
@@ -1727,7 +1984,16 @@ export class WorkflowRunner {
             );
             if (!repairRes.ok) {
               if (!repairRes.aborted) {
-                failToHumanGate(repairRes.error || "自动返修阶段失败");
+                if (repairRes.exhausted && repairRes.failedStage) {
+                  openSwitchGate(
+                    repairRes.failedStage,
+                    "repair",
+                    repairRes.error || "自动返修阶段失败",
+                    repairRes.triedCandidates,
+                  );
+                } else {
+                  failToHumanGate(repairRes.error || "自动返修阶段失败");
+                }
               }
               return;
             }
@@ -1796,7 +2062,16 @@ export class WorkflowRunner {
       const summaryRes = await this.executeStageWithFailover(run, "summary", summaryPrompt, ctx);
       if (!summaryRes.ok) {
         if (!summaryRes.aborted) {
-          failToHumanGate(`最终总结阶段失败：${summaryRes.error}`);
+          if (summaryRes.exhausted) {
+            openSwitchGate(
+              "summary",
+              "summary",
+              `最终总结阶段失败：${summaryRes.error}`,
+              summaryRes.triedCandidates,
+            );
+          } else {
+            failToHumanGate(`最终总结阶段失败：${summaryRes.error}`);
+          }
         }
         return;
       }
@@ -1857,7 +2132,14 @@ export class WorkflowRunner {
       includeNotes?: boolean;
     },
     ctx: RunExecutionContext,
-  ): Promise<{ ok: boolean; error?: string; aborted?: boolean }> {
+  ): Promise<{
+    ok: boolean;
+    error?: string;
+    aborted?: boolean;
+    exhausted?: boolean;
+    failedStage?: WorkflowStageId;
+    triedCandidates?: WorkflowModelCandidate[];
+  }> {
     run.currentStage = "repair";
     this.persistRun(run);
 
@@ -1875,7 +2157,16 @@ export class WorkflowRunner {
         this.buildResearchPrompt(run, contractNote || "请核对并修订前后端接口契约"),
         ctx,
       );
-      if (!res.ok) return { ok: false, error: res.error, aborted: res.aborted };
+      if (!res.ok) {
+        return {
+          ok: false,
+          error: res.error,
+          aborted: res.aborted,
+          exhausted: res.exhausted,
+          failedStage: res.failedStage || "research",
+          triedCandidates: res.triedCandidates,
+        };
+      }
       run.stages.research.contractVersion = (run.stages.research.contractVersion || 1) + 1;
       contractUpdated = true;
       this.persistRun(run);
@@ -1886,7 +2177,15 @@ export class WorkflowRunner {
     const needFrontend =
       !run.options.skipFrontend && (input.owners.includes("frontend") || contractUpdated);
 
-    const repairTasks: Array<() => Promise<{ ok: boolean; error?: string; aborted?: boolean }>> = [];
+    type RepairTaskResult = {
+      ok: boolean;
+      error?: string;
+      aborted?: boolean;
+      exhausted?: boolean;
+      failedStage?: WorkflowStageId;
+      triedCandidates?: WorkflowModelCandidate[];
+    };
+    const repairTasks: Array<() => Promise<RepairTaskResult>> = [];
     if (needBackend) {
       repairTasks.push(async () => {
         run.stages.backend.status = "awaiting_repair";
@@ -1902,7 +2201,14 @@ export class WorkflowRunner {
           }),
           ctx,
         );
-        return { ok: r.ok, error: r.ok ? undefined : r.error, aborted: !r.ok ? r.aborted : false };
+        return {
+          ok: r.ok,
+          error: r.ok ? undefined : r.error,
+          aborted: !r.ok ? r.aborted : false,
+          exhausted: !r.ok ? r.exhausted : false,
+          failedStage: !r.ok ? r.failedStage || "backend" : undefined,
+          triedCandidates: !r.ok ? r.triedCandidates : undefined,
+        };
       });
     }
     if (needFrontend) {
@@ -1920,7 +2226,14 @@ export class WorkflowRunner {
           }),
           ctx,
         );
-        return { ok: r.ok, error: r.ok ? undefined : r.error, aborted: !r.ok ? r.aborted : false };
+        return {
+          ok: r.ok,
+          error: r.ok ? undefined : r.error,
+          aborted: !r.ok ? r.aborted : false,
+          exhausted: !r.ok ? r.exhausted : false,
+          failedStage: !r.ok ? r.failedStage || "frontend" : undefined,
+          triedCandidates: !r.ok ? r.triedCandidates : undefined,
+        };
       });
     }
 
@@ -1929,7 +2242,7 @@ export class WorkflowRunner {
     const results = run.options.useWorktree
       ? await Promise.all(repairTasks.map((fn) => fn()))
       : await (async () => {
-          const out: Array<{ ok: boolean; error?: string; aborted?: boolean }> = [];
+          const out: RepairTaskResult[] = [];
           for (const fn of repairTasks) {
             const one = await fn();
             out.push(one);
@@ -1985,6 +2298,7 @@ export class WorkflowRunner {
     choice: WorkflowGateChoice;
     decidedBy: WorkflowGateDecidedBy;
     reason?: string;
+    switchModel?: WorkflowModelCandidate;
   }): Promise<{ ok: boolean; statusCode: number; message: string; run?: WorkflowRunState }> {
     const run = this.runs.get(input.runId);
     if (!run) {
@@ -2051,6 +2365,42 @@ export class WorkflowRunner {
       };
     }
 
+    let normalizedSwitchModel: WorkflowModelCandidate | undefined;
+    if (input.choice === "switch-model") {
+      if (!gate.failedStage) {
+        return {
+          ok: false,
+          statusCode: 400,
+          message: `当前关口未记录失败阶段，无法执行 switch-model。`,
+        };
+      }
+      const mode = input.switchModel?.mode?.trim() || "";
+      const model = input.switchModel?.model?.trim() || "";
+      if (!mode || !model) {
+        return {
+          ok: false,
+          statusCode: 400,
+          message: `选择 switch-model 时必须提供有效的 switchModel（包含 mode 与 model）。`,
+        };
+      }
+      if (this.deps.getEnabledModes) {
+        const enabled = this.deps.getEnabledModes();
+        if (!enabled.has(mode)) {
+          return {
+            ok: false,
+            statusCode: 400,
+            message: `目标接替模型的引擎模式「${mode}」当前未启用，请选择已启用的模式。`,
+          };
+        }
+      }
+      normalizedSwitchModel = {
+        mode,
+        model,
+        ...(input.switchModel?.baseUrl?.trim() ? { baseUrl: input.switchModel.baseUrl.trim() } : {}),
+        ...(input.switchModel?.effort ? { effort: input.switchModel.effort } : {}),
+      };
+    }
+
     const decision: WorkflowGateDecision = {
       gateId: gate.gateId,
       ...(gate.gateKind ? { gateKind: gate.gateKind } : {}),
@@ -2058,6 +2408,7 @@ export class WorkflowRunner {
       choice: input.choice,
       decidedBy: input.decidedBy,
       ...(input.reason?.trim() ? { reason: input.reason.trim() } : {}),
+      ...(normalizedSwitchModel ? { switchModel: normalizedSwitchModel } : {}),
       ...(gate.authority ? { authority: gate.authority.authority } : {}),
       ...(gate.authority ? { mustEscalateToHuman: gate.authority.mustEscalateToHuman } : {}),
       ...(gate.authority?.escalationReasons?.length
@@ -2177,6 +2528,28 @@ export class WorkflowRunner {
         owners: ["contract"],
         instruction: decision.reason,
       });
+    } else if (input.choice === "switch-model" && gate.failedStage && normalizedSwitchModel) {
+      const targetStage = gate.failedStage;
+      run.options.models = {
+        ...(run.options.models || {}),
+        [targetStage]: normalizedSwitchModel,
+      };
+      run.stages[targetStage].status = "pending";
+      run.stages[targetStage].queueReason = null;
+      this.persistRun(run);
+      this.postMotherRoomNotice(
+        run,
+        `工作流 ${run.runId} 已按主人选择切换阶段「${STAGE_LABEL_ZH[targetStage]}」模型为 ${normalizedSwitchModel.mode}/${normalizedSwitchModel.model}，正在复用原工作区接替继续。`,
+        "gate_switch_model",
+      );
+      this.launchPipelineLoop(run.runId, this.resolveRetryEntryPoint(run, gate));
+    } else if (input.choice === "retry") {
+      if (gate.failedStage) {
+        run.stages[gate.failedStage].status = "pending";
+        run.stages[gate.failedStage].queueReason = null;
+        this.persistRun(run);
+      }
+      this.launchPipelineLoop(run.runId, this.resolveRetryEntryPoint(run, gate));
     }
 
     return {
@@ -2187,7 +2560,56 @@ export class WorkflowRunner {
     };
   }
 
+  private resolveRetryEntryPoint(
+    run: WorkflowRunState,
+    gate?: WorkflowGateState,
+  ):
+    | "research"
+    | "dev"
+    | "review"
+    | "summary"
+    | { kind: "repair"; owners: Array<"contract" | "backend" | "frontend">; instruction?: string; includeNotes?: boolean } {
+    const ep = gate?.failedEntryPoint;
+    if (ep === "research" || ep === "dev" || ep === "review" || ep === "summary") {
+      return ep;
+    }
+    if (ep === "repair") {
+      const owners: Array<"contract" | "backend" | "frontend"> = [];
+      if (gate?.failedStage === "research") owners.push("contract");
+      else if (gate?.failedStage === "backend") owners.push("backend");
+      else if (gate?.failedStage === "frontend") owners.push("frontend");
+      else {
+        if (!run.options.skipBackend && run.stages.backend.status !== "done") owners.push("backend");
+        if (!run.options.skipFrontend && run.stages.frontend.status !== "done") owners.push("frontend");
+      }
+      if (owners.length > 0) {
+        return { kind: "repair", owners };
+      }
+      return "review";
+    }
+    if (run.currentStage === "summary") return "summary";
+    if (run.currentStage === "review") return "review";
+    if (run.currentStage === "repair") {
+      const owners: Array<"contract" | "backend" | "frontend"> = [];
+      if (!run.options.skipBackend && run.stages.backend.status !== "done") owners.push("backend");
+      if (!run.options.skipFrontend && run.stages.frontend.status !== "done") owners.push("frontend");
+      if (owners.length > 0) {
+        return { kind: "repair", owners };
+      }
+      return "review";
+    }
+    if (run.currentStage === "dev") {
+      return run.stages.research.status === "done" ? "dev" : "research";
+    }
+    return run.stages.research.status === "done" ? "dev" : "research";
+  }
+
   async resumeRun(runId: string): Promise<{ ok: boolean; statusCode: number; message: string; run?: WorkflowRunState }> {
+    const pendingTimer = this.pendingAutoResumeTimers.get(runId);
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      this.pendingAutoResumeTimers.delete(runId);
+    }
     const run = this.runs.get(runId);
     if (!run) {
       return { ok: false, statusCode: 404, message: `未找到工作流 run：${runId}` };
@@ -2214,27 +2636,24 @@ export class WorkflowRunner {
     run.pauseReason = null;
     this.persistRun(run);
 
-    let entry: "research" | "dev" | "review" | "summary" = "research";
-    if (run.currentStage === "summary") {
-      entry = "summary";
-    } else if (run.currentStage === "review") {
-      entry = "review";
-    } else if (run.currentStage === "dev" || run.currentStage === "repair") {
-      entry = run.stages.research.status === "done" ? "dev" : "research";
-    } else if (run.stages.research.status === "done") {
-      entry = "dev";
-    }
+    const entry = this.resolveRetryEntryPoint(run);
+    const entryLabel = typeof entry === "string" ? entry : `repair(${entry.owners.join(",")})`;
 
     this.launchPipelineLoop(run.runId, entry);
     return {
       ok: true,
       statusCode: 200,
-      message: `工作流 ${runId} 已从「${entry}」阶段恢复执行。`,
+      message: `工作流 ${runId} 已从「${entryLabel}」阶段恢复执行。`,
       run: structuredClone(run),
     };
   }
 
   async stopRun(runId: string, reason?: string): Promise<{ ok: boolean; statusCode: number; message: string; run?: WorkflowRunState }> {
+    const pendingTimer = this.pendingAutoResumeTimers.get(runId);
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      this.pendingAutoResumeTimers.delete(runId);
+    }
     const run = this.runs.get(runId);
     if (!run) {
       return { ok: false, statusCode: 404, message: `未找到工作流 run：${runId}` };

@@ -97,7 +97,7 @@ export function ComposerContextMeter({
           {ready && (
             <>
               <span className="tabular-nums @max-[420px]:hidden">{ringText}</span>
-              <span className="tabular-nums text-slate-400 @max-[560px]:hidden" aria-hidden="true">
+              <span className="tabular-nums text-slate-400 @max-[460px]:hidden" aria-hidden="true">
                 {isZh ? `缓存 ${cacheText}` : `cache ${cacheText}`}
               </span>
             </>

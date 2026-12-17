@@ -19,6 +19,9 @@ export type ManagerDispatchMode = "allow" | "ask";
 
 export type CreatedEmployeePresetPolicy = "inherit" | PermissionProfilePreset;
 
+/** Matches any room currently at the user tier. Valid only as a fixed-route source. */
+export const FIXED_ROUTE_ANY_USER = "*:user";
+
 export interface FixedRouteRule {
   fromRoomId: string;
   toRoomId: string;
@@ -31,7 +34,7 @@ export interface WorkspaceGovernanceConfig {
   defaultManagerMode: ManagerDispatchMode;
   /** Default permission preset for new employees created by a manager via tedcub_workspace.create. */
   createdEmployeeDefaultPreset: CreatedEmployeePresetPolicy;
-  /** Controlled one-way manager-to-manager fixed route whitelist (validated as a strict DAG). */
+  /** One-way whitelist for wakes into manager rooms (validated as a strict DAG). */
   fixedRoutes?: FixedRouteRule[];
 }
 

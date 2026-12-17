@@ -24,15 +24,17 @@ export const AGY_PLUGIN_PRESET_MODELS = [
 ];
 
 export const CLAUDE_CLI_PRESET_MODELS = [
-  "claude-sonnet-4-5",
-  "claude-opus-4-1",
-  "claude-haiku-4-5",
+  "claude-opus-5-5",
+  "claude-sonnet-5-5",
+  "default",
 ];
 
 export const CODEX_CLI_PRESET_MODELS = [
-  "gpt-5.3-codex",
-  "gpt-5.2-codex",
-  "o4-mini",
+  "gpt-6.2-sol",
+  "gpt-6.3-astra",
+  "gpt-6.2-astra",
+  "gpt-6.1-terra",
+  "default",
 ];
 
 export const OPENCODE_CLI_PRESET_MODELS = [
@@ -110,7 +112,7 @@ export const BUILTIN_PROVIDER_PLUGINS: ProviderPluginDescriptor[] = [
       "Bridges your signed-in local Claude Code CLI (`stream-json`) with zero extra API keys and seamless segment session resume.",
     descriptionZh:
       "直接桥接本机已登录的 Claude Code CLI（stream-json 流式模式），零额外 API 密钥，自动同步 Tedcub 分段会话接力。",
-    defaultModel: "claude-sonnet-4-5",
+    defaultModel: "claude-opus-5-5",
     presetModels: CLAUDE_CLI_PRESET_MODELS,
     capabilities: {
       streamingThought: true,
@@ -137,7 +139,7 @@ export const BUILTIN_PROVIDER_PLUGINS: ProviderPluginDescriptor[] = [
       "Bridges your local OpenAI Codex CLI (`codex exec --json`) with live step streaming and thread resume per segment.",
     descriptionZh:
       "直接桥接本机已登录的 OpenAI Codex CLI（codex exec --json），支持实时步骤流与段内 thread 续接。",
-    defaultModel: "gpt-5.3-codex",
+    defaultModel: "gpt-6.2-sol",
     presetModels: CODEX_CLI_PRESET_MODELS,
     capabilities: {
       streamingThought: true,

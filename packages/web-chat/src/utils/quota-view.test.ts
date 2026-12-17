@@ -1,13 +1,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  computeQuotaPace,
   formatBalance,
+  formatQuotaPaceTooltip,
   formatQuotaReadError,
   formatQuotaUsed,
   formatRelativeAgo,
   formatResetCountdown,
   formatQuotaShort,
+  groupQuotaOverview,
+  isQuotaPlaceholder,
+  isQuotaPoolDisabled,
+  isQuotaWindowNotApplicable,
   parseQuotaSnapshot,
+  parseQuotaWindowDurationMs,
   quotaAlertLevel,
   quotaEmptyState,
   quotaTone,
@@ -315,4 +322,173 @@ test("parseQuotaSnapshot parses real backend QuotaMonitor.snapshot() entries[] +
 
   assert.equal(quotaAlertLevel(snap.items), "exhausted");
   assert.equal(quotaAlertLevel(snap.items.filter((i) => !i.disabled)), "low");
+});
+
+const THREE_P_5H = {
+  name: "Five Hour Limit Remaining",
+  windowKey: "5h",
+  disabled: true,
+  // Older snapshots retained these placeholder percentages on disabled windows.
+  remainingPercent: 100,
+  usedPercent: 0,
+  resetsAt: "2026-12-17T10:00:00.000Z",
+};
+
+const DUAL_POOL_SNAPSHOT = {
+  entries: [
+    {
+      id: "agy-3p",
+      source: "agy",
+      kind: "subscription",
+      windows: [
+        { name: "Weekly Limit Remaining", windowKey: "weekly", remainingPercent: 0, usedPercent: 100 },
+        THREE_P_5H,
+      ],
+    },
+    {
+      id: "agy-gemini",
+      source: "agy",
+      kind: "subscription",
+      windows: [
+        { name: "Weekly Limit Remaining", windowKey: "weekly", remainingPercent: 48, usedPercent: 52 },
+        { name: "Five Hour Limit Remaining", windowKey: "5h", remainingPercent: 98, usedPercent: 2 },
+      ],
+    },
+  ],
+};
+
+test("Antigravity expands both model pools into distinct weekly and five-hour windows", () => {
+  const { items } = parseQuotaSnapshot(DUAL_POOL_SNAPSHOT);
+  assert.deepEqual(items.map(({ provider, pool, window, remainingPercent, usedPercent }) =>
+    [provider, pool, window, remainingPercent, usedPercent]), [
+    ["agy", "3p", "7d", 0, 100],
+    ["agy", "3p", "5h", null, null],
+    ["agy", "gemini", "7d", 48, 52],
+    ["agy", "gemini", "5h", 98, 2],
+  ]);
+  assert.equal(items.find((item) => item.pool === "3p" && item.window === "5h")?.resetsAt, THREE_P_5H.resetsAt);
+});
+
+test("a disabled five-hour window has neutral text and leaves the alert to weekly exhaustion", () => {
+  const { items } = parseQuotaSnapshot(DUAL_POOL_SNAPSHOT);
+  const weekly = items.find((item) => item.pool === "3p" && item.window === "7d")!;
+  const disabled = items.find((item) => item.pool === "3p" && item.window === "5h")!;
+  const [legacy] = parseQuotaSnapshot({ items: [{
+    ...THREE_P_5H, provider: "agy", pool: "3p", window: "5h", status: "exhausted",
+  }] }).items;
+
+  for (const item of [disabled, legacy]) {
+    assert.equal(quotaAlertLevel([item]), null);
+    assert.equal(quotaTone(item), "neutral");
+    assert.equal(item.remainingPercent, null);
+    assert.equal(item.usedPercent, null);
+    assert.equal(isQuotaWindowNotApplicable(item), true);
+    assert.equal(isQuotaPoolDisabled(item), false);
+    assert.equal(formatQuotaShort(item, true), "暂不适用");
+    assert.equal(formatQuotaShort(item, false), "N/A");
+    assert.equal(formatQuotaUsed(item, true), null);
+    assert.equal(formatQuotaUsed(item, false), null);
+  }
+  assert.equal(quotaAlertLevel([disabled, weekly]), "exhausted");
+});
+
+test("composer routes Orchestrator to Gemini and puts real weekly readings before five-hour readings", () => {
+  const { items } = parseQuotaSnapshot(DUAL_POOL_SNAPSHOT);
+  const reversed = [...items].reverse();
+  for (const model of ["antigravity/Orchestrator-Neon", "antigravity/gemini-4-neon"]) {
+    assert.deepEqual(resolveQuotaTarget("gemini-cli", model), { provider: "agy", pool: "gemini" });
+    assert.deepEqual(selectComposerQuotaItems(reversed, "gemini-cli", model).map((item) =>
+      [item.pool, item.window, formatQuotaShort(item, false)]), [
+      ["gemini", "7d", "48%"],
+      ["gemini", "5h", "98%"],
+    ]);
+  }
+  for (const model of ["claude-opus-5-5", "gpt-5.5"]) {
+    assert.deepEqual(resolveQuotaTarget("gemini-cli", model), { provider: "agy", pool: "3p" });
+    assert.deepEqual(selectComposerQuotaItems(reversed, "gemini-cli", model).map((item) =>
+      [item.pool, item.window, formatQuotaShort(item, true)]), [
+      ["3p", "7d", "0%"],
+      ["3p", "5h", "暂不适用"],
+    ]);
+  }
+});
+
+test("quota overview orders Gemini before Claude / GPT and five hours before seven days", () => {
+  const { items } = parseQuotaSnapshot(DUAL_POOL_SNAPSHOT);
+  const { windows } = groupQuotaOverview(items);
+  assert.deepEqual(windows.map(({ label, items: groupItems }) =>
+    [label, groupItems.map(({ window }) => window)]), [
+    ["Antigravity · Gemini Models", ["5h", "7d"]],
+    ["Antigravity · Claude / GPT Models", ["5h", "7d"]],
+  ]);
+});
+
+test("overview and composer hide unmetered entries while retaining zero balances and collection errors", () => {
+  const { items } = parseQuotaSnapshot({ entries: [
+    { id: "opencode-zen-free", source: "magpie", kind: "subscription", windows: [] },
+    { id: "deepseek", source: "magpie", kind: "balance", windows: [], balance: 0 },
+    { id: "xiaomi", source: "magpie", kind: "plan", windows: [], readError: "invalid_response", stale: true },
+  ] });
+  const free = items.find((item) => item.provider === "opencode-zen-free")!;
+  assert.equal(isQuotaPlaceholder(free), true);
+  assert.deepEqual(selectComposerQuotaItems(items, "openai-compatible", "opencode-zen-free/example"), []);
+  const { windows, balances } = groupQuotaOverview(items);
+  assert.deepEqual(windows, []);
+  assert.deepEqual(balances.map(({ provider, balance, readError }) => [provider, balance, readError]), [
+    ["deepseek", 0, null],
+    ["xiaomi", null, "invalid_response"],
+  ]);
+});
+
+test("computeQuotaPace calculates reset-time tick position and slow/steady/fast pace", () => {
+  const now = Date.parse("2026-12-17T00:00:00.000Z");
+  assert.equal(parseQuotaWindowDurationMs("5h"), 5 * 3_600_000);
+  assert.equal(parseQuotaWindowDurationMs("7d"), 7 * 86_400_000);
+  assert.equal(parseQuotaWindowDurationMs("credits"), null);
+
+  // 5h window: 2.5h left -> 50% time remaining
+  const resetHalf5h = "2026-12-17T02:30:00.000Z";
+  const slow = computeQuotaPace(
+    { kind: "window", window: "5h", resetsAt: resetHalf5h, remainingPercent: 80, disabled: false },
+    now,
+  )!;
+  assert.equal(Math.round(slow.remainingTimePercent), 50);
+  assert.equal(Math.round(slow.elapsedTimePercent), 50);
+  assert.equal(slow.pace, "slow");
+  assert.match(formatQuotaPaceTooltip(slow, 80, true), /偏慢/);
+
+  const steady = computeQuotaPace(
+    { kind: "window", window: "5h", resetsAt: resetHalf5h, remainingPercent: 52, disabled: false },
+    now,
+  )!;
+  assert.equal(steady.pace, "steady");
+
+  // 7d window: 5.6d left -> 80% time remaining, but only 45% quota left -> fast
+  const reset7d = new Date(now + 5.6 * 86_400_000).toISOString();
+  const fast = computeQuotaPace(
+    { kind: "window", window: "7d", resetsAt: reset7d, remainingPercent: 45, disabled: false },
+    now,
+  )!;
+  assert.equal(Math.round(fast.remainingTimePercent), 80);
+  assert.equal(Math.round(fast.elapsedTimePercent), 20);
+  assert.equal(fast.pace, "fast");
+  assert.match(formatQuotaPaceTooltip(fast, 45, true), /偏快/);
+
+  // Edge cases return null: disabled, balance, past reset, reset beyond window duration
+  assert.equal(
+    computeQuotaPace({ kind: "window", window: "5h", resetsAt: resetHalf5h, remainingPercent: 50, disabled: true }, now),
+    null,
+  );
+  assert.equal(
+    computeQuotaPace({ kind: "balance", window: "5h", resetsAt: resetHalf5h, remainingPercent: 50, disabled: false }, now),
+    null,
+  );
+  assert.equal(
+    computeQuotaPace({ kind: "window", window: "5h", resetsAt: "2026-12-16T23:00:00.000Z", remainingPercent: 50, disabled: false }, now),
+    null,
+  );
+  assert.equal(
+    computeQuotaPace({ kind: "window", window: "5h", resetsAt: reset7d, remainingPercent: 50, disabled: false }, now),
+    null,
+  );
 });

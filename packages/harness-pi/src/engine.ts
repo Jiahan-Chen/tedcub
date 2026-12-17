@@ -111,6 +111,7 @@ import {
   planSignature,
 } from "./plan-parser.js";
 import {
+  buildPiModel as buildBasePiModel,
   ConversationSummaryService,
   type EnhancedSummaryBaton,
   type GenerateSummaryOptions,
@@ -366,31 +367,13 @@ function toPiHistory(
 }
 
 function buildPiModel(config: LlmRuntimeConfig): Model<any> {
-  if (config.apiProtocol === "anthropic-messages") {
-    return {
-      id: config.model || "scaledown/toolcall:free",
-      name: config.model || "scaledown/toolcall:free",
-      api: "anthropic-messages",
-      provider: "anthropic",
-      baseUrl: config.baseUrl.replace(/\/v1\/?$/, "") || "http://127.0.0.1:8787",
-      reasoning: false,
-      input: ["text"],
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      contextWindow: config.contextWindow ?? 200000,
-      maxTokens: 4096,
-    };
-  }
+  const base = buildBasePiModel(config);
   return {
-    id: config.model || "gpt-4o-mini",
-    name: config.model || "gpt-4o-mini",
-    api: "openai-completions",
-    provider: "openai",
-    baseUrl: config.baseUrl || "https://api.openai.com/v1",
-    reasoning: config.mode === "openai-compatible" && config.effort !== undefined,
-    input: ["text"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: config.contextWindow ?? 128000,
-    maxTokens: 4096,
+    ...base,
+    ...(config.contextWindow !== undefined ? { contextWindow: config.contextWindow } : {}),
+    ...(config.apiProtocol !== "anthropic-messages"
+      ? { reasoning: config.mode === "openai-compatible" && config.effort !== undefined }
+      : {}),
   };
 }
 
@@ -3884,6 +3867,7 @@ export class ChatSopEngine {
     let outputTokens = 0;
     let cacheReadTokens = 0;
     let lastStepUsage: StepTokenUsage | undefined;
+    let lastTurnUsage: StepTokenUsage | undefined;
     let measuredContextWindow: number | undefined;
     let measuredInputTokens = 0;
     let measuredCacheReadTokens = 0;
@@ -4041,6 +4025,7 @@ export class ChatSopEngine {
         outputTokens = 0;
         cacheReadTokens = 0;
         lastStepUsage = undefined;
+        lastTurnUsage = undefined;
         measuredContextWindow = undefined;
         measuredInputTokens = 0;
         measuredCacheReadTokens = 0;
@@ -4785,8 +4770,9 @@ export class ChatSopEngine {
       cacheReadTokens = cliRes.cacheReadTokens || 0;
       watermarkCacheReadTokens = cliRes.cacheReadTokens || 0;
       lastStepUsage = cliRes.lastStepUsage;
+      lastTurnUsage = cliRes.turnUsage ?? lastStepUsage;
       measuredContextWindow = cliRes.contextWindow;
-      const cliUsage = cliRes.turnUsage ?? lastStepUsage;
+      const cliUsage = lastTurnUsage;
       if (cliUsage) {
         measuredInputTokens = cliUsage.freshInputTokens + cliUsage.cacheReadTokens;
         measuredCacheReadTokens = cliUsage.cacheReadTokens;
@@ -4958,6 +4944,7 @@ export class ChatSopEngine {
             onFileMutation: recordPreImageMutation,
             personaId: context.persona.id,
             profile: resolvedToolProfile,
+            userText,
             enableScheduler: schedulerEnabled,
             iosSimulatorPlugin: this.iosSimulatorPlugin || undefined,
             coreCapabilities: this.coreCapabilities || undefined,
@@ -6325,6 +6312,7 @@ export class ChatSopEngine {
       usageSemantics: providerUsageSemantics,
       contextUsage: {
         model: turnModelInfo.model, provider: turnModelInfo.provider, lastStep: lastStepUsage,
+        ...(lastTurnUsage ? { lastTurn: lastTurnUsage } : {}),
         segmentInputTokens: measuredInputTokens, segmentCacheReadTokens: measuredCacheReadTokens,
         contextWindow: measuredContextWindow ?? turnLlmConfig.contextWindow,
       },

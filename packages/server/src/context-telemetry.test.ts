@@ -30,3 +30,25 @@ test("estimated and empty contexts have no fabricated hit rate", () => {
   assert.equal(telemetry.isEstimated, true);
   assert.equal(buildContextTelemetry({ ...segment, estimatedTokens: NaN }, 0, 0).promptTokens, 0);
 });
+
+test("turn-only usage computes cache hit rate without inflating promptTokens", () => {
+  const telemetry = buildContextTelemetry({
+    ...segment,
+    estimatedTokens: 25_000,
+    contextUsage: {
+      model: "gemini-4-hydrogen-high",
+      provider: "gemini-cli",
+      lastTurn: { freshInputTokens: 60_000, cacheReadTokens: 340_000, outputTokens: 2_500 },
+      segmentInputTokens: 400_000,
+      segmentCacheReadTokens: 340_000,
+    },
+  }, 1_000_000, 200_000);
+  assert.equal(telemetry.promptTokens, 25_000);
+  assert.equal(telemetry.contextPercent, 2.5);
+  assert.equal(telemetry.softLimitPercent, 12.5);
+  assert.equal(telemetry.cacheHitRate, 0.85);
+  assert.equal(telemetry.segmentCacheHitRate, 0.85);
+  assert.equal(telemetry.cacheReadTokens, 340_000);
+  assert.equal(telemetry.freshInputTokens, 60_000);
+  assert.equal(telemetry.isEstimated, true);
+});

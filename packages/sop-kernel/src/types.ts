@@ -276,6 +276,7 @@ export interface ChatMessage {
     reason?: string;
     /** Cross-room fixed-route handoff metadata (anti-echo circuit breaker). */
     fixedRoute?: boolean;
+    viaFixedRoute?: boolean;
     routeChain?: string[];
     routeHop?: number;
     /** Manager-room bookkeeping lines written by tedcub_workspace (zero-token, never wake an AI). */
@@ -296,6 +297,7 @@ export interface SegmentContextUsage {
   model: string;
   provider: string;
   lastStep?: StepTokenUsage;
+  lastTurn?: StepTokenUsage;
   segmentInputTokens: number;
   segmentCacheReadTokens: number;
   contextWindow?: number;
@@ -854,8 +856,19 @@ export type WorkflowGateChoice =
   | "instruct-contract"
   | "stop"
   | "retry"
+  | "switch-model"
   | "continue"
   | "provide-input";
+
+export type WorkflowFailureCategory =
+  | "quota_or_billing"
+  | "safety_refusal"
+  | "auth_or_access"
+  | "empty_output"
+  | "turn_aborted"
+  | "validation_failed"
+  | "provider_error"
+  | "server_restarted";
 
 export type WorkflowGateDecidedBy = "project-bot" | "human";
 
@@ -1007,6 +1020,12 @@ export interface WorkflowGateState {
   evolution?: WorkflowRoundEvolution;
   authority?: WorkflowGateAuthority;
   rejectedBotAnswers?: WorkflowRejectedBotAnswer[];
+  /** Stage that exhausted all candidates (set on `switch` gates). */
+  failedStage?: WorkflowStageId;
+  /** Pipeline phase to resume from after resolving a `switch` gate. */
+  failedEntryPoint?: "research" | "dev" | "review" | "summary" | "repair";
+  /** Suggested alternative model candidates for `switch-model` gate resolution. */
+  switchCandidates?: WorkflowModelCandidate[];
 }
 
 export interface WorkflowGateDecision {
@@ -1016,6 +1035,7 @@ export interface WorkflowGateDecision {
   choice: WorkflowGateChoice;
   decidedBy: WorkflowGateDecidedBy;
   reason?: string;
+  switchModel?: WorkflowModelCandidate;
   authority?: WorkflowGateDecidedBy;
   mustEscalateToHuman?: boolean;
   escalationReasons?: string[];
@@ -1030,6 +1050,7 @@ export interface WorkflowStageAttempt {
   model: string;
   effort?: ThinkingEffort;
   outcome: "running" | "ok" | "failed" | "superseded" | "aborted";
+  failureCategory?: WorkflowFailureCategory;
   error: string | null;
   startedAt: string;
   completedAt: string | null;
@@ -1082,6 +1103,8 @@ export interface WorkflowRunOptions {
   maxBotAutoHandoffRetries?: number;
   maxBotAutoLongTaskContinues?: number;
   /** Phase 2: stage dual-track skill merge mode and per-stage overrides. */
+  /** Auto-resume runs interrupted mid-stage after server restart (default true when engine is configured). */
+  autoResumeAfterRestart?: boolean;
   skillMode?: WorkflowSkillMode;
   skills?: Partial<Record<WorkflowStageId, WorkflowStageSkillsInput>>;
   /** Optional per-stage model candidate override for this single run. */
@@ -1417,7 +1440,7 @@ export interface ScheduledTask {
   lastError?: string;
   viewedAt?: string | null;
   createdBy: "user" | "ai";
-  /** Cross-room fixed-route handoff metadata (persisted on scheduled wakes to preserve anti-echo chain). */
+  /** Provenance of the scheduled wake. `fixedRoute` records whether the whitelist was required. */
   fixedRoute?: boolean;
   fromRoomId?: string;
   fromPersonaName?: string;

@@ -77,8 +77,8 @@ const SOURCE_LABELS: Record<string, string> = {
 };
 
 const ENTRY_METADATA: Record<string, { provider: string; pool: string | null; label: string }> = {
-  "agy-gemini": { provider: "agy", pool: "gemini", label: "Antigravity · Gemini" },
-  "agy-3p": { provider: "agy", pool: "3p", label: "Antigravity · 3P" },
+  "agy-gemini": { provider: "agy", pool: "gemini", label: "Antigravity · Gemini Models" },
+  "agy-3p": { provider: "agy", pool: "3p", label: "Antigravity · Claude / GPT Models" },
   claude: { provider: "claude", pool: null, label: "Claude" },
   codex: { provider: "codex", pool: null, label: "Codex" },
   deepseek: { provider: "deepseek", pool: null, label: "DeepSeek" },
@@ -154,12 +154,14 @@ function parseItem(raw: unknown, source: Omit<QuotaSourceView, "items">, idx: nu
   const balance = parsedBal.balance;
   const total = num(r.total);
   const disabled = r.disabled === true;
+  const window = normalizeWindowTag(str(r.window), null);
   let remaining: number | null = null;
-  const remRaw = num(r.remainingPercent);
-  const usedRaw = num(r.usedPercent);
+  // Disabled windows carry placeholder fractions (agy reports remaining_fraction: 1); never surface them.
+  const remRaw = disabled ? null : num(r.remainingPercent);
+  const usedRaw = disabled ? null : num(r.usedPercent);
   if (remRaw !== null) remaining = clampPct(remRaw);
   else if (usedRaw !== null) remaining = clampPct(100 - usedRaw);
-  else if (kind === "balance" && balance !== null && total !== null && total > 0) {
+  else if (!disabled && kind === "balance" && balance !== null && total !== null && total > 0) {
     remaining = clampPct((balance / total) * 100);
   }
   let status: QuotaItemView["status"] =
@@ -167,7 +169,7 @@ function parseItem(raw: unknown, source: Omit<QuotaSourceView, "items">, idx: nu
       ? r.status
       : "unknown";
   if (disabled) {
-    status = "exhausted";
+    status = isQuotaWindowNotApplicable({ disabled, window }) ? "unknown" : "exhausted";
   } else if (status === "unknown") {
     if (remaining !== null) status = remaining <= 0 ? "exhausted" : remaining < LOW_THRESHOLD ? "low" : "ok";
     else if (kind === "balance" && balance !== null) status = balance <= 0 ? "exhausted" : "ok";
@@ -181,7 +183,7 @@ function parseItem(raw: unknown, source: Omit<QuotaSourceView, "items">, idx: nu
     kind,
     label: str(r.label) || id,
     pool: str(r.pool)?.toLowerCase() ?? null,
-    window: normalizeWindowTag(str(r.window), null),
+    window,
     remainingPercent: remaining,
     usedPercent: usedRaw === null ? null : clampPct(usedRaw),
     resetsAt: str(r.resetsAt),
@@ -273,16 +275,17 @@ function expandBackendEntry(
       const disabled = w.disabled === true;
       const isPlanResource = entryKind === "plan" || (amount !== null && limit !== null);
       let remaining: number | null = null;
-      const remRaw = num(w.remainingPercent);
-      const usedRaw = num(w.usedPercent);
+      // Disabled windows carry placeholder fractions (agy reports remaining_fraction: 1); never surface them.
+      const remRaw = disabled ? null : num(w.remainingPercent);
+      const usedRaw = disabled ? null : num(w.usedPercent);
       if (remRaw !== null) remaining = clampPct(remRaw);
       else if (usedRaw !== null) remaining = clampPct(100 - usedRaw);
-      else if (amount !== null && limit !== null && limit > 0) {
+      else if (!disabled && amount !== null && limit !== null && limit > 0) {
         remaining = clampPct((amount / limit) * 100);
       }
       let status: QuotaItemView["status"] = "unknown";
       if (disabled) {
-        status = "exhausted";
+        status = isQuotaWindowNotApplicable({ disabled, window: winTag }) ? "unknown" : "exhausted";
       } else if (remaining !== null) {
         status = remaining <= 0 ? "exhausted" : remaining < LOW_THRESHOLD ? "low" : "ok";
       } else if (amount !== null) {
@@ -441,7 +444,38 @@ export function parseQuotaSnapshot(raw: unknown): QuotaSnapshotView {
   };
 }
 
-export function quotaTone(item: Pick<QuotaItemView, "status" | "remainingPercent" | "disabled">): QuotaTone {
+type DisabledShape = Pick<QuotaItemView, "disabled"> & { window?: string | null };
+
+/** Whole pool switched off (agy group `disabled: true`, emitted as a single `windowKey: "disabled"` window). */
+export function isQuotaPoolDisabled(item: DisabledShape): boolean {
+  return item.disabled === true && (item.window == null || item.window === "disabled");
+}
+
+/**
+ * A single window (e.g. agy 3p-5h) marked `disabled: true` while the pool itself is live, typically because
+ * the weekly limit is used up. It has no meaningful percentage: render it neutral as "N/A", never as a bar.
+ */
+export function isQuotaWindowNotApplicable(item: DisabledShape): boolean {
+  return item.disabled === true && item.window != null && item.window !== "disabled";
+}
+
+/** Free / unmetered entries with no windows, no balance and no read problem (e.g. opencode-zen-free). */
+export function isQuotaPlaceholder(item: QuotaItemView): boolean {
+  return (
+    !item.disabled &&
+    item.remainingPercent === null &&
+    (item.usedPercent ?? null) === null &&
+    item.balance === null &&
+    item.total === null &&
+    !item.readError &&
+    !item.stale
+  );
+}
+
+export function quotaTone(
+  item: Pick<QuotaItemView, "status" | "remainingPercent" | "disabled"> & { window?: string | null },
+): QuotaTone {
+  if (isQuotaWindowNotApplicable(item)) return "neutral";
   if (item.disabled || item.status === "exhausted") return "exhausted";
   if (item.remainingPercent === null) return item.status === "low" ? "low" : "neutral";
   if (item.remainingPercent <= 0) return "exhausted";
@@ -474,7 +508,8 @@ export function resolveQuotaTarget(
   const m = (model || "").trim().toLowerCase();
   switch (mode) {
     case "gemini-cli":
-      return { provider: "agy", pool: m.startsWith("gemini") ? "gemini" : "3p" };
+      // Gemini and Antigravity's orchestrator models draw on the Gemini pool; Claude / GPT on the 3p pool.
+      return { provider: "agy", pool: m.includes("gemini") || m.includes("orchestrator") ? "gemini" : "3p" };
     case "claude-cli":
       return { provider: "claude", pool: null };
     case "codex-cli":
@@ -492,7 +527,10 @@ export function resolveQuotaTarget(
   }
 }
 
-/** Items relevant to the composer's current (mode, model), most constrained first. */
+/**
+ * Items relevant to the composer's current (mode, model), most constrained first:
+ * whole pool disabled -> real percentages ascending -> single-window N/A -> unknown.
+ */
 export function selectComposerQuotaItems(
   items: readonly QuotaItemView[],
   mode: string,
@@ -503,9 +541,14 @@ export function selectComposerQuotaItems(
   const matched = items.filter(
     (it) =>
       it.provider === target.provider &&
-      (target.pool === null || it.pool === null || it.pool === target.pool),
+      (target.pool === null || it.pool === null || it.pool === target.pool) &&
+      !isQuotaPlaceholder(it),
   );
-  const rank = (it: QuotaItemView) => (it.remainingPercent === null ? 101 : it.remainingPercent);
+  const rank = (it: QuotaItemView) => {
+    if (isQuotaPoolDisabled(it)) return -1;
+    if (it.remainingPercent !== null) return it.remainingPercent;
+    return isQuotaWindowNotApplicable(it) ? 101 : 102;
+  };
   return [...matched].sort((a, b) => rank(a) - rank(b));
 }
 
@@ -533,6 +576,100 @@ export function formatResetCountdown(resetsAt: string | null, nowMs: number, isZ
   if (days > 0) return isZh ? `${days}天${hours}小时后重置` : `resets in ${days}d ${hours}h`;
   if (hours > 0) return isZh ? `${hours}小时${mins}分后重置` : `resets in ${hours}h ${mins}m`;
   return isZh ? `${mins}分钟后重置` : `resets in ${mins}m`;
+}
+
+export type QuotaPace = "slow" | "steady" | "fast";
+
+export interface QuotaPaceInfo {
+  /** Position (0..100) on a remaining-quota bar representing remaining time in the reset window. */
+  remainingTimePercent: number;
+  /** Elapsed portion (0..100) of the reset window. */
+  elapsedTimePercent: number;
+  /** remainingPercent - remainingTimePercent: positive means slower/ahead, negative means faster/burning. */
+  deltaPercent: number;
+  pace: QuotaPace;
+}
+
+const PACE_STEADY_BAND = 5;
+
+export function parseQuotaWindowDurationMs(windowTag: string | null): number | null {
+  if (!windowTag) return null;
+  const s = windowTag.trim().toLowerCase();
+  if (s === "5h") return 5 * 3_600_000;
+  if (s === "7d" || s === "weekly") return 7 * 86_400_000;
+  if (s === "24h" || s === "1d" || s === "daily") return 86_400_000;
+  if (s === "30d" || s === "monthly") return 30 * 86_400_000;
+  const match = s.match(/^(\d+(?:\.\d+)?)\s*(h|d)$/);
+  if (!match) return null;
+  const value = Number(match[1]);
+  if (!Number.isFinite(value) || value <= 0) return null;
+  return match[2] === "d" ? value * 86_400_000 : value * 3_600_000;
+}
+
+/**
+ * Compute reset-window time pace for a remaining-quota progress bar:
+ * - Bar width = remainingPercent (100% -> 0%)
+ * - Tick mark = remainingTimePercent (100% -> 0%)
+ * When remainingPercent > remainingTimePercent, usage is slower than the reset clock;
+ * when remainingPercent < remainingTimePercent, usage is faster than the reset clock.
+ */
+export function computeQuotaPace(
+  item: Pick<QuotaItemView, "kind" | "window" | "resetsAt" | "remainingPercent" | "disabled">,
+  nowMs: number,
+): QuotaPaceInfo | null {
+  if (item.kind !== "window" || item.disabled || item.remainingPercent === null || !item.resetsAt) {
+    return null;
+  }
+  const durationMs = parseQuotaWindowDurationMs(item.window);
+  if (durationMs === null || durationMs <= 0) return null;
+  const resetMs = Date.parse(item.resetsAt);
+  if (!Number.isFinite(resetMs)) return null;
+  const remainingTimeMs = resetMs - nowMs;
+  if (remainingTimeMs <= 0 || remainingTimeMs > durationMs) return null;
+
+  const remainingTimePercent = clampPct((remainingTimeMs / durationMs) * 100);
+  const elapsedTimePercent = clampPct(100 - remainingTimePercent);
+  const remainingQuotaPercent = clampPct(item.remainingPercent);
+  const deltaPercent = remainingQuotaPercent - remainingTimePercent;
+
+  let pace: QuotaPace;
+  if (remainingQuotaPercent <= 0) {
+    pace = "fast";
+  } else if (deltaPercent >= PACE_STEADY_BAND) {
+    pace = "slow";
+  } else if (deltaPercent <= -PACE_STEADY_BAND) {
+    pace = "fast";
+  } else {
+    pace = "steady";
+  }
+
+  return { remainingTimePercent, elapsedTimePercent, deltaPercent, pace };
+}
+
+export const QUOTA_PACE_TEXT: Record<QuotaPace, string> = {
+  slow: "text-emerald-600",
+  steady: "text-slate-500",
+  fast: "text-amber-600",
+};
+
+export function formatQuotaPaceLabel(pace: QuotaPace, isZh: boolean): string {
+  if (pace === "slow") return isZh ? "偏慢" : "Slower";
+  if (pace === "fast") return isZh ? "偏快" : "Faster";
+  return isZh ? "适中" : "On pace";
+}
+
+export function formatQuotaPaceTooltip(
+  pace: QuotaPaceInfo,
+  remainingPercent: number,
+  isZh: boolean,
+): string {
+  const elapsed = Math.round(pace.elapsedTimePercent);
+  const timeLeft = Math.round(pace.remainingTimePercent);
+  const quotaLeft = Math.round(clampPct(remainingPercent));
+  const label = formatQuotaPaceLabel(pace.pace, isZh);
+  return isZh
+    ? `周期已过 ${elapsed}%（剩 ${timeLeft}% 时间），额度剩 ${quotaLeft}% · 用量${label}（刻度线为按重置时间应剩基准）`
+    : `${elapsed}% of window elapsed (${timeLeft}% time left), ${quotaLeft}% quota left · ${label} than pace (tick marks expected remaining)`;
 }
 
 export function formatRelativeAgo(iso: string | null, nowMs: number, isZh: boolean): string | null {
@@ -585,10 +722,66 @@ export function formatBalance(item: Pick<QuotaItemView, "balance" | "currency" |
 
 /** Short pill text for the composer: "62%" for windows/credit plans, balance string otherwise. */
 export function formatQuotaShort(item: QuotaItemView, isZh = true): string {
+  if (isQuotaWindowNotApplicable(item)) return isZh ? "暂不适用" : "N/A";
   if (item.disabled) return isZh ? "已停用" : "Off";
   if (item.kind === "balance") {
     if (item.remainingPercent !== null) return `${Math.round(item.remainingPercent)}%`;
     return formatBalance(item);
   }
   return item.remainingPercent === null ? "--" : `${Math.round(item.remainingPercent)}%`;
+}
+
+const WINDOW_ORDER: Record<string, number> = { "5h": 0, "7d": 1 };
+
+export interface QuotaWindowGroup {
+  key: string;
+  provider: string;
+  pool: string | null;
+  label: string;
+  items: QuotaItemView[];
+}
+
+/** Section title for an overview group: agy is split per model pool, other providers stay whole. */
+export function quotaGroupLabel(provider: string, pool: string | null): string {
+  if (pool) {
+    const pooled = ENTRY_METADATA[`${provider}-${pool}`];
+    if (pooled) return pooled.label;
+  }
+  return ENTRY_METADATA[provider]?.label ?? SOURCE_LABELS[provider] ?? provider;
+}
+
+/**
+ * Overview layout: window items grouped by provider (agy additionally by pool, Gemini before Claude / GPT),
+ * each group ordered 5h -> 7d -> others; balances stay flat. Placeholder entries are dropped.
+ */
+export function groupQuotaOverview(items: readonly QuotaItemView[]): {
+  windows: QuotaWindowGroup[];
+  balances: QuotaItemView[];
+} {
+  const groups = new Map<string, QuotaWindowGroup>();
+  const balances: QuotaItemView[] = [];
+  for (const item of items) {
+    if (isQuotaPlaceholder(item)) continue;
+    if (item.kind === "balance") {
+      balances.push(item);
+      continue;
+    }
+    const pool = item.provider === "agy" ? item.pool : null;
+    const key = pool ? `${item.provider}:${pool}` : item.provider;
+    let group = groups.get(key);
+    if (!group) {
+      group = { key, provider: item.provider, pool, label: quotaGroupLabel(item.provider, pool), items: [] };
+      groups.set(key, group);
+    }
+    group.items.push(item);
+  }
+  const windows = Array.from(groups.values());
+  const order = (it: QuotaItemView) => (it.window ? WINDOW_ORDER[it.window] ?? 2 : 3);
+  for (const group of windows) group.items.sort((a, b) => order(a) - order(b));
+  const gemini = windows.findIndex((g) => g.key === "agy:gemini");
+  const threeP = windows.findIndex((g) => g.key === "agy:3p");
+  if (gemini > -1 && threeP > -1 && threeP < gemini) {
+    [windows[gemini], windows[threeP]] = [windows[threeP], windows[gemini]];
+  }
+  return { windows, balances };
 }

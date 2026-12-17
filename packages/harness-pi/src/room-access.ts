@@ -1,4 +1,4 @@
-import type { FixedRouteRule } from "@chat-sop/harness-auth";
+import { FIXED_ROUTE_ANY_USER, type FixedRouteRule } from "@chat-sop/harness-auth";
 import type { SopKernel, VirtualRoom } from "@chat-sop/sop-kernel";
 
 /**
@@ -135,20 +135,25 @@ export function canWake(
   options?: CanWakeOptions,
 ): CanWakeResult {
   if (actorRoomId && targetRoomId === actorRoomId) return { ok: true };
-  if (tierOf(kernel, actorRoomId) !== "sudo") {
-    return { ok: false, reason: "只有「主管」才能唤醒其他房间；普通员工只能给自己设定时。" };
-  }
+  const actorTier = tierOf(kernel, actorRoomId);
+  if (actorTier === "guest") return { ok: false, reason: "缺少有效的发起房间，无法唤醒其他房间。" };
+  const employeeDenied = { ok: false, reason: "普通员工只能唤醒本房间或固定路由白名单中的主管房间。" };
   const target = kernel.getRoom(targetRoomId);
-  if (!target || target.deletedAt) return { ok: false, reason: "目标房间不存在或已删除。" };
-  if (tierOfRoom(target) === "user") {
-    return { ok: true, viaFixedRoute: false };
+  const targetTier = tierOfRoom(target);
+  if (targetTier !== "sudo") {
+    if (actorTier === "user") return employeeDenied;
+    if (targetTier === "user") return { ok: true, viaFixedRoute: false };
+    return { ok: false, reason: "目标房间不存在或已删除。" };
   }
 
   const fixedRoutes = Array.isArray(options?.fixedRoutes) ? options.fixedRoutes : [];
-  const matched = fixedRoutes.some(
-    (r) => r.fromRoomId.trim() === actorRoomId && r.toRoomId.trim() === targetRoomId,
-  );
+  const matched = fixedRoutes.some((r) => {
+    const fromRoomId = r.fromRoomId.trim();
+    return r.toRoomId.trim() === targetRoomId &&
+      (fromRoomId === FIXED_ROUTE_ANY_USER ? actorTier === "user" : fromRoomId === actorRoomId);
+  });
   if (!matched) {
+    if (actorTier === "user") return employeeDenied;
     return { ok: false, reason: "目标是主管房间，禁止互相派单（防回音循环）。" };
   }
 

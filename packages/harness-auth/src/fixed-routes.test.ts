@@ -29,6 +29,18 @@ test("validateFixedRoutesDag accepts empty/legacy inputs, trims & deduplicates v
   }
 });
 
+test("validateFixedRoutesDag normalizes the all-user source and rejects it as a destination", () => {
+  assert.deepEqual(validateFixedRoutesDag([{ fromRoomId: " *:user ", toRoomId: "room_pm" }]), {
+    ok: true,
+    routes: [{ fromRoomId: "*:user", toRoomId: "room_pm" }],
+  });
+  for (const fromRoomId of ["room_pm", "*:user"]) {
+    const result = validateFixedRoutesDag([{ fromRoomId, toRoomId: " *:user " }]);
+    assert.equal(result.ok, false);
+    if (!result.ok) assert.match(result.error, /toRoomId.*\*:user/);
+  }
+});
+
 test("validateFixedRoutesDag rejects malformed entries, empty IDs, self-loops, 2-cycles, and multi-hop cycles", () => {
   assert.equal(validateFixedRoutesDag("not-an-array").ok, false);
   assert.equal(validateFixedRoutesDag([null]).ok, false);
@@ -78,15 +90,16 @@ test("HarnessAuthManager persists valid fixedRoutes, rejects invalid updates wit
     const manager = new HarnessAuthManager({ dataDir: tmpDir });
     assert.deepEqual(manager.getPolicy().governance?.fixedRoutes, []);
 
+    const validRoutes = [{ fromRoomId: "*:user", toRoomId: "room_pm" }, { fromRoomId: "room_pm", toRoomId: "room_dev" }];
     const updated = manager.updatePolicy({
       governance: {
         dispatchDailyBudget: 30,
         defaultManagerMode: "allow",
         createdEmployeeDefaultPreset: "inherit",
-        fixedRoutes: [{ fromRoomId: "room_pm", toRoomId: "room_dev" }],
+        fixedRoutes: validRoutes,
       },
     });
-    assert.deepEqual(updated.governance?.fixedRoutes, [{ fromRoomId: "room_pm", toRoomId: "room_dev" }]);
+    assert.deepEqual(updated.governance?.fixedRoutes, validRoutes);
 
     // Cyclic update must throw and leave prior valid policy intact in memory and on disk.
     assert.throws(
@@ -104,11 +117,11 @@ test("HarnessAuthManager persists valid fixedRoutes, rejects invalid updates wit
         }),
       /DAG/,
     );
-    assert.deepEqual(manager.getPolicy().governance?.fixedRoutes, [{ fromRoomId: "room_pm", toRoomId: "room_dev" }]);
+    assert.deepEqual(manager.getPolicy().governance?.fixedRoutes, validRoutes);
 
     // Reloading clean file preserves valid fixedRoutes.
     const reloaded = new HarnessAuthManager({ dataDir: tmpDir });
-    assert.deepEqual(reloaded.getPolicy().governance?.fixedRoutes, [{ fromRoomId: "room_pm", toRoomId: "room_dev" }]);
+    assert.deepEqual(reloaded.getPolicy().governance?.fixedRoutes, validRoutes);
 
     // Corrupted cyclic permissions.json on disk safely falls back to [] instead of crashing startup.
     const policyPath = path.join(tmpDir, "permissions.json");

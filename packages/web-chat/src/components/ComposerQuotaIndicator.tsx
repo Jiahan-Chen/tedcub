@@ -3,12 +3,17 @@ import * as Popover from "@radix-ui/react-popover";
 import { AlertTriangle, ArrowUpRight, Loader2, RefreshCw } from "lucide-react";
 import { refreshQuotas, useQuotaStore } from "../utils/quota-store";
 import {
+  QUOTA_PACE_TEXT,
   QUOTA_TONE_BAR,
   QUOTA_TONE_TEXT,
+  computeQuotaPace,
   formatBalance,
+  formatQuotaPaceLabel,
+  formatQuotaPaceTooltip,
   formatQuotaShort,
   formatRelativeAgo,
   formatResetCountdown,
+  isQuotaWindowNotApplicable,
   quotaTone,
   selectComposerQuotaItems,
   type QuotaItemView,
@@ -28,13 +33,21 @@ function useNow(active: boolean, intervalMs = 30_000): number {
 export function QuotaItemRow({ item, now, isZh }: { item: QuotaItemView; now: number; isZh: boolean }) {
   const tone = quotaTone(item);
   const countdown = formatResetCountdown(item.resetsAt, now, isZh);
-  const pct = item.remainingPercent;
+  const notApplicable = isQuotaWindowNotApplicable(item);
+  // Disabled windows never get a bar, even if an old snapshot still carries a placeholder percentage.
+  const pct = item.disabled ? null : item.remainingPercent;
+  const pace = computeQuotaPace(item, now);
+  const paceTooltip = pace && pct !== null ? formatQuotaPaceTooltip(pace, pct, isZh) : null;
   return (
     <div className="rounded-xl px-2.5 py-2">
       <div className="flex items-center justify-between gap-2">
         <span className="min-w-0 truncate text-[11.5px] font-medium text-slate-800">{item.label}</span>
         <span className={`shrink-0 text-[11.5px] font-semibold tabular-nums ${QUOTA_TONE_TEXT[tone]}`}>
-          {item.disabled
+          {notApplicable
+            ? isZh
+              ? "暂不适用"
+              : "N/A"
+            : item.disabled
             ? isZh
               ? "已停用"
               : "Disabled"
@@ -50,21 +63,38 @@ export function QuotaItemRow({ item, now, isZh }: { item: QuotaItemView; now: nu
         </span>
       </div>
       {pct !== null && (
-        <div
-          className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-100"
-          role="progressbar"
-          aria-valuemin={0}
-          aria-valuemax={100}
-          aria-valuenow={Math.round(pct)}
-          aria-label={item.label}
-        >
+        <div className="relative mt-1.5 flex items-center" title={paceTooltip ?? undefined}>
           <div
-            className={`h-full rounded-full transition-all duration-300 ${QUOTA_TONE_BAR[tone]}`}
-            style={{ width: `${Math.max(pct > 0 ? 3 : 0, pct)}%` }}
-          />
+            className="h-1.5 w-full overflow-hidden rounded-full bg-slate-100"
+            role="progressbar"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={Math.round(pct)}
+            aria-label={item.label}
+          >
+            <div
+              className={`h-full rounded-full transition-all duration-300 ${QUOTA_TONE_BAR[tone]}`}
+              style={{ width: `${Math.max(pct > 0 ? 3 : 0, pct)}%` }}
+            />
+          </div>
+          {pace && (
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute top-1/2 h-3 w-[2px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-slate-800/80 ring-1 ring-white"
+              style={{ left: `${pace.remainingTimePercent}%` }}
+            />
+          )}
         </div>
       )}
       <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] text-slate-400">
+        {pace && (
+          <span
+            className={`font-medium ${tone === "exhausted" ? "text-rose-600" : QUOTA_PACE_TEXT[pace.pace]}`}
+            title={paceTooltip ?? undefined}
+          >
+            {isZh ? `节奏${formatQuotaPaceLabel(pace.pace, true)}` : formatQuotaPaceLabel(pace.pace, false)}
+          </span>
+        )}
         {item.total !== null && (
           <span className="tabular-nums">
             {isZh ? "总额 " : "of "}
@@ -73,7 +103,9 @@ export function QuotaItemRow({ item, now, isZh }: { item: QuotaItemView; now: nu
         )}
         {countdown && <span>{countdown}</span>}
         {item.window && item.window !== "disabled" && <span className="font-mono">{item.window}</span>}
-        {item.disabled ? (
+        {notApplicable ? (
+          <span>{isZh ? "该窗口当前不计量" : "Not metered right now"}</span>
+        ) : item.disabled ? (
           <span className="font-medium text-rose-600">{isZh ? "已停用" : "Disabled"}</span>
         ) : (
           tone === "exhausted" && <span className="font-medium text-rose-600">{isZh ? "已耗尽" : "Exhausted"}</span>
@@ -124,6 +156,9 @@ export function ComposerQuotaIndicator({
   const formatItemSummary = (it: QuotaItemView) => {
     const shortText = formatQuotaShort(it, isZh);
     const winTag = it.window && it.window !== "disabled" && it.window !== "credits" ? `${it.window} ` : "";
+    if (isQuotaWindowNotApplicable(it)) {
+      return isZh ? `${it.label} ${winTag}暂不适用` : `${it.label} ${winTag}N/A`;
+    }
     if (it.disabled) return isZh ? `${it.label}：已停用` : `${it.label}: disabled`;
     if (it.kind === "balance" && it.remainingPercent === null) {
       return isZh ? `${it.label}：余额 ${shortText}` : `${it.label}: balance ${shortText}`;
@@ -136,6 +171,7 @@ export function ComposerQuotaIndicator({
     const tone = quotaTone(it);
     const shortText = formatQuotaShort(it, isZh);
     const showBar = !it.disabled && it.remainingPercent !== null;
+    const pace = showBar ? computeQuotaPace(it, now) : null;
     const winLabel =
       it.window && it.window !== "disabled" && it.window !== "credits" ? it.window : null;
     return (
@@ -148,11 +184,19 @@ export function ComposerQuotaIndicator({
           <span className="font-mono text-[10px] text-slate-400">{winLabel}</span>
         )}
         {showBar ? (
-          <span className="h-1.5 w-7 overflow-hidden rounded-full bg-slate-200/80 @max-[480px]:hidden" aria-hidden="true">
-            <span
-              className={`block h-full rounded-full ${QUOTA_TONE_BAR[tone]}`}
-              style={{ width: `${Math.max(it.remainingPercent! > 0 ? 6 : 0, it.remainingPercent!)}%` }}
-            />
+          <span className="relative inline-flex h-1.5 w-7 items-center @max-[480px]:hidden" aria-hidden="true">
+            <span className="h-full w-full overflow-hidden rounded-full bg-slate-200/80">
+              <span
+                className={`block h-full rounded-full ${QUOTA_TONE_BAR[tone]}`}
+                style={{ width: `${Math.max(it.remainingPercent! > 0 ? 6 : 0, it.remainingPercent!)}%` }}
+              />
+            </span>
+            {pace && (
+              <span
+                className="pointer-events-none absolute top-1/2 h-2.5 w-[1.5px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-slate-700/80"
+                style={{ left: `${pace.remainingTimePercent}%` }}
+              />
+            )}
           </span>
         ) : (
           <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${QUOTA_TONE_BAR[tone]}`} aria-hidden="true" />

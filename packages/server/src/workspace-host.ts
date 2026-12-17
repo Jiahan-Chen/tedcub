@@ -21,7 +21,7 @@ export interface WorkspaceHostDeps {
   emitRoomMessagesUpdated?: (roomId: string, room?: VirtualRoom) => void;
 }
 
-function resolveDailyBudget(engine: ChatSopEngine): number {
+export function resolveDailyBudget(engine: ChatSopEngine): number {
   const raw = process.env.TEDCUB_DISPATCH_DAILY_BUDGET;
   if (raw !== undefined && raw.trim() !== "") {
     const n = Number(raw);

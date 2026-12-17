@@ -56,6 +56,7 @@ import { ComposerContextMeter } from "./ComposerContextMeter";
 import { ComposerEffortPicker } from "./ComposerEffortPicker";
 import { ComposerQuotaIndicator } from "./ComposerQuotaIndicator";
 import { PersonaAvatar } from "./PersonaAvatar";
+import { ProviderLogo } from "./ProviderLogo";
 
 const MAX_TEXTAREA_HEIGHT_PX = 180;
 
@@ -1275,22 +1276,20 @@ export function ChatComposer({
                         ? `当前模块：${providerShortLabel} · 模型：${displayModelId} · 点击随时切换`
                         : `Module: ${providerShortLabel} · Model: ${displayModelId} · Click to switch`
                     }
-                    className="inline-flex h-8 min-w-0 max-w-[210px] items-center gap-1 rounded-full px-2.5 text-[12px] font-medium text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
+                    className="inline-flex h-8 min-w-0 max-w-[260px] items-center gap-1.5 rounded-full px-2 text-[12px] font-medium text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
                   >
                     {switchingModel ? (
-                      <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
                     ) : (
-                      <span
-                        className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                          effectiveMode === "demo" || (effectiveModuleState && !effectiveModuleState.available)
-                            ? "bg-amber-400"
-                            : "bg-emerald-500"
-                        }`}
-                      />
-                    )}
-                    {hasMultipleModules && (
-                      <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 @max-[480px]:hidden">
-                        {providerShortLabel}
+                      <span className="relative inline-flex h-4 w-4 shrink-0 items-center justify-center">
+                        <ProviderLogo mode={effectiveMode} className="h-3.5 w-3.5 text-slate-700" />
+                        <span
+                          className={`absolute -right-0.5 -bottom-0.5 h-1.5 w-1.5 rounded-full ring-1 ring-white ${
+                            effectiveMode === "demo" || (effectiveModuleState && !effectiveModuleState.available)
+                              ? "bg-amber-400"
+                              : "bg-emerald-500"
+                          }`}
+                        />
                       </span>
                     )}
                     <span className="truncate">{displayModelId}</span>
@@ -1338,6 +1337,7 @@ export function ChatComposer({
                                 }`}
                               >
                                 <span className={`h-1.5 w-1.5 rounded-full ${healthDotClass}`} />
+                                <ProviderLogo mode={modId} className="h-3.5 w-3.5" />
                                 <span>{shortName}</span>
                               </button>
                             );

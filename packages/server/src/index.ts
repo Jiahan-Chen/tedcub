@@ -2610,6 +2610,10 @@ app.post("/api/workflows/runs/:runId/gate", async (c) => {
   const choice = typeof body.choice === "string" ? (body.choice.trim() as WorkflowGateChoice) : ("" as WorkflowGateChoice);
   const decidedBy: WorkflowGateDecidedBy = body.decidedBy === "project-bot" ? "project-bot" : "human";
   const reason = typeof body.reason === "string" ? body.reason : undefined;
+  const switchModel =
+    body.switchModel && typeof body.switchModel === "object" && !Array.isArray(body.switchModel)
+      ? (body.switchModel as WorkflowModelCandidate)
+      : undefined;
   if (!gateId || !choice) {
     return c.json({ error: "gateId and choice are required" }, 400);
   }
@@ -2619,6 +2623,7 @@ app.post("/api/workflows/runs/:runId/gate", async (c) => {
     choice,
     decidedBy,
     reason,
+    switchModel,
   });
   return c.json(res, res.statusCode as 200);
 });

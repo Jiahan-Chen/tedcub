@@ -6,8 +6,9 @@ import test from "node:test";
 import type { FixedRouteRule } from "@chat-sop/harness-auth";
 import { SopKernel } from "@chat-sop/sop-kernel";
 import { handleTedcubMcpRequest } from "./mcp-bridge.js";
-import { advanceRouteChain, canRead, canWake, readActiveRouteChain } from "./room-access.js";
+import { advanceRouteChain, canOrganize, canRead, canWake, readActiveRouteChain } from "./room-access.js";
 import { executeTedcubScheduleTool } from "./schedule-tool.js";
+import { createNativeSopTools, resolveToolProfile } from "./tools.js";
 import { executeWorkspaceTool, type WorkspaceHost } from "./workspace-tool.js";
 
 function createTestKernel(dataDir: string): SopKernel {
@@ -80,7 +81,7 @@ test("canWake enforces employee restrictions, fixedRoutes whitelist, cycle detec
       { fromRoomId: mgrD.id, toRoomId: mgrE.id },
     ];
 
-    // 1. Employee cannot wake other rooms even if routes exist
+    // 1. Employee cannot wake a manager without a matching route
     const empWake = canWake(kernel, emp1.id, mgrA.id, { fixedRoutes: routes });
     assert.equal(empWake.ok, false);
 
@@ -135,6 +136,190 @@ test("canWake enforces employee restrictions, fixedRoutes whitelist, cycle detec
     });
     assert.equal(customMax2Blocked.ok, false);
     assert.match(customMax2Blocked.reason || "", /2\/1 跳/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("all-user uplinks authorize current and new employees without granting read or management access", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tedcub-uplink-"));
+  try {
+    const kernel = createTestKernel(tmpDir);
+    const { mgrA, mgrB, mgrC, emp1 } = createTestRooms(kernel);
+    const fixedRoutes = [
+      { fromRoomId: "*:user", toRoomId: mgrA.id },
+      { fromRoomId: emp1.id, toRoomId: mgrB.id },
+    ];
+    const options = { fixedRoutes, routeChain: [] };
+    const expected = { ok: true, viaFixedRoute: true };
+    assert.deepEqual(canWake(kernel, emp1.id, mgrA.id, options), expected);
+    assert.deepEqual(canWake(kernel, emp1.id, mgrB.id, options), expected);
+
+    const persona = kernel.createPersona({ name: "新项目", role: "员工", avatar: "🤖", systemPrompt: "新项目" });
+    const newEmployee = kernel.openDirectChatForPersona(persona.id).room;
+    assert.deepEqual(canWake(kernel, newEmployee.id, mgrA.id, options), expected);
+    assert.equal(canWake(kernel, newEmployee.id, mgrB.id, options).ok, false);
+    assert.equal(canWake(kernel, emp1.id, mgrC.id, options).ok, false);
+    assert.equal(canWake(kernel, mgrB.id, mgrA.id, options).ok, false);
+    assert.equal(canWake(kernel, undefined, mgrA.id, options).ok, false);
+    assert.equal(canWake(kernel, emp1.id, newEmployee.id, {
+      fixedRoutes: [...fixedRoutes, { fromRoomId: "*:user", toRoomId: newEmployee.id }],
+    }).ok, false);
+    assert.deepEqual(canWake(kernel, emp1.id, emp1.id, options), { ok: true });
+    assert.equal(canRead(kernel, emp1.id, mgrA.id), false);
+    assert.equal(canRead(kernel, emp1.id, newEmployee.id), false);
+    assert.equal(canRead(kernel, emp1.id, emp1.id), true);
+    assert.equal(canOrganize(kernel, emp1.id, mgrA.id), false);
+    assert.equal(canOrganize(kernel, emp1.id, newEmployee.id), false);
+    assert.equal(canOrganize(kernel, emp1.id, emp1.id), true);
+
+    const { host, dispatches } = createMockHost(() => fixedRoutes);
+    for (const action of ["list", "create", "organize", "dispatch"]) {
+      assert.equal((await executeWorkspaceTool(kernel, emp1.id, { action }, host)).ok, false);
+    }
+    assert.equal((await executeWorkspaceTool(kernel, mgrA.id, {
+      action: "dispatch", target: emp1.id, instruction: "开始任务",
+    }, host)).ok, true);
+    kernel.preTurn(emp1.id, dispatches[0].text, { userMessageMeta: dispatches[0].meta });
+    const report = { action: "create", roomId: mgrA.id, prompt: "汇报", delaySeconds: 60 };
+    const bounce = executeTedcubScheduleTool(kernel, emp1.id, report, undefined, { fixedRoutes });
+    assert.equal(bounce.ok, false);
+    assert.match(bounce.text, /已在当前路由链/);
+    const continuation = executeTedcubScheduleTool(kernel, emp1.id, {
+      ...report, roomId: emp1.id,
+    }, undefined, { fixedRoutes });
+    assert.equal(continuation.ok, true);
+    assert.deepEqual(kernel.listScheduledTasks({ roomId: emp1.id })[0].routeChain, [mgrA.id, emp1.id]);
+    const overLimit = canWake(kernel, emp1.id, mgrB.id, {
+      fixedRoutes, routeChain: [mgrA.id, emp1.id], maxHops: 1,
+    });
+    assert.equal(overLimit.ok, false);
+    assert.match(overLimit.reason || "", /2\/1 跳/);
+
+    kernel.preTurn(emp1.id, "独立的新任务");
+    const mcpResponse = handleTedcubMcpRequest(kernel, {
+      jsonrpc: "2.0", id: 1, method: "tools/call",
+      params: { name: "tedcub_schedule", arguments: report },
+    }, { defaultRoomId: emp1.id, workspaceHost: host });
+    assert.equal(mcpResponse.status, 200);
+    assert.notEqual((mcpResponse.body as { result?: { isError?: boolean } }).result?.isError, true);
+    const [task] = kernel.listScheduledTasks({ roomId: mgrA.id });
+    assert.equal(task.fixedRoute, true);
+    assert.equal(task.fromRoomId, emp1.id);
+    assert.deepEqual(task.routeChain, [emp1.id, mgrA.id]);
+    assert.equal(task.routeHop, 1);
+    const crossRoomSelfCheck = executeTedcubScheduleTool(kernel, emp1.id, {
+      ...report, purpose: "self_check",
+    }, undefined, options);
+    assert.equal(crossRoomSelfCheck.ok, false);
+    assert.match(crossRoomSelfCheck.text, /跨房汇报请使用 user_task/);
+    for (const action of ["pause", "resume", "update", "delete"]) {
+      assert.equal(executeTedcubScheduleTool(kernel, newEmployee.id, { action, taskId: task.id }, undefined, options).ok, false);
+    }
+    assert.equal(executeTedcubScheduleTool(kernel, emp1.id, { action: "pause", taskId: task.id }, undefined, options).ok, true);
+    assert.equal(kernel.getScheduledTask(task.id)?.status, "paused");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("editing an employee schedule inherits the active route with or without roomId", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tedcub-uplink-edit-"));
+  try {
+    const kernel = createTestKernel(tmpDir);
+    const { mgrA, mgrB, mgrC, emp1 } = createTestRooms(kernel);
+    const fixedRoutes = [
+      { fromRoomId: "*:user", toRoomId: mgrB.id },
+      { fromRoomId: mgrB.id, toRoomId: mgrA.id },
+    ];
+    const { host, dispatches } = createMockHost(() => fixedRoutes);
+    for (const explicitTarget of [false, true]) {
+      kernel.preTurn(emp1.id, "新建周期汇报");
+      const created = executeTedcubScheduleTool(kernel, emp1.id, {
+        action: "create", roomId: mgrB.id, prompt: "每周汇报", intervalSeconds: 300,
+      }, undefined, { fixedRoutes });
+      assert.equal(created.ok, true);
+      const task = kernel.listScheduledTasks({ roomId: mgrB.id }).at(-1)!;
+      assert.deepEqual(task.routeChain, [emp1.id, mgrB.id]);
+
+      const dispatched = await executeWorkspaceTool(kernel, mgrA.id, {
+        action: "dispatch", target: emp1.id, instruction: "更新周期汇报",
+      }, host);
+      assert.equal(dispatched.ok, true);
+      const { text, meta } = dispatches.at(-1)!;
+      kernel.preTurn(emp1.id, text, { userMessageMeta: meta });
+      const edit = {
+        action: "update", taskId: task.id, prompt: "更新进展", intervalSeconds: 600,
+        ...(explicitTarget ? { roomId: mgrB.id } : {}),
+      };
+      assert.equal(executeTedcubScheduleTool(kernel, emp1.id, edit, undefined, { fixedRoutes }).ok, true);
+      const updated = kernel.getScheduledTask(task.id)!;
+      assert.equal(updated.intervalSeconds, 600);
+      assert.equal(updated.fromRoomId, emp1.id);
+      assert.equal(updated.fixedRoute, true);
+      assert.deepEqual(updated.routeChain, [mgrA.id, emp1.id, mgrB.id]);
+      assert.equal(updated.routeHop, 2);
+      assert.match(canWake(kernel, mgrB.id, mgrA.id, {
+        fixedRoutes, routeChain: updated.routeChain,
+      }).reason || "", /已在当前路由链/);
+
+      kernel.preTurn(emp1.id, "主人独立调整汇报时间");
+      assert.equal(executeTedcubScheduleTool(kernel, emp1.id, edit, undefined, { fixedRoutes }).ok, true);
+      const independent = kernel.getScheduledTask(task.id)!;
+      assert.deepEqual(independent.routeChain, updated.routeChain);
+      assert.equal(independent.routeHop, updated.routeHop);
+
+      const loop = executeTedcubScheduleTool(kernel, emp1.id, edit, undefined, {
+        fixedRoutes, routeChain: [mgrB.id, emp1.id],
+      });
+      assert.equal(loop.ok, false);
+      assert.match(loop.text, /已在当前路由链/);
+      const overLimit = executeTedcubScheduleTool(kernel, emp1.id, edit, undefined, {
+        fixedRoutes, routeChain: [mgrC.id, emp1.id], maxHops: 2,
+      });
+      assert.equal(overLimit.ok, false);
+      assert.match(overLimit.text, /3\/2 跳/);
+      assert.deepEqual(kernel.getScheduledTask(task.id), independent);
+      kernel.deleteScheduledTask(task.id);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("native report requests in a new employee chat expose only the needed scheduler tool", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tedcub-uplink-tools-"));
+  try {
+    const kernel = createTestKernel(tmpDir);
+    const { mgrA, mgrB } = createTestRooms(kernel);
+    kernel.updateRoom(mgrB.id, { name: "产品经理" });
+    const persona = kernel.createPersona({ name: "新项目", role: "员工", avatar: "🤖", systemPrompt: "新项目" });
+    const employee = kernel.openDirectChatForPersona(persona.id).room;
+    const { host } = createMockHost(() => [{ fromRoomId: "*:user", toRoomId: mgrB.id }]);
+    const nativeToolsFor = (userText: string, enableScheduler = true) => createNativeSopTools(kernel, employee.id, {
+      profile: resolveToolProfile(userText, employee),
+      userText,
+      enableScheduler,
+      workspaceHost: host,
+    });
+    const casual = nativeToolsFor("早上好").map((tool) => tool.name);
+    const reportTools = nativeToolsFor("请向产品经理汇报进展");
+    const schedule = reportTools.find((tool) => tool.name === "tedcub_schedule");
+    assert.ok(schedule);
+    assert.ok(schedule.description.includes(`{"roomId":"${mgrB.id}","name":"产品经理"}`));
+    assert.ok(!schedule.description.includes(mgrA.id));
+    assert.deepEqual(reportTools.map((tool) => tool.name).filter((name) => name !== "tedcub_schedule"), casual);
+    assert.ok(!casual.includes("tedcub_schedule"));
+    assert.ok(!casual.includes("tedcub_workspace"));
+    assert.deepEqual(nativeToolsFor("请向产品经理汇报进展", false).map((tool) => tool.name), casual);
+    assert.ok(nativeToolsFor("Please report our progress to the project manager").some((tool) => tool.name === "tedcub_schedule"));
+    const response = await schedule.execute("report", {
+      action: "create", roomId: mgrB.id, prompt: "已完成本周验证", mode: "notify", delaySeconds: 60,
+    });
+    assert.equal(response.details.ok, true);
+    const [task] = kernel.listScheduledTasks({ roomId: mgrB.id });
+    assert.equal(task.fromRoomId, employee.id);
+    assert.deepEqual(task.routeChain, [employee.id, mgrB.id]);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -417,7 +602,7 @@ test("tedcub_schedule shares canWake gate, propagates routeChain across MCP brid
     assert.equal(afterPromptUpdate.fixedRoute, true);
     assert.deepEqual(afterPromptUpdate.routeChain, [mgrA.id, mgrB.id]);
 
-    // Retargeting task to employee (or self) clears fixedRoute metadata
+    // Retargeting a task to an employee clears the whitelist marker and preserves its source chain.
     const retargeted = executeTedcubScheduleTool(
       kernel,
       mgrA.id,
@@ -429,9 +614,9 @@ test("tedcub_schedule shares canWake gate, propagates routeChain across MCP brid
     const afterRetarget = kernel.getScheduledTask(task.id)!;
     assert.equal(afterRetarget.roomId, emp1.id);
     assert.equal(afterRetarget.fixedRoute, undefined);
-    assert.equal(afterRetarget.fromRoomId, undefined);
-    assert.equal(afterRetarget.routeChain, undefined);
-    assert.equal(afterRetarget.routeHop, undefined);
+    assert.equal(afterRetarget.fromRoomId, mgrA.id);
+    assert.deepEqual(afterRetarget.routeChain, [mgrA.id, emp1.id]);
+    assert.equal(afterRetarget.routeHop, 1);
 
     // advanceRouteChain sanity check
     assert.deepEqual(advanceRouteChain([], "r1", "r2"), { routeChain: ["r1", "r2"], routeHop: 1 });

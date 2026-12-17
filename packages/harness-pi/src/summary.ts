@@ -137,7 +137,17 @@ function loadChronologicalMessages(
   return rows.filter((m) => m.role !== "system").reverse();
 }
 
-function buildPiModelForSummary(config: SummaryLlmContext): Model<any> {
+export interface PiModelConfig {
+  apiProtocol: "anthropic-messages" | "openai-completions";
+  baseUrl: string;
+  model: string;
+}
+
+/**
+ * Build a pi-ai Model descriptor, disabling `store` on non-official OpenAI endpoints
+ * so local/third-party OpenAI-compatible gateways do not reject unknown `store` fields.
+ */
+export function buildPiModel(config: PiModelConfig, maxTokens = 4096): Model<any> {
   if (config.apiProtocol === "anthropic-messages") {
     return {
       id: config.model || "scaledown/toolcall:free",
@@ -149,20 +159,23 @@ function buildPiModelForSummary(config: SummaryLlmContext): Model<any> {
       input: ["text"],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       contextWindow: 200000,
-      maxTokens: 2048,
+      maxTokens,
     };
   }
+  const resolvedBaseUrl = config.baseUrl || "https://api.openai.com/v1";
+  const isOfficialOpenAi = /^https:\/\/api\.openai\.com(?:\/|$)/i.test(resolvedBaseUrl);
   return {
     id: config.model || "gpt-4o-mini",
     name: config.model || "gpt-4o-mini",
     api: "openai-completions",
     provider: "openai",
-    baseUrl: config.baseUrl || "https://api.openai.com/v1",
+    baseUrl: resolvedBaseUrl,
     reasoning: false,
     input: ["text"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: 128000,
-    maxTokens: 2048,
+    maxTokens,
+    ...(!isOfficialOpenAi ? { compat: { supportsStore: false } } : {}),
   };
 }
 
@@ -529,7 +542,7 @@ async function runLlmSynthesis(
     Boolean(llmConfig.apiKey);
   if (!useLive) return null;
 
-  const model = buildPiModelForSummary(llmConfig);
+  const model = buildPiModel(llmConfig, 2048);
   const agent = new Agent({
     sessionId: `summary:${Date.now()}`,
     initialState: {

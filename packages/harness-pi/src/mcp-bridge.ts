@@ -13,6 +13,7 @@ import {
 } from "./workspace-tool.js";
 import {
   canRead,
+  canWake,
   READ_DENIED_HINT,
   tierOf,
 } from "./room-access.js";
@@ -268,7 +269,10 @@ export const TEDCUB_MCP_TOOLS: McpToolDefinition[] = [
           description:
             "For self_check when deferred by the host Traffic Light: set to 'heavy' or 'scan' so the scheduler wakes this room immediately as soon as that compute slot frees up (without waiting out the full delaySeconds).",
         },
-        roomId: { type: "string", description: "Optional target room ID (defaults to active room)" },
+        roomId: {
+          type: "string",
+          description: "Target room ID (defaults to active room). Employees may schedule user_task reports to managers allowed by a fixed route.",
+        },
         personaId: { type: "string", description: "Optional assigned persona ID (defaults to active speaking partner)" },
         allRooms: { type: "boolean", description: "For list: set true to list tasks across all rooms" },
       },
@@ -995,6 +999,22 @@ export function listTedcubToolSurface(
   // Zero extra tokens for everyone who is not a manager: the tool simply does not exist for them.
   const withManager = isManagerCaller ? [...base, TEDCUB_WORKSPACE_TOOL] : base;
   const callerRoom = context?.defaultRoomId ? kernel.getRoom(context.defaultRoomId) : null;
+  const fixedRoutes = callerRoom && tierOf(kernel, callerRoom.id) === "user"
+    ? context?.workspaceHost?.fixedRoutes?.()
+    : undefined;
+  if (fixedRoutes?.length && callerRoom) {
+    const targets = [...new Set(fixedRoutes.map((rule) => rule.toRoomId))]
+      .filter((roomId) => canWake(kernel, callerRoom.id, roomId, { fixedRoutes }).viaFixedRoute)
+      .map((roomId) => ({ roomId, name: kernel.getRoom(roomId)?.name }));
+    const scheduleIndex = withManager.findIndex((tool) => tool.name === "tedcub_schedule");
+    if (targets.length && scheduleIndex >= 0) {
+      const schedule = withManager[scheduleIndex];
+      withManager[scheduleIndex] = {
+        ...schedule,
+        description: `${schedule.description} Fixed-route report destinations (name and roomId): ${JSON.stringify(targets)}. To send a one-time report without waking the manager, use action="create", purpose="user_task", mode="notify", kind="once", and set roomId to the requested destination.`,
+      };
+    }
+  }
   const isWorkflowStageRoom = callerRoom?.subRoomOrigin === "workflow";
   const isWorkflowReviewRoom =
     isWorkflowStageRoom && callerRoom?.workflowMeta?.stage === "review";

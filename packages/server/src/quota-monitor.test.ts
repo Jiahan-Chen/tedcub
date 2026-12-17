@@ -1,11 +1,31 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseMagpieQuotas, parseAgyQuotas, QuotaMonitor } from "./quota-monitor.js";
 
 const magpie = '12:00 [info] read quota\n[{"provider":"codex","windows":[{"name":"7 days","used":29,"remaining":71}],"apiKey":"SECRET"}]';
+const agyGroups = [
+  {
+    name: "Gemini Models",
+    buckets: [
+      { id: "gemini-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 0.48, reset_time: "2026-12-20T08:00:00Z" },
+      { id: "gemini-5h", name: "Five Hour Limit Remaining", window: "5h", remaining_fraction: 0.98 },
+    ],
+  },
+  {
+    name: "Claude and GPT models",
+    buckets: [
+      { id: "3p-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 0 },
+      { id: "3p-5h", name: "Five Hour Limit Remaining", window: "5h", disabled: true, remaining_fraction: 1, reset_time: "2026-12-17T10:00:00Z" },
+    ],
+  },
+];
+
+function agyUsage(groups: unknown[]) {
+  return JSON.stringify({ command: { data: { groups } } });
+}
 
 test("reads structured data after CLI logs and ignores credentials", () => {
   const [entry] = parseMagpieQuotas(magpie);
@@ -18,6 +38,144 @@ test("reads structured data after CLI logs and ignores credentials", () => {
     { name: "Gemini Models", limits: [{ name: "Five Hour Limit Remaining", remaining_fraction: 0.73 }] },
   ] } } }));
   assert.equal(pool.windows[0].remainingPercent, 73);
+});
+
+test("Antigravity uses bucket windows and normalizes known pool names", () => {
+  const pools = parseAgyQuotas(agyUsage([
+    {
+      name: "  GEMINI\t Models ",
+      buckets: [{ name: "Session quota", window: "5h", remaining_fraction: 0.98 }],
+      limits: [{ name: "Weekly Limit Remaining", remaining_fraction: 0.99 }],
+    },
+    {
+      name: " Claude  AND gPT MODELS ",
+      buckets: [{ windowKey: "weekly", window: "5h", remaining_fraction: 0 }],
+    },
+    { name: "Other Gemini Models", buckets: agyGroups[0].buckets },
+  ]));
+
+  assert.deepEqual(pools.map((pool) => [pool.id, pool.windows.map((window) => window.windowKey)]), [
+    ["agy-gemini", ["5h"]],
+    ["agy-3p", ["weekly"]],
+  ]);
+});
+
+test("Antigravity refresh persists both pools without quota metrics for the disabled 5h bucket", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tedcub-quota-buckets-"));
+  const file = join(dir, "snapshot.json");
+  const monitor = new QuotaMonitor(file, async () => agyUsage(agyGroups));
+
+  try {
+    const { entries, sources } = await monitor.refresh("agy");
+    assert.equal(sources.agy.stale, false);
+    assert.equal(sources.agy.readError, null);
+    assert.deepEqual(entries.map(({ id, stale, readError, windows }) => ({
+      id, stale, readError,
+      windows: windows.map(({ windowKey, usedPercent, remainingPercent, disabled, resetsAt }) => ({
+        windowKey, usedPercent, remainingPercent, disabled, resetsAt,
+      })),
+    })), [
+      {
+        id: "agy-3p", stale: false, readError: null,
+        windows: [
+          { windowKey: "weekly", usedPercent: 100, remainingPercent: 0, disabled: undefined, resetsAt: undefined },
+          { windowKey: "5h", usedPercent: undefined, remainingPercent: undefined, disabled: true, resetsAt: "2026-12-17T10:00:00.000Z" },
+        ],
+      },
+      {
+        id: "agy-gemini", stale: false, readError: null,
+        windows: [
+          { windowKey: "weekly", usedPercent: 52, remainingPercent: 48, disabled: undefined, resetsAt: "2026-12-20T08:00:00.000Z" },
+          { windowKey: "5h", usedPercent: 2, remainingPercent: 98, disabled: undefined, resetsAt: undefined },
+        ],
+      },
+    ]);
+    const restored = new QuotaMonitor(file);
+    assert.deepEqual(JSON.parse(JSON.stringify(restored.snapshot().entries)), JSON.parse(JSON.stringify(entries)));
+    restored.close();
+
+    // Simulate the persisted placeholder values written by older builds.
+    const oldSnapshot = JSON.parse(JSON.stringify({ entries, sources }));
+    Object.assign(oldSnapshot.entries[0].windows[1], { usedPercent: 0, remainingPercent: 100 });
+    await writeFile(file, JSON.stringify(oldSnapshot));
+    const legacy = new QuotaMonitor(file);
+    const disabled = legacy.snapshot().entries[0].windows[1];
+    assert.equal(disabled.usedPercent, undefined);
+    assert.equal(disabled.remainingPercent, undefined);
+    assert.equal(disabled.disabled, true);
+    legacy.close();
+  } finally {
+    monitor.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Magpie accepts known free quotas and flags missing readings until they recover", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tedcub-quota-free-"));
+  const file = join(dir, "snapshot.json");
+  const free = { provider: "opencode-zen-free", plan: "OpenCode Zen Free", kind: "subscription", windows: [] };
+  const emptyEntries = [
+    { provider: "codex", kind: "subscription", windows: [] },
+    { provider: "deepseek", kind: "balance", windows: [] },
+    { provider: "xiaomi", kind: "plan", windows: [] },
+  ];
+  const readings = [
+    { provider: "codex", windows: [{ name: "7 days", remaining: 70 }] },
+    { provider: "deepseek", kind: "balance", balance: 0, windows: [] },
+    { provider: "xiaomi", kind: "plan", windows: [{ name: "Credits", amount: 40 }] },
+  ];
+  let payload: unknown[] = [free, ...emptyEntries];
+  const monitor = new QuotaMonitor(file, async () => JSON.stringify(payload));
+
+  try {
+    const initial = await monitor.refresh("magpie");
+    const freeEntry = initial.entries.find((entry) => entry.id === free.provider)!;
+    assert.deepEqual(freeEntry.windows, []);
+    assert.equal(freeEntry.balance, undefined);
+    assert.equal(freeEntry.readError, null);
+    assert.equal(freeEntry.stale, false);
+    assert.ok(freeEntry.asOf);
+    for (const { provider } of emptyEntries) {
+      const entry = initial.entries.find((item) => item.id === provider)!;
+      assert.equal(entry.readError, "invalid_response", provider);
+      assert.equal(entry.stale, true, provider);
+    }
+
+    payload = [free, ...readings];
+    const valid = await monitor.refresh("magpie");
+    assert.equal(valid.entries.find((entry) => entry.id === "deepseek")?.balance, 0);
+    assert.ok(valid.entries.every((entry) => entry.readError === null && !entry.stale));
+
+    payload = [
+      free,
+      ...emptyEntries,
+      { provider: "malformed", windows: [null] },
+      { provider: "provider-error", windows: [], error: "private provider detail" },
+    ];
+    const { entries } = await monitor.refresh("magpie");
+    assert.equal(entries.find((entry) => entry.id === free.provider)?.readError, null);
+    for (const previous of valid.entries.filter((entry) => entry.id !== free.provider)) {
+      assert.deepEqual(entries.find((entry) => entry.id === previous.id), {
+        ...previous, stale: true, readError: "invalid_response",
+      });
+    }
+    assert.equal(entries.find((entry) => entry.id === "malformed")?.readError, "invalid_response");
+    assert.equal(entries.find((entry) => entry.id === "provider-error")?.readError, "provider_error");
+
+    payload = [free, ...readings.map((entry) => entry.provider === "deepseek"
+      ? { ...entry, balance: "¥12.50" } : entry)];
+    const recovered = await monitor.refresh("magpie");
+    const balance = recovered.entries.find((entry) => entry.id === "deepseek")!;
+    assert.equal(balance.balance, "¥12.50");
+    for (const { provider } of emptyEntries) {
+      const entry = recovered.entries.find((item) => item.id === provider)!;
+      assert.equal(entry.readError, null, provider);
+      assert.equal(entry.stale, false, provider);
+    }
+  } finally {
+    monitor.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("concurrent refresh shares reads and timeout retains last known value across restart", async () => {

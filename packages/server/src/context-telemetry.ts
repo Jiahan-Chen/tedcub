@@ -11,18 +11,30 @@ function ratio(numerator: number, denominator: number): number | null {
 export function buildContextTelemetry(segment: SegmentMeta, contextWindow: number, softTokenLimit: number) {
   const usage = segment.contextUsage;
   const last = usage?.lastStep;
-  const freshInputTokens = tokens(last?.freshInputTokens);
-  const cacheReadTokens = tokens(last?.cacheReadTokens);
-  const promptTokens = last ? freshInputTokens + cacheReadTokens : tokens(segment.estimatedTokens);
+  const lastTurn = usage?.lastTurn;
+  const stepFreshInputTokens = tokens(last?.freshInputTokens);
+  const stepCacheReadTokens = tokens(last?.cacheReadTokens);
+  const promptTokens = last ? stepFreshInputTokens + stepCacheReadTokens : tokens(segment.estimatedTokens);
   const context = ratio(promptTokens, contextWindow);
   const soft = ratio(promptTokens, softTokenLimit);
+  const turnFreshInputTokens = tokens(lastTurn?.freshInputTokens);
+  const turnCacheReadTokens = tokens(lastTurn?.cacheReadTokens);
+  const turnPromptTokens = turnFreshInputTokens + turnCacheReadTokens;
+  const cacheHitRate = last
+    ? ratio(stepCacheReadTokens, promptTokens)
+    : lastTurn && turnPromptTokens > 0
+      ? ratio(turnCacheReadTokens, turnPromptTokens)
+      : null;
   return {
     segmentId: segment.segmentId,
-    promptTokens, freshInputTokens, cacheReadTokens, outputTokens: tokens(last?.outputTokens),
+    promptTokens,
+    freshInputTokens: last ? stepFreshInputTokens : turnFreshInputTokens,
+    cacheReadTokens: last ? stepCacheReadTokens : turnCacheReadTokens,
+    outputTokens: tokens(last?.outputTokens ?? lastTurn?.outputTokens),
     contextWindow, softTokenLimit,
     contextPercent: context === null ? null : 100 * context,
     softLimitPercent: soft === null ? null : 100 * soft,
-    cacheHitRate: last ? ratio(cacheReadTokens, promptTokens) : null,
+    cacheHitRate,
     segmentCacheHitRate: ratio(tokens(usage?.segmentCacheReadTokens), tokens(usage?.segmentInputTokens)),
     segmentInputTokens: tokens(usage?.segmentInputTokens),
     segmentCacheReadTokens: tokens(usage?.segmentCacheReadTokens),

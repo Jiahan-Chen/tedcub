@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import type { ExecutionStep, InteractivePromptPayload } from "@chat-sop/sop-kernel";
 import {
+  createAgyUsageTracker,
   formatToolTitle,
   isBenignToolProbeMiss,
   resolveTurnTimeouts,
@@ -981,6 +982,7 @@ export async function runAgyAcpTurn(
   let inputTokens = 0;
   let outputTokens = 0;
   let cacheReadTokens = 0;
+  const usageTracker = createAgyUsageTracker();
   let thinkSegmentIdx = 0;
   let activeThinkStepId: string | null = null;
   let abortedByUser = false;
@@ -1528,30 +1530,10 @@ export async function runAgyAcpTurn(
 
     const applyUsageObj = (usageObj: any) => {
       if (!usageObj || typeof usageObj !== "object") return;
-      const inTok = Number(
-        usageObj.inputTokens ??
-          usageObj.input_tokens ??
-          usageObj.promptTokens ??
-          usageObj.prompt_tokens ??
-          0,
-      );
-      const outTok = Number(
-        usageObj.outputTokens ??
-          usageObj.output_tokens ??
-          usageObj.completionTokens ??
-          usageObj.completion_tokens ??
-          0,
-      );
-      const cacheTok = Number(
-        usageObj.cachedReadTokens ??
-          usageObj.cacheReadTokens ??
-          usageObj.cache_read_tokens ??
-          usageObj.cache_read_input_tokens ??
-          0,
-      );
-      if (inTok > 0) inputTokens = Math.max(inputTokens, inTok);
-      if (outTok > 0) outputTokens = Math.max(outputTokens, outTok);
-      if (cacheTok > 0) cacheReadTokens = Math.max(cacheReadTokens, cacheTok);
+      const observed = usageTracker.observe(usageObj);
+      if (observed.inputTokens > 0) inputTokens = Math.max(inputTokens, observed.inputTokens);
+      if (observed.outputTokens > 0) outputTokens = Math.max(outputTokens, observed.outputTokens);
+      if (observed.cacheReadTokens > 0) cacheReadTokens = Math.max(cacheReadTokens, observed.cacheReadTokens);
     };
 
     unregisterHandler = daemon.registerSessionHandler(conversationId, (u) => {
@@ -2007,6 +1989,7 @@ export async function runAgyAcpTurn(
       const doneTools = Array.from(stepsMap.values()).filter(
         (s) => s.kind === "tool" && s.state === "done",
       ).length;
+      const { turnUsage, lastStepUsage } = usageTracker.finalize(doneTools);
       applyFallbackTokenEstimates(fullText.trim(), doneTools);
       return {
         result: {
@@ -2020,6 +2003,8 @@ export async function runAgyAcpTurn(
           inputTokens,
           outputTokens,
           cacheReadTokens,
+          lastStepUsage,
+          turnUsage,
           steps: finalizeSteps(false),
           error: "用户已停止生成",
         },
@@ -2038,6 +2023,7 @@ export async function runAgyAcpTurn(
       const completedTools = Array.from(stepsMap.values()).filter(
         (s) => s.kind === "tool" && s.state === "done",
       ).length;
+      const { turnUsage, lastStepUsage } = usageTracker.finalize(completedTools);
       applyFallbackTokenEstimates(fullText.trim(), completedTools);
       const errMsg =
         reason === "context_rollover"
@@ -2063,6 +2049,8 @@ export async function runAgyAcpTurn(
           inputTokens,
           outputTokens,
           cacheReadTokens,
+          lastStepUsage,
+          turnUsage,
           steps: finalizeSteps(false),
           error: errMsg,
         },
@@ -2121,6 +2109,7 @@ export async function runAgyAcpTurn(
       opts.onDelta?.(effectiveText);
     }
 
+    const { turnUsage, lastStepUsage } = usageTracker.finalize(completedToolSteps.length);
     applyFallbackTokenEstimates(effectiveText, completedToolSteps.length);
 
     const hasUsableReply = Boolean(effectiveText) || Boolean(capturedInteractivePrompt);
@@ -2147,6 +2136,8 @@ export async function runAgyAcpTurn(
         inputTokens,
         outputTokens,
         cacheReadTokens,
+        lastStepUsage,
+        turnUsage,
         steps: finalSteps,
         rawToolCalls: capturedRawToolCalls,
         ...(capturedInteractivePrompt ? { interactivePrompt: capturedInteractivePrompt } : {}),
@@ -2162,6 +2153,10 @@ export async function runAgyAcpTurn(
       },
     };
   } catch (err) {
+    const doneTools = Array.from(stepsMap.values()).filter(
+      (s) => s.kind === "tool" && s.state === "done",
+    ).length;
+    const { turnUsage, lastStepUsage } = usageTracker.finalize(doneTools);
     return {
       result: {
         ok: false,
@@ -2173,6 +2168,8 @@ export async function runAgyAcpTurn(
         inputTokens,
         outputTokens,
         cacheReadTokens,
+        lastStepUsage,
+        turnUsage,
         steps: finalizeSteps(false),
         error: `agy ACP 执行失败: ${(err as Error).message}`,
       },

@@ -1,17 +1,22 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  AlertTriangle,
+  ArrowRight,
   Check,
   ChevronDown,
   ChevronRight,
   Crown,
+  Route,
   Shield,
   ShieldAlert,
   ShieldCheck,
+  Trash2,
   UserPlus,
   Users,
 } from "lucide-react";
 import type {
   CreatedEmployeePresetPolicy,
+  FixedRouteRule,
   ManagerDispatchMode,
   PermissionProfilePreset,
   WorkspaceGovernanceConfig,
@@ -36,6 +41,12 @@ const DEFAULT_GOVERNANCE: WorkspaceGovernanceConfig = {
   defaultManagerMode: "allow",
   createdEmployeeDefaultPreset: "inherit",
 };
+
+/**
+ * Mirrors FIXED_ROUTE_ANY_USER from @chat-sop/harness-auth (its runtime entry pulls in node:fs, so the
+ * browser bundle only imports types). Valid only as a source: every user-tier room, incl. new project bots.
+ */
+const FIXED_ROUTE_ANY_USER = "*:user";
 
 const DEFAULT_AUTH_OPTIONS: Array<{
   id: PermissionProfilePreset;
@@ -115,6 +126,11 @@ export function PermissionsSettingsPanel({
   const [loadingManagers, setLoadingManagers] = useState(true);
   const [updatingRoomId, setUpdatingRoomId] = useState<string | null>(null);
   const [showManagerGovernance, setShowManagerGovernance] = useState(false);
+  const [routeRooms, setRouteRooms] = useState<VirtualRoom[] | null>(null);
+  const [routeRoomsFailed, setRouteRoomsFailed] = useState(false);
+  const [routeFrom, setRouteFrom] = useState<string>(FIXED_ROUTE_ANY_USER);
+  const [routeTo, setRouteTo] = useState<string>("");
+  const [routeError, setRouteError] = useState<string | null>(null);
 
   const flashSaved = useCallback((msg: string) => {
     setSavedTip(msg);
@@ -211,6 +227,105 @@ export function PermissionsSettingsPanel({
         : clamped === 0
           ? "Auto-dispatch disabled"
           : `Daily budget set to ${clamped}`,
+    );
+  };
+
+  const loadRouteRooms = useCallback(async () => {
+    setRouteRoomsFailed(false);
+    try {
+      const res = await api.listRooms();
+      setRouteRooms(res.rooms);
+    } catch {
+      setRouteRoomsFailed(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (showManagerGovernance && routeRooms === null && !routeRoomsFailed) {
+      void loadRouteRooms();
+    }
+  }, [showManagerGovernance, routeRooms, routeRoomsFailed, loadRouteRooms]);
+
+  const fixedRoutes: FixedRouteRule[] = governance.fixedRoutes ?? [];
+  const managerIds = useMemo(() => new Set(managers.map((m) => m.roomId)), [managers]);
+  const roomById = useMemo(
+    () => new Map((routeRooms || []).map((r) => [r.id, r] as const)),
+    [routeRooms],
+  );
+  // Plain employee chats that can be picked as an exact source (hidden sub-rooms / groups excluded).
+  const employeeSourceRooms = useMemo(
+    () =>
+      (routeRooms || []).filter(
+        (r) =>
+          (r.kind || "direct") === "direct" &&
+          !r.parentGroupId &&
+          !r.deletedAt &&
+          !r.archivedAt &&
+          !managerIds.has(r.id),
+      ),
+    [routeRooms, managerIds],
+  );
+  const targetManagers = managers.filter((m) => m.roomId !== routeFrom);
+
+  const routeEndpointLabel = (roomId: string): { text: string; missing: boolean } => {
+    if (roomId === FIXED_ROUTE_ANY_USER) {
+      return {
+        text: isZh ? "全部员工（user 权限，含新建项目 bot）" : "All employees (user tier, incl. new project bots)",
+        missing: false,
+      };
+    }
+    const manager = managers.find((m) => m.roomId === roomId);
+    if (manager) return { text: manager.name, missing: false };
+    const room = roomById.get(roomId);
+    if (room && !room.deletedAt) return { text: room.name, missing: false };
+    // Rooms not loaded yet (or failed): show the raw id instead of claiming it was deleted.
+    if (routeRooms === null) return { text: roomId, missing: false };
+    return { text: isZh ? `已删除房间（${roomId}）` : `Deleted room (${roomId})`, missing: true };
+  };
+
+  const saveFixedRoutes = async (next: FixedRouteRule[], tip: string) => {
+    setRouteError(null);
+    try {
+      await saveGovernancePatch({ fixedRoutes: next }, tip);
+      return true;
+    } catch (err) {
+      setRouteError(
+        (err instanceof Error && err.message) || (isZh ? "保存固定路由失败，请重试。" : "Failed to save fixed routes."),
+      );
+      return false;
+    }
+  };
+
+  const handleAddFixedRoute = async () => {
+    const from = routeFrom.trim();
+    const to = routeTo.trim();
+    if (!from || !to) {
+      setRouteError(isZh ? "请同时选择来源和目标主管。" : "Pick both a source and a target manager.");
+      return;
+    }
+    if (to === FIXED_ROUTE_ANY_USER) {
+      setRouteError(isZh ? "目标不能是「全部员工」，禁止放开员工互相唤醒。" : "Target cannot be All employees.");
+      return;
+    }
+    if (from === to) {
+      setRouteError(isZh ? "来源和目标不能是同一个房间。" : "Source and target must differ.");
+      return;
+    }
+    if (fixedRoutes.some((r) => r.fromRoomId === from && r.toRoomId === to)) {
+      setRouteError(isZh ? "这条规则已经存在。" : "This rule already exists.");
+      return;
+    }
+    const ok = await saveFixedRoutes(
+      [...fixedRoutes, { fromRoomId: from, toRoomId: to }],
+      isZh ? "已添加固定路由" : "Fixed route added",
+    );
+    if (ok) setRouteTo("");
+  };
+
+  const handleRemoveFixedRoute = (rule: FixedRouteRule) => {
+    void saveFixedRoutes(
+      fixedRoutes.filter((r) => !(r.fromRoomId === rule.fromRoomId && r.toRoomId === rule.toRoomId)),
+      isZh ? "已移除固定路由" : "Fixed route removed",
     );
   };
 
@@ -498,6 +613,179 @@ export function PermissionsSettingsPanel({
                 : "New hires created by managers are always employees with this initial preset."}
             </p>
           </div>
+        </div>
+
+        {/* 2.3 Fixed-route whitelist (manager handoffs + employee upward reports) */}
+        <div className="rounded-xl border border-slate-200/90 bg-white p-3.5 space-y-3">
+          <div>
+            <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-slate-900">
+              <Route className="h-3.5 w-3.5 text-slate-500" />
+              {isZh ? "固定路由白名单" : "Fixed-Route Whitelist"}
+              <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10.5px] font-medium text-slate-600">
+                {fixedRoutes.length}
+              </span>
+            </div>
+            <p className="mt-0.5 text-[11px] leading-snug text-slate-500">
+              {isZh
+                ? "只有列在这里的「来源 → 主管」才能唤醒主管房间。来源选「全部员工」时，所有普通员工（含以后新建的项目 bot）都能向该主管上行汇报；员工之间仍不能互相唤醒，同一条路由链回弹或超过跳数会自动熔断。"
+                : "Only listed source → manager pairs may wake a manager room. With All employees as source, every employee (incl. future project bots) can report upward to that manager; employees still cannot wake each other, and echo loops or hop overflow are cut off automatically."}
+            </p>
+          </div>
+
+          {fixedRoutes.length === 0 ? (
+            <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50/40 px-3 py-3 text-center text-[11.5px] text-slate-500">
+              {isZh ? "尚未配置固定路由，主管房间只接受老板直接唤醒。" : "No fixed routes yet; manager rooms only wake on your direct messages."}
+            </div>
+          ) : (
+            <ul className="space-y-1.5">
+              {fixedRoutes.map((rule) => {
+                const from = routeEndpointLabel(rule.fromRoomId);
+                const to = routeEndpointLabel(rule.toRoomId);
+                const isWildcard = rule.fromRoomId === FIXED_ROUTE_ANY_USER;
+                const targetNotManager =
+                  !loadingManagers && !to.missing && !managerIds.has(rule.toRoomId);
+                return (
+                  <li
+                    key={`${rule.fromRoomId}->${rule.toRoomId}`}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200/80 bg-slate-50/50 px-2.5 py-1.5"
+                  >
+                    <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[12px]">
+                      <span
+                        className={`truncate rounded-md px-1.5 py-0.5 font-medium ${
+                          isWildcard
+                            ? "bg-emerald-50 text-emerald-700"
+                            : from.missing
+                              ? "bg-slate-100 text-slate-400 line-through"
+                              : "bg-white text-slate-800"
+                        }`}
+                        title={rule.fromRoomId}
+                      >
+                        {from.text}
+                      </span>
+                      <ArrowRight className="h-3 w-3 shrink-0 text-slate-400" />
+                      <span
+                        className={`truncate rounded-md px-1.5 py-0.5 font-medium ${
+                          to.missing ? "bg-slate-100 text-slate-400 line-through" : "bg-rose-50 text-rose-600"
+                        }`}
+                        title={rule.toRoomId}
+                      >
+                        {to.text}
+                      </span>
+                      {targetNotManager && (
+                        <span className="inline-flex items-center gap-1 text-[10.5px] text-amber-600">
+                          <AlertTriangle className="h-3 w-3" />
+                          {isZh ? "目标已不是主管，规则暂不生效" : "Target is no longer a manager; inactive"}
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => handleRemoveFixedRoute(rule)}
+                      aria-label={
+                        isZh ? `移除固定路由 ${from.text} → ${to.text}` : `Remove fixed route ${from.text} → ${to.text}`
+                      }
+                      className="rounded-md p-1 text-slate-400 transition hover:bg-rose-50 hover:text-rose-600 disabled:opacity-50"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={routeFrom}
+              disabled={saving}
+              onChange={(e) => {
+                setRouteFrom(e.target.value);
+                if (e.target.value === routeTo) setRouteTo("");
+                setRouteError(null);
+              }}
+              aria-label={isZh ? "固定路由来源" : "Fixed route source"}
+              className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[12px] font-medium text-slate-900 outline-none focus:border-slate-400 disabled:opacity-50"
+            >
+              <option value={FIXED_ROUTE_ANY_USER}>
+                {isZh ? "全部员工（user 权限，含新建项目 bot）" : "All employees (user tier, incl. new project bots)"}
+              </option>
+              {managers.length > 0 && (
+                <optgroup label={isZh ? "主管（同级移交）" : "Managers (peer handoff)"}>
+                  {managers.map((m) => (
+                    <option key={m.roomId} value={m.roomId}>
+                      {m.name}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              {employeeSourceRooms.length > 0 && (
+                <optgroup label={isZh ? "单个员工" : "Single employee"}>
+                  {employeeSourceRooms.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.name}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+            </select>
+            <ArrowRight className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+            <select
+              value={routeTo}
+              disabled={saving || targetManagers.length === 0}
+              onChange={(e) => {
+                setRouteTo(e.target.value);
+                setRouteError(null);
+              }}
+              aria-label={isZh ? "固定路由目标主管" : "Fixed route target manager"}
+              className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[12px] font-medium text-slate-900 outline-none focus:border-slate-400 disabled:opacity-50"
+            >
+              <option value="">
+                {targetManagers.length === 0
+                  ? isZh
+                    ? "暂无可选主管"
+                    : "No managers available"
+                  : isZh
+                    ? "选择目标主管…"
+                    : "Pick target manager…"}
+              </option>
+              {targetManagers.map((m) => (
+                <option key={m.roomId} value={m.roomId}>
+                  {m.name}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              disabled={saving || !routeTo}
+              onClick={() => void handleAddFixedRoute()}
+              className="rounded-lg border border-slate-900 bg-slate-900 px-3 py-1.5 text-[12px] font-medium text-white transition hover:bg-slate-800 disabled:opacity-50"
+            >
+              {isZh ? "添加" : "Add"}
+            </button>
+          </div>
+
+          {routeRoomsFailed && (
+            <div className="flex items-center gap-2 text-[11px] text-slate-500">
+              <span>{isZh ? "员工列表加载失败，单个员工暂不可选。" : "Failed to load employees; single-employee sources unavailable."}</span>
+              <button
+                type="button"
+                onClick={() => void loadRouteRooms()}
+                className="font-medium text-slate-700 underline underline-offset-2 hover:text-slate-900"
+              >
+                {isZh ? "重试" : "Retry"}
+              </button>
+            </div>
+          )}
+          {routeError && (
+            <div
+              role="alert"
+              className="flex items-start gap-1.5 rounded-lg border border-rose-200 bg-rose-50/80 px-2.5 py-1.5 text-[11.5px] text-rose-700"
+            >
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span>{routeError}</span>
+            </div>
+          )}
         </div>
 
         <div className="border-t border-slate-100" />

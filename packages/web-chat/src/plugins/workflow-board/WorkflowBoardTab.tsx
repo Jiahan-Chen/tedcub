@@ -24,6 +24,7 @@ import {
   isWorkflowSubRoom,
   type VirtualRoom,
   type WorkflowGateChoice,
+  type WorkflowModelCandidate,
   type WorkflowProfilesFile,
   type WorkflowRunState,
   type WorkflowStageId,
@@ -337,7 +338,7 @@ export const WorkflowBoardTab: React.FC<{
   ]);
 
   const handleGateSubmit = useCallback(
-    async (choice: WorkflowGateChoice, reason?: string) => {
+    async (choice: WorkflowGateChoice, reason?: string, switchModel?: WorkflowModelCandidate) => {
       if (!selectedRun?.activeGate) return;
       if (
         (choice === "instruct-backend" ||
@@ -356,6 +357,7 @@ export const WorkflowBoardTab: React.FC<{
           choice,
           decidedBy: "human",
           reason: (reason || "").trim() || undefined,
+          ...(switchModel ? { switchModel } : {}),
         });
         if (!res.ok) {
           setActionError(res.message || "关口提交失败");
@@ -1008,6 +1010,29 @@ export const WorkflowBoardTab: React.FC<{
                     ))}
                   </div>
                 )}
+
+                {selectedRun.activeGate.allowedChoices.includes("switch-model") &&
+                  selectedRun.activeGate.switchCandidates &&
+                  selectedRun.activeGate.switchCandidates.length > 0 && (
+                    <div className="space-y-1 rounded-lg border border-indigo-200 bg-white/90 p-2">
+                      <div className="text-[11px] font-medium text-indigo-800">
+                        选择接替模型继续（复用原工作区）：
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {selectedRun.activeGate.switchCandidates.map((cand) => (
+                          <button
+                            key={`${cand.mode}:${cand.model}`}
+                            type="button"
+                            disabled={busyAction !== null}
+                            onClick={() => void handleGateSubmit("switch-model", undefined, cand)}
+                            className="rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
+                          >
+                            切到 {cand.mode}/{cand.model}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
 
                 <div className="flex flex-wrap gap-1.5">
                   {selectedRun.activeGate.allowedChoices.includes("summarize") && (

@@ -73,11 +73,19 @@ function label(value: unknown): string | undefined {
 
 function windowFrom(raw: unknown): QuotaWindow | undefined {
   const row = record(raw);
-  const name = label(row.name ?? row.label ?? row.display_name ?? row.windowKey ?? row.title);
+  const name = label(row.name ?? row.label ?? row.display_name ?? row.windowKey ?? row.title ?? row.window);
   if (!name) return undefined;
-  const key = label(row.windowKey) ?? name;
+  const key = label(row.windowKey ?? row.window) ?? name;
   const windowKey = /five hour|5\s*(?:h|hour)/i.test(key) ? "5h"
     : /weekly|7\s*(?:d|day)/i.test(key) ? "weekly" : /credits/i.test(key) ? "credits" : key;
+  const metadata = {
+    name, windowKey,
+    resetsAt: date(row.resetsAt ?? row.reset_time),
+    asOf: date(row.asOf),
+    stale: typeof row.stale === "boolean" ? row.stale : undefined,
+  };
+  if (row.disabled === true && windowKey !== "disabled") return { ...metadata, disabled: true };
+
   const remainingFraction = finite(row.remaining_fraction);
   const used = percent(row.usedPercent ?? row.used);
   const remaining = percent(row.remainingPercent ?? row.remaining
@@ -85,15 +93,20 @@ function windowFrom(raw: unknown): QuotaWindow | undefined {
   const amount = finite(row.amount);
   const limit = finite(row.limit);
   return {
-    name, windowKey,
+    ...metadata,
     usedPercent: used ?? (remaining === undefined ? undefined : 100 - remaining),
     remainingPercent: remaining ?? (used === undefined ? undefined : 100 - used),
-    resetsAt: date(row.resetsAt ?? row.reset_time),
     amount, limit, unit: label(row.unit),
     disabled: row.disabled === true || undefined,
-    asOf: date(row.asOf),
-    stale: typeof row.stale === "boolean" ? row.stale : undefined,
   };
+}
+
+function hasWindowMetrics(window: QuotaWindow): boolean {
+  return window.remainingPercent !== undefined || window.amount !== undefined || window.disabled === true;
+}
+
+function hasQuotaPayload(entry: QuotaEntry): boolean {
+  return entry.balance !== undefined || entry.windows.some(hasWindowMetrics);
 }
 
 function staleEntry(entry: QuotaEntry, readError: QuotaError): QuotaEntry {
@@ -139,7 +152,16 @@ function entryFrom(raw: unknown, source: QuotaSource): QuotaEntry | undefined {
 
 export function parseMagpieQuotas(stdout: string): QuotaEntry[] {
   const raw = decodeLines(stdout, "[") as unknown[];
-  const entries = raw.flatMap((row) => entryFrom(row, "magpie") ?? []);
+  const entries = raw.flatMap((value) => {
+    const entry = entryFrom(value, "magpie");
+    if (!entry) return [];
+    if (entry.readError || entry.windows.length > 0 || entry.balance !== undefined) return entry;
+    const row = record(value);
+    // OpenCode Zen Free is a known subscription without quota windows.
+    const knownFreeSubscription = entry.id === "opencode-zen-free" && entry.kind === "subscription";
+    return knownFreeSubscription && Array.isArray(row.windows) && row.windows.length === 0 && row.balance === undefined
+      ? entry : staleEntry(entry, "invalid_response");
+  });
   if (raw.length && !entries.length) throw new SyntaxError("Unexpected Magpie quota schema");
   return entries;
 }
@@ -149,10 +171,11 @@ export function parseAgyQuotas(stdout: string): QuotaEntry[] {
   if (!Array.isArray(groups)) throw new SyntaxError("Unexpected Antigravity quota schema");
   return groups.flatMap((value) => {
     const group = record(value);
-    const name = label(group.name ?? group.title ?? group.label ?? group.display_name);
-    const id = name === "Gemini Models" ? "agy-gemini" : name === "Claude and GPT models" ? "agy-3p" : null;
+    const rawName = group.name ?? group.title ?? group.label ?? group.display_name;
+    const name = typeof rawName === "string" ? rawName.trim().replace(/\s+/g, " ").toLowerCase() : "";
+    const id = name === "gemini models" ? "agy-gemini" : name === "claude and gpt models" ? "agy-3p" : null;
     if (!id) return [];
-    const rows = group.limits ?? group.windows ?? group.items ?? group.quotas ?? group.entries;
+    const rows = group.buckets ?? group.limits ?? group.windows ?? group.items ?? group.quotas ?? group.entries;
     const windows = group.disabled === true
       ? [{ name: "Disabled", windowKey: "disabled", disabled: true, remainingPercent: 0 }]
       : Array.isArray(rows) ? rows.flatMap((value) => windowFrom(value) ?? []) : [];
@@ -266,14 +289,13 @@ export class QuotaMonitor {
         this.sources[source] = { ...this.sources[source], readError: "invalid_response", stale: true };
         entries = old.map((entry) => staleEntry(entry, "invalid_response"));
       } else {
-        const hasWindowMetrics = (window: QuotaWindow) =>
-          window.remainingPercent !== undefined || window.amount !== undefined || window.disabled === true;
         const seenIds = new Set<string>();
         entries = parsed.map((entry) => {
           seenIds.add(entry.id);
           const previous = old.find((item) => item.id === entry.id);
-          const hasPayload = entry.balance !== undefined || entry.windows.some(hasWindowMetrics);
-          if (entry.readError || !hasPayload) {
+          const emptyQuota = source === "magpie" && entry.windows.length === 0 && !entry.stale
+            && (!previous || !hasQuotaPayload(previous));
+          if (entry.readError || (!hasQuotaPayload(entry) && !emptyQuota)) {
             return staleEntry(previous ?? entry, entry.readError ?? "invalid_response");
           }
           if (source === "agy" && entry.windows.length === 1 && isDisabledPoolWindow(entry.windows[0])) {

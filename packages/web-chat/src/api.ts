@@ -2774,6 +2774,7 @@ export const api = {
       choice: WorkflowGateChoice;
       decidedBy?: WorkflowGateDecidedBy;
       reason?: string;
+      switchModel?: WorkflowModelCandidate;
     },
   ) =>
     jsonFetch<{ ok: boolean; statusCode?: number; message: string; run?: WorkflowRunState }>(

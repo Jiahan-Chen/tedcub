@@ -149,6 +149,105 @@ export interface AgyCliRunResult {
   error?: string;
 }
 
+export interface AgyUsageTracker {
+  observe: (usageObj: unknown) => {
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadTokens: number;
+  };
+  finalize: (completedToolCount: number) => {
+    turnUsage?: StepTokenUsage;
+    lastStepUsage?: StepTokenUsage;
+  };
+}
+
+function nonNegFinite(value: unknown): number {
+  const n = Number(value ?? 0);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/**
+ * Tracks real model-reported token usage for Antigravity ACP / stream-json runs.
+ * - Never fabricates usage from fallback text estimates.
+ * - Produces `turnUsage` whenever the provider reported real prompt/cache tokens.
+ * - Produces `lastStepUsage` only when a single-step delta was observed or the turn
+ *   had zero tool calls (avoiding inflating context occupancy with multi-tool cumulative sums).
+ */
+export function createAgyUsageTracker(): AgyUsageTracker {
+  let measured = false;
+  let observeCount = 0;
+  let maxRawInput = 0;
+  let maxFresh = 0;
+  let maxCache = 0;
+  let maxOut = 0;
+  let observedDeltaStep: StepTokenUsage | undefined;
+
+  return {
+    observe(usageObj: unknown) {
+      if (!usageObj || typeof usageObj !== "object") {
+        return { inputTokens: maxRawInput, outputTokens: maxOut, cacheReadTokens: maxCache };
+      }
+      const u = usageObj as Record<string, unknown>;
+      const inTok = nonNegFinite(
+        u.inputTokens ?? u.input_tokens ?? u.promptTokens ?? u.prompt_tokens,
+      );
+      const outTok = nonNegFinite(
+        u.outputTokens ?? u.output_tokens ?? u.completionTokens ?? u.completion_tokens,
+      );
+      const cacheTok = nonNegFinite(
+        u.cachedReadTokens ?? u.cacheReadTokens ?? u.cache_read_tokens ?? u.cache_read_input_tokens,
+      );
+      const cacheWriteTok = nonNegFinite(
+        u.cacheWriteTokens ?? u.cache_write_tokens ?? u.cache_creation_input_tokens,
+      );
+
+      const freshTok = inTok + cacheWriteTok;
+      if (freshTok + cacheTok + outTok <= 0) {
+        return { inputTokens: maxRawInput, outputTokens: maxOut, cacheReadTokens: maxCache };
+      }
+
+      measured = true;
+      observeCount += 1;
+      const prevFresh = maxFresh;
+      const prevCache = maxCache;
+      const prevOut = maxOut;
+
+      if (inTok > 0) maxRawInput = Math.max(maxRawInput, inTok);
+      if (freshTok > 0) maxFresh = Math.max(maxFresh, freshTok);
+      if (cacheTok > 0) maxCache = Math.max(maxCache, cacheTok);
+      if (outTok > 0) maxOut = Math.max(maxOut, outTok);
+
+      if (observeCount >= 2 && maxFresh + maxCache > prevFresh + prevCache) {
+        const deltaFresh = Math.max(0, maxFresh - prevFresh);
+        const deltaCache = Math.max(0, maxCache - prevCache);
+        const deltaOut = Math.max(0, maxOut - prevOut);
+        if (deltaFresh + deltaCache > 0) {
+          observedDeltaStep = {
+            freshInputTokens: deltaFresh,
+            cacheReadTokens: deltaCache,
+            outputTokens: deltaOut,
+          };
+        }
+      }
+
+      return { inputTokens: maxRawInput, outputTokens: maxOut, cacheReadTokens: maxCache };
+    },
+    finalize(completedToolCount: number) {
+      if (!measured || maxFresh + maxCache <= 0) {
+        return { turnUsage: undefined, lastStepUsage: undefined };
+      }
+      const turnUsage: StepTokenUsage = {
+        freshInputTokens: maxFresh,
+        cacheReadTokens: maxCache,
+        outputTokens: maxOut,
+      };
+      const lastStepUsage =
+        observedDeltaStep ?? (completedToolCount <= 0 ? turnUsage : undefined);
+      return { turnUsage, lastStepUsage };
+    },
+  };
+}
+
 function parsePositiveEnvMs(name: string, fallbackMs: number): number {
   const raw = process.env[name];
   if (!raw) return fallbackMs;
@@ -614,6 +713,7 @@ export async function runAgyCliTurn(opts: AgyCliRunOptions): Promise<AgyCliRunRe
     let inputTokens = 0;
     let outputTokens = 0;
     let cacheReadTokens = 0;
+    const usageTracker = createAgyUsageTracker();
     let settled = false;
     let abortedByUser = false;
     let timedOut = false;
@@ -806,9 +906,10 @@ export async function runAgyCliTurn(opts: AgyCliRunOptions): Promise<AgyCliRunRe
             conversationId = su.conversation_id;
           }
           if (su.usage) {
-            inputTokens = Math.max(inputTokens, Number(su.usage.input_tokens || 0));
-            outputTokens = Math.max(outputTokens, Number(su.usage.output_tokens || 0));
-            cacheReadTokens = Math.max(cacheReadTokens, Number(su.usage.cache_read_tokens || 0));
+            const observed = usageTracker.observe(su.usage);
+            inputTokens = observed.inputTokens;
+            outputTokens = observed.outputTokens;
+            cacheReadTokens = observed.cacheReadTokens;
           }
 
           const stepIndex = su.step_index ?? "x";
@@ -986,9 +1087,10 @@ export async function runAgyCliTurn(opts: AgyCliRunOptions): Promise<AgyCliRunRe
             emitDelta(r.response);
           }
           if (r.usage) {
-            inputTokens = Number(r.usage.input_tokens || inputTokens);
-            outputTokens = Number(r.usage.output_tokens || outputTokens);
-            cacheReadTokens = Number(r.usage.cache_read_tokens || cacheReadTokens);
+            const observed = usageTracker.observe(r.usage);
+            inputTokens = observed.inputTokens || inputTokens;
+            outputTokens = observed.outputTokens || outputTokens;
+            cacheReadTokens = observed.cacheReadTokens || cacheReadTokens;
           }
           if (r.status && r.status !== "SUCCESS" && r.error) {
             stderrText += `\n${String(r.error)}`;
@@ -1053,6 +1155,8 @@ export async function runAgyCliTurn(opts: AgyCliRunOptions): Promise<AgyCliRunRe
 
       const durationMs = Date.now() - startedAt;
       const finalSteps = finalizeSteps(!abortedByUser && code === 0);
+      const completedTools = finalSteps.filter((s) => s.kind === "tool" && s.state === "done").length;
+      const { turnUsage, lastStepUsage } = usageTracker.finalize(completedTools);
 
       if (abortedByUser) {
         resolve({
@@ -1066,6 +1170,8 @@ export async function runAgyCliTurn(opts: AgyCliRunOptions): Promise<AgyCliRunRe
           inputTokens,
           outputTokens,
           cacheReadTokens,
+          lastStepUsage,
+          turnUsage,
           steps: finalSteps,
           error: "用户已停止生成",
         });
@@ -1087,6 +1193,8 @@ export async function runAgyCliTurn(opts: AgyCliRunOptions): Promise<AgyCliRunRe
           inputTokens,
           outputTokens,
           cacheReadTokens,
+          lastStepUsage,
+          turnUsage,
           steps: finalSteps,
           error:
             reason === "idle"
@@ -1108,6 +1216,8 @@ export async function runAgyCliTurn(opts: AgyCliRunOptions): Promise<AgyCliRunRe
           inputTokens,
           outputTokens,
           cacheReadTokens,
+          lastStepUsage,
+          turnUsage,
           steps: finalSteps,
           error: cleanErr,
         });
@@ -1130,6 +1240,8 @@ export async function runAgyCliTurn(opts: AgyCliRunOptions): Promise<AgyCliRunRe
         inputTokens,
         outputTokens,
         cacheReadTokens,
+        lastStepUsage,
+        turnUsage,
         steps: finalSteps,
         ...(capturedInteractivePrompt ? { interactivePrompt: capturedInteractivePrompt } : {}),
       });

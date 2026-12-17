@@ -168,6 +168,8 @@ export interface NativeSopToolHooks {
   personaId?: string;
   /** Tool loading tier for Tedcub-owned harness runtimes ("chat" = 3 tools, "work" = 12 tools, "full" = 18 tools). Defaults to "full". */
   profile?: ToolProfile;
+  /** User request for this turn, used to load the scheduler for directed reports in light chats. */
+  userText?: string;
   /** Whether the modular scheduler tool is enabled for this turn (defaults to true). */
   enableScheduler?: boolean;
   /** Optional external iOS Simulator plugin manager (0 tools added when disabled/absent). */
@@ -188,6 +190,8 @@ const FULL_PROFILE_RE =
 
 const WORK_PROFILE_RE =
   /(?:~\/|\/[\w.-]+\/|代码|文件|目录|脚本|渲染|剪辑|配音|分镜|视频|宣传片|编译|构建|报错|修复|重构|测试|表格|文档|方案|计划|拆解|截图|截屏|录屏|教程|演示|写一个|改一下|定时|提醒|备忘|记一下|闹钟|日程|到时候|每天|每周|每月|明天|后天|下周|点钟|几点|分钟后|小时后|周期|轮询|模拟器|真机|cron|schedule|timer|remind|memo|alarm|read|write|edit|file|folder|code|script|build|render|debug|plan|project|screenshot|tutorial|walkthrough|capture|ios|simulator|xcode|simctl|iphone)/i;
+
+const DIRECTED_REPORT_RE = /(?:[向给跟对][^。！？\n]{1,40}(?:汇报|上报|报告)|(?:汇报|上报)[^。！？\n]{0,32}给|\breport\s+(?:[^.!?\n]{1,80}\s+)?to\s+)/i;
 
 /**
  * Classifies a turn into a 3-tier tool loading profile for Tedcub-owned runtimes (API / ZenGate / Ollama).
@@ -595,10 +599,13 @@ export function createNativeSopTools(
       },
     }));
 
-  // 3-tier lazy loading (token budget) only decides HOW MANY tools are shown, never WHICH channel has them.
+  // Profile filtering follows the shared surface and the scheduler feature gate.
   const profile: ToolProfile = hooks?.profile || "full";
   if (profile === "chat") {
-    return [askUserQuestionTool, ...surfaceTools.filter((t) => CHAT_SURFACE.has(t.name))];
+    const directedReport = DIRECTED_REPORT_RE.test(hooks?.userText || "");
+    return [askUserQuestionTool, ...surfaceTools.filter((t) =>
+      CHAT_SURFACE.has(t.name) || (directedReport && t.name === "tedcub_schedule"),
+    )];
   }
   if (profile === "work") {
     return [
