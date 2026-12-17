@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from typing import List, Optional
 
 from .core.constants import CLI_VERSION, VALID_TRAIL_SYMBOLS, _emit_json
@@ -42,6 +43,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_tr.add_argument("--until", default=None, help="Optional YYYY-MM-DD cooldown expiry for `~` entries.")
     p_tr.add_argument("--req", action="append", default=[], help="Optional precondition gate token (e.g. `quota_reset`, repeatable).")
     p_tr.add_argument("--local", action="store_true", help="Write to child directory trails.log instead of inherited hub trails.log.")
+    p_tr.add_argument("--evidence-json", default=None, dest="evidence_json", help="Optional JSON object with execution evidence (`last_tool_ok`, `last_verify_passed`, `andon_active`, `require_verified_for_positive`).")
+    p_tr.add_argument("--force", action="store_true", help="Override soft governance checks for intentional `[+]` recovery writes (never bypasses prompt-injection or secret blocks).")
+    p_tr.add_argument("--allow-local-paths", action="store_true", dest="allow_local_paths", help="Allow personal home paths in private local trails.")
     p_tr.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON output.")
 
     p_sm = sub.add_parser("smell", help="Evaluate read-time half-life decayed routing logs across workspace + extends.")
@@ -64,6 +68,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_bp.add_argument("unit_ref")
     p_bp.add_argument("--title", required=True)
     p_bp.add_argument("--note", required=True)
+    p_bp.add_argument("--allow-local-paths", action="store_true", dest="allow_local_paths", help="Allow personal home paths in private local Field Notes.")
     p_bp.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON output.")
 
     p_san = sub.add_parser("sanitize", help="Lightweight pre-commit scan for local paths, common token prefixes, or private emails.")
@@ -119,7 +124,34 @@ def main(argv: Optional[List[str]] = None) -> int:
             else:
                 print(f"[ERROR] {msg}")
             return 1
-        return cmd_trail(ws_arg, sym, tgt, note, args.date, args.until, args.req, args.local, as_json=args.as_json)
+        evidence_obj = None
+        if args.evidence_json:
+            try:
+                parsed_ev = json.loads(args.evidence_json)
+                if not isinstance(parsed_ev, dict):
+                    raise ValueError("must be a JSON object")
+                evidence_obj = parsed_ev
+            except Exception as exc:
+                msg = f"Invalid `--evidence-json`: {exc}"
+                if args.as_json:
+                    _emit_json({"ok": False, "error": msg})
+                else:
+                    print(f"[ERROR] {msg}")
+                return 1
+        return cmd_trail(
+            ws_arg,
+            sym,
+            tgt,
+            note,
+            args.date,
+            args.until,
+            args.req,
+            args.local,
+            as_json=args.as_json,
+            evidence=evidence_obj,
+            force=args.force,
+            allow_local_paths=args.allow_local_paths,
+        )
     if args.command == "smell":
         return cmd_smell(args.workspace, args.today, args.target, args.limit, as_json=args.as_json)
     if args.command == "impact":
@@ -127,7 +159,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.command == "graph":
         return cmd_graph(args.workspace)
     if args.command == "backprop":
-        return cmd_backprop(args.workspace, args.unit_ref, args.title, args.note, as_json=args.as_json)
+        return cmd_backprop(
+            args.workspace,
+            args.unit_ref,
+            args.title,
+            args.note,
+            as_json=args.as_json,
+            allow_local_paths=args.allow_local_paths,
+        )
     if args.command == "sanitize":
         return cmd_sanitize(args.path, args.allow_domain, as_json=args.as_json)
     if args.command == "init-run":

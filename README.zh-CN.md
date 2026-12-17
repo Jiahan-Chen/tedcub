@@ -19,6 +19,7 @@
     <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-macOS.dmg">下载 macOS (.dmg)</a> ·
     <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-Windows-x64.zip">下载 Windows (.zip)</a> ·
     <a href="https://github.com/hooosberg/SOP.md">SOP.md 底层协议仓</a> ·
+    <a href="https://github.com/hooosberg/tedcub-robot">Tedcub Robot 具身机器人仓</a> ·
     <a href="./THIRD_PARTY_NOTICES.md">第三方开源鸣谢</a>
   </p>
 </div>
@@ -321,18 +322,25 @@ npm run package:windows:zip
 ## 相关生态、贡献者与开源协议
 
 - **联合技术报告（v3.1）**：[《当程序性长期记忆遇上有界上下文经济学：`SOP.md` 与 `Tedcub` 的双向协同设计》](./paper/SOP_Tedcub_Technical_Report_CN.md)（[English](./paper/SOP_Tedcub_Technical_Report_EN.md) · [网页学术版](https://hooosberg.com/sop/report/?utm_source=tedcub&utm_medium=readme) · [Zenodo DOI: `10.5281/zenodo.25184179`](https://doi.org/10.5281/zenodo.25184179) · [可复现基准脚本 (`paper/`)](./paper)）
-- **底层协议与配套执行端**：[**SOP.md**](https://github.com/hooosberg/SOP.md)（工作流契约、`trails.log` 避坑路由与断点续跑规范） · [**AgentLimb**](https://agentlimb.com/?utm_source=tedcub&utm_medium=readme)（MIT 开源浏览器 MCP 插件） · [**Tedcub 中文官网**](https://tedcub.hooosberg.com/zh?utm_source=tedcub&utm_medium=readme) · [**AI 自动化实战课（¥549 合集）**](https://hooosberg.com/courses/?utm_source=tedcub&utm_medium=readme)
-- **同作者生态桌面工具**：
+- **底层协议、具身兄弟仓与配套执行端**：[**SOP.md**](https://github.com/hooosberg/SOP.md)（工作流契约、`trails.log` 避坑路由、6 层抗投毒治理与断点续跑规范） · [**Tedcub Robot**](https://github.com/hooosberg/tedcub-robot)（真物理 MuJoCo 具身智能工作台与三赛道基准 · [产品页](https://hooosberg.com/apps/tedcub-robot/?utm_source=tedcub&utm_medium=readme)） · [**AgentLimb**](https://agentlimb.com/?utm_source=tedcub&utm_medium=readme)（[GitHub](https://github.com/hooosberg/AgentLimb)，MIT 开源浏览器 MCP 插件） · [**Tedcub 中文官网**](https://tedcub.hooosberg.com/zh?utm_source=tedcub&utm_medium=readme) · [**AI 自动化实战课（¥549 合集）**](https://hooosberg.com/courses/?utm_source=tedcub&utm_medium=readme)
+- **同作者生态项目与桌面工具**：
   <table>
     <tr>
-      <td width="50%" align="center" valign="top">
+      <td width="34%" align="center" valign="top">
+        <a href="https://github.com/hooosberg/tedcub-robot">
+          <img src="https://raw.githubusercontent.com/hooosberg/tedcub-robot/main/docs/assets/tedcub-robot-icon.png" alt="Tedcub Robot" width="60" height="60" />
+        </a><br />
+        <strong><a href="https://github.com/hooosberg/tedcub-robot">Tedcub Robot</a></strong> · <a href="https://hooosberg.com/apps/tedcub-robot/?utm_source=tedcub&utm_medium=readme">产品页</a><br />
+        <sub>基于 <code>SOP.md</code> 的真物理 MuJoCo 具身智能实验工作台（Apache-2.0）。</sub>
+      </td>
+      <td width="33%" align="center" valign="top">
         <a href="https://needlevox.hooosberg.com/zh?utm_source=tedcub&utm_medium=readme">
           <img src="https://needlevox.hooosberg.com/product-icons/needlevox.png" alt="轻声说 NeedleVox" width="60" height="60" />
         </a><br />
         <strong><a href="https://needlevox.hooosberg.com/zh?utm_source=tedcub&utm_medium=readme">轻声说 NeedleVox</a></strong> · <a href="https://github.com/hooosberg/NeedleVox-App">GitHub</a><br />
         <sub>Vibe Coding 极速离线 Mac 语音录入工具（~4 MB 本机运行）。</sub>
       </td>
-      <td width="50%" align="center" valign="top">
+      <td width="33%" align="center" valign="top">
         <a href="https://leantake.hooosberg.com/zh?utm_source=tedcub&utm_medium=readme">
           <img src="https://leantake.hooosberg.com/product-icons/leantake.png" alt="恰录 LeanTake" width="60" height="60" />
         </a><br />

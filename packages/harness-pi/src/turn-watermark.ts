@@ -15,6 +15,8 @@
  *     transcript is untouched (lossless), and folds are monotonic (prefix-cache friendly).
  */
 
+import { isHighNoiseObservationTool, SensoryMembraneFilter } from "./sensory-membrane.js";
+
 /** Same CJK-aware estimate family used by the kernel (chars → tokens). */
 export function estimatePayloadTokens(text: string): number {
   if (!text) return 0;
@@ -74,6 +76,8 @@ export class InTurnWatermark {
 }
 
 const FOLD_MARK = "[Tedcub 回合内水位折叠]";
+const IMAGE_EVICT_MARK = "[Tedcub Image Frame Evicted]";
+const MEMBRANE_DEHYDRATE_MARK = "[Membrane]";
 
 type FoldableMessage = {
   role?: string;
@@ -81,6 +85,220 @@ type FoldableMessage = {
   content?: unknown;
   [k: string]: unknown;
 };
+
+export interface ImageEvictionStats {
+  totalImagesSeen: number;
+  retainedImages: number;
+  evictedImages: number;
+  bytesBefore: number;
+  bytesAfter: number;
+  bytesSaved: number;
+  estimatedTokensSaved: number;
+}
+
+function isImageContentPart(part: unknown): part is Record<string, unknown> {
+  if (!part || typeof part !== "object") return false;
+  const rec = part as Record<string, unknown>;
+  const t = String(rec.type || "").toLowerCase();
+  return t === "image" || t === "image_url" || t === "input_image";
+}
+
+function extractImagePartInfo(part: Record<string, unknown>): { mimeType: string; approxBytes: number } {
+  const mime =
+    typeof part.mimeType === "string" && part.mimeType.trim()
+      ? part.mimeType.trim()
+      : typeof part.mime_type === "string" && part.mime_type.trim()
+        ? part.mime_type.trim()
+        : "";
+  if (typeof part.data === "string") {
+    return {
+      mimeType: mime || "image/png",
+      approxBytes: Math.round((part.data.length * 3) / 4),
+    };
+  }
+  const imgUrlObj =
+    part.image_url && typeof part.image_url === "object"
+      ? (part.image_url as Record<string, unknown>)
+      : null;
+  const rawUrl =
+    typeof part.image_url === "string"
+      ? part.image_url
+      : typeof imgUrlObj?.url === "string"
+        ? imgUrlObj.url
+        : typeof part.url === "string"
+          ? part.url
+          : "";
+  const dataUriMatch = rawUrl.match(/^data:([^;]+);base64,(.*)$/i);
+  if (dataUriMatch) {
+    return {
+      mimeType: mime || dataUriMatch[1] || "image/png",
+      approxBytes: Math.round((dataUriMatch[2].length * 3) / 4),
+    };
+  }
+  return {
+    mimeType: mime || "image/unknown",
+    approxBytes: rawUrl.length,
+  };
+}
+
+/**
+ * Multimodal Image Frame Eviction (prefix-cache friendly, lossless transcript):
+ * Keeps only the most recent `maxRetainedImages` raw image parts across user & toolResult
+ * messages, replacing older frames with deterministic ultra-short text capsules.
+ *
+ * Returns both the transformed message list and exact savings metrics.
+ */
+export function evictStaleImageFramesWithStats<T extends FoldableMessage>(
+  messages: T[],
+  maxRetainedImages = 2,
+): { messages: T[]; stats: ImageEvictionStats } {
+  const keepCap = Math.max(0, Math.floor(maxRetainedImages));
+  const locations: Array<{ msgIdx: number; partIdx: number; rawPartChars: number; mimeType: string; approxBytes: number }> = [];
+
+  for (let i = 0; i < messages.length; i += 1) {
+    const content = messages[i]?.content;
+    if (!Array.isArray(content)) continue;
+    for (let j = 0; j < content.length; j += 1) {
+      const part = content[j];
+      if (!isImageContentPart(part)) continue;
+      const rawPartChars = payloadChars(part);
+      const info = extractImagePartInfo(part);
+      locations.push({
+        msgIdx: i,
+        partIdx: j,
+        rawPartChars,
+        mimeType: info.mimeType,
+        approxBytes: info.approxBytes,
+      });
+    }
+  }
+
+  const totalImagesSeen = locations.length;
+  const bytesBefore = locations.reduce((acc, l) => acc + l.rawPartChars, 0);
+  if (totalImagesSeen <= keepCap) {
+    return {
+      messages,
+      stats: {
+        totalImagesSeen,
+        retainedImages: totalImagesSeen,
+        evictedImages: 0,
+        bytesBefore,
+        bytesAfter: bytesBefore,
+        bytesSaved: 0,
+        estimatedTokensSaved: 0,
+      },
+    };
+  }
+
+  const evictCount = totalImagesSeen - keepCap;
+  const toEvict = locations.slice(0, evictCount);
+  const byMsg = new Map<number, typeof toEvict>();
+  for (const loc of toEvict) {
+    const arr = byMsg.get(loc.msgIdx) ?? [];
+    arr.push(loc);
+    byMsg.set(loc.msgIdx, arr);
+  }
+
+  const out = messages.slice();
+  let bytesSaved = 0;
+  let frameSeq = 0;
+
+  for (const [msgIdx, locs] of byMsg.entries()) {
+    const msg = out[msgIdx];
+    const parts = Array.isArray(msg.content) ? msg.content.slice() : [];
+    for (const loc of locs) {
+      frameSeq += 1;
+      const kb = Math.max(1, Math.round(loc.approxBytes / 1024));
+      const toolLabel = msg.toolName ? ` · tool=${msg.toolName}` : "";
+      const stubText = `${IMAGE_EVICT_MARK} #${frameSeq} · role=${msg.role || "message"}${toolLabel} · ${loc.mimeType} · ~${kb}KB · 早期视觉帧已自动瘦身，仅保留最近 ${keepCap} 帧原图以节省多模态 Token；原始记录完整保留。`;
+      const replacement = { type: "text", text: stubText };
+      const afterChars = payloadChars(replacement);
+      bytesSaved += Math.max(0, loc.rawPartChars - afterChars);
+      parts[loc.partIdx] = replacement;
+    }
+    out[msgIdx] = { ...msg, content: parts } as T;
+  }
+
+  const bytesAfter = Math.max(0, bytesBefore - bytesSaved);
+  // Base64 payload chars plus typical ~1200 multimodal vision tokens per evicted high-res frame
+  const textEquivSaved = Math.ceil(bytesSaved / 3.5);
+  const visionFrameSaved = evictCount * 1024;
+  return {
+    messages: out,
+    stats: {
+      totalImagesSeen,
+      retainedImages: keepCap,
+      evictedImages: evictCount,
+      bytesBefore,
+      bytesAfter,
+      bytesSaved,
+      estimatedTokensSaved: Math.max(textEquivSaved, visionFrameSaved),
+    },
+  };
+}
+
+export function evictStaleImageFrames<T extends FoldableMessage>(
+  messages: T[],
+  maxRetainedImages = 2,
+): T[] {
+  return evictStaleImageFramesWithStats(messages, maxRetainedImages).messages;
+}
+
+/**
+ * Dehydrate older verbose browser/desktop observation tool outputs (e.g. `read_page`,
+ * `get_window_state`, `tabs_context`) into compact Sensory Membrane capsules + delta summaries,
+ * keeping the most recent `keepRecentRaw` observation tool results untouched.
+ * Never touches code/file reads (`read_file`, etc.).
+ */
+export function dehydrateStaleObservationToolResults<T extends FoldableMessage>(
+  messages: T[],
+  keepRecentRaw = 2,
+  minRawChars = 900,
+): T[] {
+  if (messages.length === 0) return messages;
+  const obsIndices: number[] = [];
+  for (let i = 0; i < messages.length; i += 1) {
+    const m = messages[i];
+    if (m.role === "toolResult" && m.toolName && isHighNoiseObservationTool(m.toolName)) {
+      obsIndices.push(i);
+    }
+  }
+  if (obsIndices.length <= keepRecentRaw) return messages;
+
+  const filter = new SensoryMembraneFilter();
+  const staleLimit = obsIndices.length - keepRecentRaw;
+  let mutated = false;
+  const out = messages.slice();
+
+  for (let k = 0; k < staleLimit; k += 1) {
+    const idx = obsIndices[k];
+    const m = out[idx];
+    const rawStr = typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? "");
+    if (rawStr.length < minRawChars || rawStr.includes(MEMBRANE_DEHYDRATE_MARK) || rawStr.includes(FOLD_MARK)) {
+      continue;
+    }
+    const textExtract = Array.isArray(m.content)
+      ? m.content
+          .map((p: unknown) =>
+            p && typeof p === "object" && (p as Record<string, unknown>).type === "text"
+              ? String((p as Record<string, unknown>).text ?? "")
+              : "",
+          )
+          .filter(Boolean)
+          .join("\n") || rawStr
+      : rawStr;
+    const res = filter.dehydrate({
+      toolName: m.toolName || "observation",
+      rawObservation: textExtract,
+      scopeKey: m.toolName || "observation",
+    });
+    if (res.metrics.savedChars > 0) {
+      out[idx] = { ...m, content: [{ type: "text", text: res.compactBody }] } as T;
+      mutated = true;
+    }
+  }
+  return mutated ? out : messages;
+}
 
 /**
  * Model-API actuator. Returns `messages` unchanged while under `limitTokens`; otherwise folds the

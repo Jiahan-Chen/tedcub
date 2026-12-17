@@ -12,4 +12,5 @@ export * from "./model-token-profile.js";
 export * from "./file-rewind.js";
 export * from "./scheduler.js";
 export * from "./fallback-workspace.js";
+export * from "./trail-governance.js";
 export * from "./kernel.js";

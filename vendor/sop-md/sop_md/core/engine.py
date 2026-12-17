@@ -26,6 +26,7 @@ from .constants import (
     parse_iso_date_safe,
     safe_read_text,
 )
+from .governance import validate_backprop_candidate
 from .parser import extract_field_notes, normalize_unit_entry, parse_frontmatter, parse_yaml_block
 from .trails import check_compaction_hints, evaluate_trails, lint_trails_file, print_trails_summary, serialize_trails_summary
 from .workspace import find_nearest_workspace, load_workspace, resolve_unit_ref, resolve_workspace_arg, resolve_workspace_with_source
@@ -677,10 +678,20 @@ def insert_field_note(text: str, entry: str) -> str:
     return "\n".join(updated) + "\n"
 
 
-def cmd_backprop(ws_file_str: str, unit_ref: str, title: str, note: str, as_json: bool = False) -> int:
-    def fail(msg: str) -> int:
+def cmd_backprop(
+    ws_file_str: str,
+    unit_ref: str,
+    title: str,
+    note: str,
+    as_json: bool = False,
+    allow_local_paths: bool = False,
+) -> int:
+    def fail(msg: str, *, extra: Optional[Dict[str, Any]] = None) -> int:
         if as_json:
-            _emit_json({"ok": False, "error": msg})
+            payload: Dict[str, Any] = {"ok": False, "error": msg}
+            if extra:
+                payload.update(extra)
+            _emit_json(payload)
         else:
             print(f"[ERROR] {msg}")
         return 1
@@ -716,6 +727,13 @@ def cmd_backprop(ws_file_str: str, unit_ref: str, title: str, note: str, as_json
     clean_note = " ".join(note.splitlines()).strip()
     if not clean_title or not clean_note:
         return fail("Both `--title` and `--note` must be non-empty.")
+
+    gov = validate_backprop_candidate(clean_title, clean_note, allow_local_paths=allow_local_paths)
+    if not gov.get("allowed", False):
+        return fail(
+            str(gov.get("reason") or "Blocked by SOP.md Field Note anti-poisoning governance."),
+            extra={"rule_id": gov.get("rule_id"), "governance": gov},
+        )
 
     ym = dt.date.today().strftime("%Y-%m")
     entry = f"- [verified: {ym}] **{clean_title}**: {clean_note}"

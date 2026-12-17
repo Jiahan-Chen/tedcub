@@ -19,6 +19,7 @@
     <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-macOS.dmg">Download macOS (.dmg)</a> ·
     <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-Windows-x64.zip">Download Windows (.zip)</a> ·
     <a href="https://github.com/hooosberg/SOP.md">SOP.md Protocol Core</a> ·
+    <a href="https://github.com/hooosberg/tedcub-robot">Tedcub Robot (Embodied)</a> ·
     <a href="./THIRD_PARTY_NOTICES.md">Open-Source Notices</a>
   </p>
 </div>
@@ -320,18 +321,25 @@ npm run package:windows:zip
 ## Related Ecosystem, Contributors & License
 
 - **Joint Technical Report (v3.1)**: [*Procedural Long-Term Memory Meets Bounded Context Economics: Co-Designing `SOP.md` and `Tedcub`*](./paper/SOP_Tedcub_Technical_Report_EN.md) ([Web Edition](https://hooosberg.com/sop/report/?utm_source=tedcub&utm_medium=readme) · [Zenodo DOI: `10.5281/zenodo.25184179`](https://doi.org/10.5281/zenodo.25184179) · [中文版](./paper/SOP_Tedcub_Technical_Report_CN.md) · [Reproducible Benchmarks (`paper/`)](./paper))
-- **Core Protocol & Browser Hands**: [**SOP.md**](https://github.com/hooosberg/SOP.md) (workflow contract, `trails.log` pitfall routing & `run.yaml` checkpoints) · [**AgentLimb**](https://agentlimb.com/?utm_source=tedcub&utm_medium=readme) (MIT Chrome MCP bridge) · [**Tedcub Site**](https://tedcub.hooosberg.com/?utm_source=tedcub&utm_medium=readme)
-- **Companion Indie Tools by Hooosberg**:
+- **Core Protocol, Embodied Sibling & Browser Hands**: [**SOP.md**](https://github.com/hooosberg/SOP.md) (workflow contract, `trails.log` pitfall routing, 6-layer anti-poisoning governance & `run.yaml` checkpoints) · [**Tedcub Robot**](https://github.com/hooosberg/tedcub-robot) (real-physics MuJoCo embodied workbench & 3-track benchmark · [Overview](https://hooosberg.com/en/apps/tedcub-robot/?utm_source=tedcub&utm_medium=readme)) · [**AgentLimb**](https://agentlimb.com/?utm_source=tedcub&utm_medium=readme) ([GitHub](https://github.com/hooosberg/AgentLimb), MIT Chrome MCP bridge) · [**Tedcub Site**](https://tedcub.hooosberg.com/?utm_source=tedcub&utm_medium=readme)
+- **Companion Projects by Hooosberg**:
   <table>
     <tr>
-      <td width="50%" align="center" valign="top">
+      <td width="34%" align="center" valign="top">
+        <a href="https://github.com/hooosberg/tedcub-robot">
+          <img src="https://raw.githubusercontent.com/hooosberg/tedcub-robot/main/docs/assets/tedcub-robot-icon.png" alt="Tedcub Robot" width="60" height="60" />
+        </a><br />
+        <strong><a href="https://github.com/hooosberg/tedcub-robot">Tedcub Robot</a></strong> · <a href="https://hooosberg.com/en/apps/tedcub-robot/?utm_source=tedcub&utm_medium=readme">Overview</a><br />
+        <sub>Real-physics MuJoCo embodied workbench powered by <code>SOP.md</code> (Apache-2.0).</sub>
+      </td>
+      <td width="33%" align="center" valign="top">
         <a href="https://needlevox.hooosberg.com/?utm_source=tedcub&utm_medium=readme">
           <img src="https://needlevox.hooosberg.com/product-icons/needlevox.png" alt="NeedleVox" width="60" height="60" />
         </a><br />
         <strong><a href="https://needlevox.hooosberg.com/?utm_source=tedcub&utm_medium=readme">NeedleVox</a></strong> · <a href="https://github.com/hooosberg/NeedleVox-App">GitHub</a><br />
         <sub>~4 MB ultra-light offline Mac voice input for Vibe Coding.</sub>
       </td>
-      <td width="50%" align="center" valign="top">
+      <td width="33%" align="center" valign="top">
         <a href="https://leantake.hooosberg.com/?utm_source=tedcub&utm_medium=readme">
           <img src="https://leantake.hooosberg.com/product-icons/leantake.png" alt="LeanTake" width="60" height="60" />
         </a><br />

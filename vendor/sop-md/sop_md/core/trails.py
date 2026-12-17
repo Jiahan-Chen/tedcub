@@ -26,6 +26,7 @@ from .constants import (
     parse_iso_date_safe,
     safe_read_text,
 )
+from .governance import scan_text_for_poison, validate_trail_candidate
 from .parser import parse_yaml_block
 from .workspace import load_workspace, resolve_workspace_arg, resolve_workspace_with_source
 
@@ -62,6 +63,8 @@ def lint_trails_file(tf: Path) -> List[str]:
             u_tok = um.group(1)
             if not re.match(r"^\d{4}-\d{2}-\d{2}$", u_tok) or parse_iso_date_safe(u_tok) is None:
                 issues.append(f"{tf.name}:{idx}: invalid `until:{u_tok}` date (expected valid `YYYY-MM-DD`)")
+        for poison_tag in scan_text_for_poison(note):
+            issues.append(f"{tf.name}:{idx}: governance warning `{poison_tag}` detected in trail note")
     return issues
 
 
@@ -445,10 +448,16 @@ def cmd_trail(
     reqs: Optional[List[str]] = None,
     force_local: bool = False,
     as_json: bool = False,
+    evidence: Optional[Dict[str, Any]] = None,
+    force: bool = False,
+    allow_local_paths: bool = False,
 ) -> int:
-    def fail(msg: str) -> int:
+    def fail(msg: str, *, extra: Optional[Dict[str, Any]] = None) -> int:
         if as_json:
-            _emit_json({"ok": False, "error": msg})
+            payload: Dict[str, Any] = {"ok": False, "error": msg}
+            if extra:
+                payload.update(extra)
+            _emit_json(payload)
         else:
             print(f"[ERROR] {msg}")
         return 1
@@ -466,7 +475,8 @@ def cmd_trail(
     ctx = load_workspace(ws_path)
     tf: Path = ctx["trails_file"] if force_local else ctx["write_trails_file"]  # type: ignore[assignment]
     day = date_str or dt.date.today().isoformat()
-    if parse_iso_date_safe(day) is None:
+    parsed_day = parse_iso_date_safe(day)
+    if parsed_day is None:
         return fail(f"Invalid `--date` `{day}` (expected valid ISO date `YYYY-MM-DD`).")
     clean_note = " ".join(note.splitlines()).replace("|", "/").strip()
     tags: List[str] = []
@@ -484,6 +494,28 @@ def cmd_trail(
             tags.append(token)
     if tags:
         clean_note = f"{clean_note} {' '.join(tags)}".strip()
+
+    # 6-layer anti-poisoning governance gate before atomic write
+    active_inhibited: List[str] = []
+    if symbol == "+" and not force:
+        tfiles: List[Path] = ctx.get("trails_files") or [tf]  # type: ignore[assignment]
+        summary = evaluate_trails(tfiles, parsed_day, target_filter=clean_target)
+        active_inhibited = [row[0] for row in summary.get("inhibited", [])]
+    gov = validate_trail_candidate(
+        symbol,
+        clean_target,
+        clean_note,
+        evidence=evidence,
+        active_inhibited_targets=active_inhibited,
+        allow_local_paths=allow_local_paths,
+        force=force,
+    )
+    if not gov.get("allowed", False):
+        return fail(
+            str(gov.get("reason") or "Blocked by SOP.md trail anti-poisoning governance."),
+            extra={"rule_id": gov.get("rule_id"), "governance": gov},
+        )
+
     line = f"{day} | {symbol} | {clean_target} | {clean_note}\n"
     try:
         with _FILE_WRITE_MUTEX:

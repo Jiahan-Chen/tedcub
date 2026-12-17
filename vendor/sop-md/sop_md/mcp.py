@@ -75,6 +75,12 @@ MCP_TOOLS_SPEC: List[Dict[str, Any]] = [
                 "until": {"type": "string", "description": "Optional YYYY-MM-DD cooldown expiry for `~`."},
                 "req": {"type": "array", "items": {"type": "string"}, "description": "Optional precondition tokens for `~`."},
                 "local": {"type": "boolean", "description": "Write to child-local trails.log instead of inherited hub log."},
+                "evidence": {
+                    "type": "object",
+                    "description": "Optional execution evidence for `[+]` anti-poisoning gate (`last_tool_ok`, `last_verify_passed`, `andon_active`, `require_verified_for_positive`).",
+                },
+                "force": {"type": "boolean", "description": "Override soft conflict/failure-word checks for intentional `[+]` recovery writes."},
+                "allow_local_paths": {"type": "boolean", "description": "Allow local user home paths in private workspaces."},
             },
             "required": ["symbol", "target", "note"],
         },
@@ -89,6 +95,7 @@ MCP_TOOLS_SPEC: List[Dict[str, Any]] = [
                 "unit": {"type": "string", "description": "Registered Sub-SOP URI (e.g. `sop://shared/guard` or `shared/guard`)."},
                 "title": {"type": "string", "description": "Short 2-6 word pattern title."},
                 "note": {"type": "string", "description": "Concise 1-2 sentence reusable operational lesson (zero PII or secrets)."},
+                "allow_local_paths": {"type": "boolean", "description": "Allow local user home paths in private workspaces."},
             },
             "required": ["unit", "title", "note"],
         },
@@ -231,6 +238,8 @@ def _mcp_invoke_tool(name: str, arguments: Dict[str, Any]) -> Tuple[int, str]:
                             )
                     elif name == "sop_trail":
                         reqs = _coerce_str_list(arguments.get("req"))
+                        raw_ev = arguments.get("evidence")
+                        ev_dict = raw_ev if isinstance(raw_ev, dict) else None
                         rc = cmd_trail(
                             ws_arg,
                             str(arguments.get("symbol", "")),
@@ -241,6 +250,9 @@ def _mcp_invoke_tool(name: str, arguments: Dict[str, Any]) -> Tuple[int, str]:
                             reqs,
                             _coerce_bool(arguments.get("local"), False),
                             as_json=True,
+                            evidence=ev_dict,
+                            force=_coerce_bool(arguments.get("force"), False),
+                            allow_local_paths=_coerce_bool(arguments.get("allow_local_paths"), False),
                         )
                     elif name == "sop_backprop":
                         rc = cmd_backprop(
@@ -249,6 +261,7 @@ def _mcp_invoke_tool(name: str, arguments: Dict[str, Any]) -> Tuple[int, str]:
                             str(arguments.get("title", "")),
                             str(arguments.get("note", "")),
                             as_json=True,
+                            allow_local_paths=_coerce_bool(arguments.get("allow_local_paths"), False),
                         )
                     elif name == "sop_validate_graph":
                         rc = cmd_validate_graph(ws_arg, as_json=True)

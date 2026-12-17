@@ -25,6 +25,13 @@ import {
 } from "./hot-context.js";
 import { SopHubAdapter, type SopHubSnapshot } from "./hub.js";
 import {
+  TrailGovernanceError,
+  validateBackpropCandidate,
+  validateTrailCandidate,
+  type TrailExecutionEvidence,
+  type TrailGovernanceResult,
+} from "./trail-governance.js";
+import {
   buildTopicSummary,
   inferSubstantivePersonaMeta,
   isSubstantiveTopic,
@@ -584,6 +591,7 @@ export class SopKernel {
   private cachedFallbackEnsured = false;
   private subWorkspacesCache: { at: number; dirs: Array<{ name: string; dir: string }> } | null = null;
   private readonly lastPreTurnRunStateByRoom = new Map<string, SopRunState>();
+  private readonly roomExecutionEvidence = new Map<string, TrailExecutionEvidence>();
   private readonly scheduleChangeListeners = new Set<() => void>();
 
   constructor(private readonly config: KernelConfig) {
@@ -1084,12 +1092,56 @@ export class SopKernel {
     return this.upstream.validateGraphSync(targetDir);
   }
 
-  backpropFieldNote(unitRef: string, title: string, note: string): SopBackpropResult {
+  /**
+   * Track lightweight in-memory execution evidence per room (latest tool result,
+   * verification pass, Andon circuit-breaker state) so `[+]` trail writes are
+   * objectively gated against hallucinated success after failures.
+   */
+  recordRoomExecutionEvidence(roomId: string, patch: Partial<TrailExecutionEvidence>): TrailExecutionEvidence {
+    const prev = this.roomExecutionEvidence.get(roomId) ?? {};
+    const next: TrailExecutionEvidence = {
+      ...prev,
+      ...patch,
+      updatedAt: new Date().toISOString(),
+    };
+    this.roomExecutionEvidence.set(roomId, next);
+    return next;
+  }
+
+  getRoomExecutionEvidence(roomId?: string): TrailExecutionEvidence | undefined {
+    if (!roomId) return undefined;
+    return this.roomExecutionEvidence.get(roomId);
+  }
+
+  clearRoomExecutionEvidence(roomId: string): void {
+    this.roomExecutionEvidence.delete(roomId);
+  }
+
+  backpropFieldNote(
+    unitRef: string,
+    title: string,
+    note: string,
+    options?: { allowLocalPaths?: boolean },
+  ): SopBackpropResult {
+    const gov = validateBackpropCandidate({
+      title,
+      note,
+      allowLocalPaths: options?.allowLocalPaths,
+    });
+    if (!gov.allowed) {
+      return {
+        ok: false,
+        ruleId: gov.ruleId,
+        error: gov.reason,
+      };
+    }
     const targetDir =
       this.hub.isConnected() && this.config.sopHubDir
         ? this.config.sopHubDir
         : this.storage.getDataDir();
-    return this.upstream.backpropSync(targetDir, unitRef, title, note);
+    return this.upstream.backpropSync(targetDir, unitRef, title, note, {
+      allowLocalPaths: options?.allowLocalPaths,
+    });
   }
 
   upsertSopRun(params: {
@@ -3010,20 +3062,83 @@ export class SopKernel {
   }
 
   /**
-   * Real upstream `cmd_trail` (defaults to local sandbox so tests/demos don't pollute personal hub unless targetHub=true).
+   * Anti-poisoning governed trail write returning a structured result instead of throwing.
+   * Checks 6-layer writeback governance + live room execution evidence BEFORE calling upstream
+   * `sop_md trail` or local fallback, and NEVER falls back on a governance rejection.
    */
-  appendTrail(
+  appendTrailSafe(
     sign: TrailSign,
     target: string,
     note: string,
-    options?: { until?: string; req?: string[]; targetHub?: boolean },
-  ): TrailEntry {
+    options?: {
+      until?: string;
+      req?: string[];
+      targetHub?: boolean;
+      roomId?: string;
+      evidence?: TrailExecutionEvidence;
+      force?: boolean;
+      allowLocalPaths?: boolean;
+    },
+  ): {
+    ok: boolean;
+    entry?: TrailEntry;
+    ruleId?: string;
+    error?: string;
+    governance?: TrailGovernanceResult;
+  } {
     const cleanTarget = target.trim();
     const cleanNote = note.trim();
+    const mergedEvidence: TrailExecutionEvidence | undefined =
+      options?.evidence || options?.roomId
+        ? {
+            ...(options?.roomId ? this.roomExecutionEvidence.get(options.roomId) : undefined),
+            ...(options?.evidence ?? undefined),
+          }
+        : undefined;
+
+    const activeInhibitedTargets =
+      sign === "+" && !options?.force
+        ? this.smellTrails()
+            .filter((t) => t.bucket === "inhibited" || t.sign === "x")
+            .map((t) => t.target)
+        : [];
+
+    const gov = validateTrailCandidate({
+      sign,
+      target: cleanTarget,
+      note: cleanNote,
+      evidence: mergedEvidence,
+      activeInhibitedTargets,
+      allowLocalPaths: options?.allowLocalPaths,
+      force: options?.force,
+    });
+    if (!gov.allowed) {
+      return {
+        ok: false,
+        ruleId: gov.ruleId,
+        error: gov.reason,
+        governance: gov,
+      };
+    }
+
     const targetWs =
       options?.targetHub && this.hub.isConnected() && this.config.sopHubDir
         ? this.config.sopHubDir
         : this.storage.getDataDir();
+
+    const upstreamEvidence = mergedEvidence
+      ? {
+          ...(mergedEvidence.lastToolName !== undefined ? { last_tool_name: mergedEvidence.lastToolName } : {}),
+          ...(mergedEvidence.lastToolOk !== undefined ? { last_tool_ok: mergedEvidence.lastToolOk } : {}),
+          ...(mergedEvidence.lastVerifyPassed !== undefined
+            ? { last_verify_passed: mergedEvidence.lastVerifyPassed }
+            : {}),
+          ...(mergedEvidence.andonActive !== undefined ? { andon_active: mergedEvidence.andonActive } : {}),
+          ...(mergedEvidence.requireVerifiedForPositive !== undefined
+            ? { require_verified_for_positive: mergedEvidence.requireVerifiedForPositive }
+            : {}),
+        }
+      : undefined;
 
     const coreRes = this.upstream.appendTrailSync(targetWs, {
       sign,
@@ -3032,7 +3147,19 @@ export class SopKernel {
       until: options?.until,
       req: options?.req,
       local: !options?.targetHub,
+      evidence: upstreamEvidence,
+      force: options?.force,
+      allowLocalPaths: options?.allowLocalPaths,
     });
+
+    // If upstream explicitly rejected on a governance rule, never bypass via local fallback!
+    if (!coreRes.ok && coreRes.ruleId) {
+      return {
+        ok: false,
+        ruleId: coreRes.ruleId,
+        error: coreRes.error || "Blocked by upstream SOP.md governance.",
+      };
+    }
 
     const entry: TrailEntry = {
       sign,
@@ -3045,10 +3172,42 @@ export class SopKernel {
     };
 
     if (!coreRes.ok) {
-      // Fallback to direct local append if python core unavailable
+      // Fallback to direct local append ONLY when python core is unavailable (after TS governance passed)
       this.storage.appendTrail(entry);
     }
-    return entry;
+    return { ok: true, entry, governance: gov };
+  }
+
+  /**
+   * Real upstream `cmd_trail` (defaults to local sandbox so tests/demos don't pollute personal hub unless targetHub=true).
+   * Throws `TrailGovernanceError` when anti-poisoning governance blocks the write.
+   */
+  appendTrail(
+    sign: TrailSign,
+    target: string,
+    note: string,
+    options?: {
+      until?: string;
+      req?: string[];
+      targetHub?: boolean;
+      roomId?: string;
+      evidence?: TrailExecutionEvidence;
+      force?: boolean;
+      allowLocalPaths?: boolean;
+    },
+  ): TrailEntry {
+    const res = this.appendTrailSafe(sign, target, note, options);
+    if (!res.ok || !res.entry) {
+      throw new TrailGovernanceError(
+        res.governance ?? {
+          allowed: false,
+          ruleId: res.ruleId || "governance_blocked",
+          reason: res.error || "Blocked by trail anti-poisoning governance.",
+          details: {},
+        },
+      );
+    }
+    return res.entry;
   }
 
   /**

@@ -519,8 +519,11 @@ export class UpstreamSopCoreBridge {
       until?: string;
       req?: string[];
       local?: boolean;
+      evidence?: Record<string, unknown>;
+      force?: boolean;
+      allowLocalPaths?: boolean;
     },
-  ): { ok: boolean; data?: Record<string, unknown>; error?: string } {
+  ): { ok: boolean; data?: Record<string, unknown>; ruleId?: string; error?: string } {
     const args = ["trail", "--json"];
     if (params.until?.trim()) {
       const cleanUntil = params.until.trim();
@@ -540,6 +543,15 @@ export class UpstreamSopCoreBridge {
     if (params.local) {
       args.push("--local");
     }
+    if (params.evidence && Object.keys(params.evidence).length > 0) {
+      args.push(`--evidence-json=${JSON.stringify(params.evidence)}`);
+    }
+    if (params.force) {
+      args.push("--force");
+    }
+    if (params.allowLocalPaths) {
+      args.push("--allow-local-paths");
+    }
     args.push("--", workspaceDir, params.sign, params.target.trim(), params.note.trim());
     const res = this.execJsonSync<Record<string, unknown>>(args);
     this.invalidateCache();
@@ -548,6 +560,7 @@ export class UpstreamSopCoreBridge {
     }
     return {
       ok: false,
+      ruleId: typeof res?.rule_id === "string" ? res.rule_id : undefined,
       error: typeof res?.error === "string" ? res.error : "调用上游 sop_md trail 失败",
     };
   }
@@ -605,6 +618,7 @@ export class UpstreamSopCoreBridge {
     unitRef: string,
     title: string,
     note: string,
+    options?: { allowLocalPaths?: boolean },
   ): SopBackpropResult {
     const cleanRef = unitRef.trim();
     const cleanTitle = title.trim();
@@ -612,6 +626,16 @@ export class UpstreamSopCoreBridge {
     if (!cleanRef || !cleanTitle || !cleanNote) {
       return { ok: false, error: "unitRef、title、note 均不能为空" };
     }
+    const args = [
+      "backprop",
+      "--json",
+      `--title=${cleanTitle}`,
+      `--note=${cleanNote}`,
+    ];
+    if (options?.allowLocalPaths) {
+      args.push("--allow-local-paths");
+    }
+    args.push("--", workspaceDir, cleanRef);
     const res = this.execJsonSync<{
       ok?: boolean;
       workspace?: string;
@@ -622,22 +646,19 @@ export class UpstreamSopCoreBridge {
       field_notes_count?: number;
       soft_cap_exceeded?: boolean;
       consolidation_hint?: string | null;
+      rule_id?: string;
       error?: string;
-    }>([
-      "backprop",
-      "--json",
-      `--title=${cleanTitle}`,
-      `--note=${cleanNote}`,
-      "--",
-      workspaceDir,
-      cleanRef,
-    ]);
+    }>(args);
     this.invalidateCache();
     if (!res) {
       return { ok: false, error: "调用上游 sop_md backprop 失败" };
     }
     if (!res.ok) {
-      return { ok: false, error: res.error || "写入 Field Note 失败" };
+      return {
+        ok: false,
+        ruleId: typeof res.rule_id === "string" ? res.rule_id : undefined,
+        error: res.error || "写入 Field Note 失败",
+      };
     }
     return {
       ok: true,

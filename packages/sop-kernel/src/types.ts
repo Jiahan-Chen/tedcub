@@ -155,6 +155,7 @@ export interface SopBackpropResult {
   fieldNotesCount?: number;
   softCapExceeded?: boolean;
   consolidationHint?: string | null;
+  ruleId?: string;
   error?: string;
 }
 

@@ -51,6 +51,11 @@ from .engine import (
     insert_field_note,
     score_master_intent,
 )
+from .governance import (
+    scan_text_for_poison,
+    validate_backprop_candidate,
+    validate_trail_candidate,
+)
 from .parser import (
     extract_field_notes,
     normalize_unit_entry,
@@ -114,4 +119,7 @@ __all__ = [
     "parse_yaml_block",
     "resolve_workspace_arg",
     "resolve_workspace_with_source",
+    "scan_text_for_poison",
+    "validate_backprop_candidate",
+    "validate_trail_candidate",
 ]

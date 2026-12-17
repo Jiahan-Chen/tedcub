@@ -115,9 +115,12 @@ import type { RuntimeHost } from "./host-tools.js";
 import {
   buildDeterministicFailureProgressReport,
   buildInTurnRolloverBaton,
+  dehydrateStaleObservationToolResults,
+  evictStaleImageFrames,
   foldStaleToolResults,
   patchCumulativeToolCountInError,
 } from "./turn-watermark.js";
+import { classifyToolFaultLayer, TurnProgressMonitor } from "./turn-progress-monitor.js";
 import {
   buildAutoRecoveryScheduledNotice,
   buildAutoRecoveryTaskPayload,
@@ -4183,10 +4186,21 @@ export class ChatSopEngine {
           if (step.kind === "tool" && step.state === "active") {
             onEvent?.({ type: "tool_start", toolName: step.title, detail: step.detail });
           } else if (step.kind === "tool" && (step.state === "done" || step.state === "error")) {
+            const isToolErr = step.state === "error";
+            const faultAttr = isToolErr
+              ? classifyToolFaultLayer(step.title, step.outputPreview || step.detail || "")
+              : null;
+            this.kernel.recordRoomExecutionEvidence(roomId, {
+              lastToolName: step.title,
+              lastToolOk: !isToolErr,
+              ...(isToolErr
+                ? { lastFaultLayer: faultAttr?.layer }
+                : { andonActive: false, lastFaultLayer: undefined }),
+            });
             onEvent?.({
               type: "tool_end",
               toolName: step.title,
-              status: step.state === "error" ? "error" : "allowed",
+              status: isToolErr ? "error" : "allowed",
               durationMs: step.durationMs || 0,
             });
           }
@@ -5053,8 +5067,10 @@ export class ChatSopEngine {
         },
         getApiKey: useLive ? () => turnLlmConfig.apiKey : undefined,
         streamFn: useLive ? undefined : createDemoStreamFn(context),
-        // In-turn watermark gate (model-API actuator): fold the oldest tool outputs out of the outgoing
-        // payload once a long tool loop crosses the kernel's emergency line. Transcript stays lossless.
+        // In-turn watermark & multimodal cost gate (model-API actuator):
+        // 1) Evict stale multimodal image frames (retain latest 2 frames verbatim; cache-friendly stubs)
+        // 2) Dehydrate older noisy DOM/AX observation snapshots into compact Membrane capsules
+        // 3) Fold oldest tool outputs once payload crosses emergency watermark (transcript stays lossless)
         transformContext: async (messages) => {
           const ctxCfg = this.kernel.getContextConfig();
           const resolvedSoft = resolveEffectiveSoftTokenLimit({
@@ -5064,8 +5080,11 @@ export class ChatSopEngine {
             model: turnLlmConfig.model,
             modelTokenOverrides: ctxCfg.modelTokenOverrides,
           }).effectiveLimit;
+          const rawMsgs = messages as unknown as Array<{ role?: string; toolName?: string; content?: unknown }>;
+          const evicted = evictStaleImageFrames(rawMsgs, 2);
+          const dehydrated = dehydrateStaleObservationToolResults(evicted, 2);
           return foldStaleToolResults(
-            messages as unknown as Array<{ role?: string; toolName?: string; content?: unknown }>,
+            dehydrated,
             computeEmergencyWatermark(
               ctxCfg.rolloverSoftTokenLimit >= 10_000 ? resolvedSoft : ctxCfg.rolloverSoftTokenLimit,
             ),
@@ -5306,6 +5325,12 @@ export class ChatSopEngine {
         state: "active",
       });
 
+      const piProgressMonitor = new TurnProgressMonitor({
+        maxConsecutiveSameError: 5,
+        pollingSpinWindow: 18,
+      });
+      let piAndonTrippedReason: string | null = null;
+
       const unsubscribe = agent.subscribe((ev) => {
         touchPiActivity();
         if (ev.type === "message_update") {
@@ -5400,6 +5425,21 @@ export class ChatSopEngine {
           if (!blockedToolCallIds.has(ev.toolCallId)) {
             const detail = piToolDetails.get(ev.toolCallId);
             const outputPreview = extractPiToolOutput((ev as Record<string, unknown>).result);
+            const tripped = piProgressMonitor.recordToolResult({
+              toolName: ev.toolName,
+              detail,
+              outputPreview,
+              isError: Boolean(ev.isError),
+            });
+            const faultAttr = ev.isError
+              ? classifyToolFaultLayer(ev.toolName, outputPreview || detail || "")
+              : null;
+            this.kernel.recordRoomExecutionEvidence(roomId, {
+              lastToolName: ev.toolName,
+              lastToolOk: !ev.isError,
+              andonActive: Boolean(tripped),
+              lastFaultLayer: tripped?.faultLayer ?? faultAttr?.layer,
+            });
             toolTraces.push({
               name: ev.toolName,
               status: ev.isError ? "error" : "allowed",
@@ -5423,6 +5463,29 @@ export class ChatSopEngine {
               status: ev.isError ? "error" : "allowed",
               durationMs: dur,
             });
+            if (tripped && !piAndonTrippedReason) {
+              piAndonTrippedReason = tripped.reason;
+              pausePiIdleWatchdog();
+              emitStep({
+                id: "pi_andon_breaker",
+                kind: "status",
+                title: isZhUi
+                  ? `安灯熔断止损 · ${tripped.faultLayer || "runtime"}`
+                  : `Andon Circuit Breaker · ${tripped.faultLayer || "runtime"}`,
+                detail: tripped.reason.slice(0, 160),
+                state: "error",
+              });
+              onEvent?.({
+                type: "status",
+                text: tripped.reason,
+              });
+              try {
+                agent.abort();
+              } catch {
+                // ignore
+              }
+              return;
+            }
             emitStep({
               id: "pi_next_plan",
               kind: "thinking",
@@ -5497,7 +5560,9 @@ export class ChatSopEngine {
         try {
           await agent.prompt(piTurnPrompt);
         } catch (err) {
-          if (piTimedOut) {
+          if (piAndonTrippedReason) {
+            runError = piAndonTrippedReason;
+          } else if (piTimedOut) {
             const secs = Math.round(
               (piTimeoutReason === "idle" ? piIdleTimeoutMs : piMaxTimeoutMs) / 1000,
             );
@@ -5540,6 +5605,9 @@ export class ChatSopEngine {
         }
       }
 
+      if (piAndonTrippedReason && !runError) {
+        runError = piAndonTrippedReason;
+      }
       if (piTimedOut) {
         turnTimedOut = true;
         turnTimeoutReason = piTimeoutReason || "idle";
@@ -5560,7 +5628,7 @@ export class ChatSopEngine {
               : `长任务达到单轮最长上限 (${Math.round(secs / 60)} 分钟)，已自动中止`;
       }
 
-      if ((wasAborted || turnSignal.aborted) && !piTimedOut) {
+      if ((wasAborted || turnSignal.aborted) && !piTimedOut && !piAndonTrippedReason) {
         unsubscribe();
         wasAborted = true;
       }
