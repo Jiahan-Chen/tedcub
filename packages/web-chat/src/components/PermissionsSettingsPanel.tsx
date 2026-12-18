@@ -6,10 +6,13 @@ import {
   ChevronDown,
   ChevronRight,
   Crown,
+  Loader2,
+  RefreshCw,
   Route,
   Shield,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Trash2,
   UserPlus,
   Users,
@@ -19,10 +22,24 @@ import type {
   FixedRouteRule,
   ManagerDispatchMode,
   PermissionProfilePreset,
-  WorkspaceGovernanceConfig,
 } from "@chat-sop/harness-auth";
-import { api, type HealthInfo, type VirtualRoom } from "../api";
+import {
+  api,
+  type GovernanceWorkspaceConfig,
+  type HealthInfo,
+  type VirtualRoom,
+} from "../api";
 import { useAppPreferences } from "../preferences";
+import { loadLlmCatalog, useLlmCatalog } from "../utils/llm-catalog-store";
+import {
+  buildDefaultLlmSelectState,
+  decodeDefaultLlmValue,
+  DEFAULT_GOVERNANCE_CONFIG,
+  FOLLOW_GLOBAL_SELECT_VALUE,
+  formatGovernanceErrorMessage,
+  mergeGovernanceState,
+  submitGovernancePatch,
+} from "../utils/governance-default-llm";
 import { MacOsPermissionsSection } from "./MacOsPermissionsSection";
 import { PersonaAvatar } from "./PersonaAvatar";
 
@@ -36,11 +53,7 @@ interface ManagerGovernanceItem {
   dailyOverrideActive: boolean;
 }
 
-const DEFAULT_GOVERNANCE: WorkspaceGovernanceConfig = {
-  dispatchDailyBudget: 30,
-  defaultManagerMode: "allow",
-  createdEmployeeDefaultPreset: "inherit",
-};
+const DEFAULT_GOVERNANCE: GovernanceWorkspaceConfig = DEFAULT_GOVERNANCE_CONFIG;
 
 /**
  * Mirrors FIXED_ROUTE_ANY_USER from @chat-sop/harness-auth (its runtime entry pulls in node:fs, so the
@@ -111,14 +124,25 @@ export function PermissionsSettingsPanel({
   const isZh = language === "zh-CN";
 
   const [saving, setSaving] = useState(false);
+  const [savingLlm, setSavingLlm] = useState(false);
   const [savedTip, setSavedTip] = useState<string | null>(null);
+  const [presetError, setPresetError] = useState<string | null>(null);
+  const [governanceError, setGovernanceError] = useState<string | null>(null);
+  const [lastFailedGovernancePatch, setLastFailedGovernancePatch] = useState<{
+    patch: Partial<GovernanceWorkspaceConfig>;
+    tip?: string;
+  } | null>(null);
+  const [llmSaveError, setLlmSaveError] = useState<string | null>(null);
+  const [lastFailedLlmPatch, setLastFailedLlmPatch] = useState<{
+    patch: Partial<GovernanceWorkspaceConfig>;
+    tip?: string;
+  } | null>(null);
   const [defaultPreset, setDefaultPreset] = useState<PermissionProfilePreset>(
     health?.auth?.defaultPreset || health?.auth?.preset || "readonly",
   );
-  const [governance, setGovernance] = useState<WorkspaceGovernanceConfig>({
-    ...DEFAULT_GOVERNANCE,
-    ...(health?.auth?.governance || {}),
-  });
+  const [governance, setGovernance] = useState<GovernanceWorkspaceConfig>(() =>
+    mergeGovernanceState(health?.auth?.governance, DEFAULT_GOVERNANCE),
+  );
   const [budgetDraft, setBudgetDraft] = useState<string>(
     String(health?.auth?.governance?.dispatchDailyBudget ?? DEFAULT_GOVERNANCE.dispatchDailyBudget),
   );
@@ -132,6 +156,32 @@ export function PermissionsSettingsPanel({
   const [routeTo, setRouteTo] = useState<string>("");
   const [routeError, setRouteError] = useState<string | null>(null);
 
+  const {
+    catalog: llmCatalog,
+    loading: llmCatalogLoading,
+    error: llmCatalogError,
+  } = useLlmCatalog(active && showManagerGovernance);
+
+  const llmSelectState = useMemo(
+    () =>
+      buildDefaultLlmSelectState({
+        current: governance.createdEmployeeDefaultLlm,
+        catalog: llmCatalog,
+        loading: llmCatalogLoading,
+        error: llmCatalogError,
+        providers: health?.providers,
+        isZh,
+      }),
+    [
+      governance.createdEmployeeDefaultLlm,
+      llmCatalog,
+      llmCatalogLoading,
+      llmCatalogError,
+      health?.providers,
+      isZh,
+    ],
+  );
+
   const flashSaved = useCallback((msg: string) => {
     setSavedTip(msg);
     window.setTimeout(() => {
@@ -143,10 +193,7 @@ export function PermissionsSettingsPanel({
     try {
       const res = await api.getAuthPolicy();
       setDefaultPreset(res.policy.preset);
-      const nextGov: WorkspaceGovernanceConfig = {
-        ...DEFAULT_GOVERNANCE,
-        ...(res.policy.governance || {}),
-      };
+      const nextGov = mergeGovernanceState(res.policy.governance, DEFAULT_GOVERNANCE);
       setGovernance(nextGov);
       setBudgetDraft(String(nextGov.dispatchDailyBudget));
       if (Array.isArray(res.managers)) {
@@ -163,48 +210,108 @@ export function PermissionsSettingsPanel({
   }, []);
 
   useEffect(() => {
-    void loadPolicySnapshot();
-  }, [loadPolicySnapshot]);
+    if (active) {
+      void loadPolicySnapshot();
+    }
+  }, [active, loadPolicySnapshot]);
 
   const handleSelectDefaultPreset = async (preset: PermissionProfilePreset) => {
     if (saving || preset === defaultPreset) return;
     setSaving(true);
+    setPresetError(null);
     try {
       const res = await api.updateAuthPolicy({ applyPresetOnly: preset });
       setDefaultPreset(res.policy.preset);
       onPolicyUpdated?.();
       flashSaved(isZh ? "已更新默认权限" : "Default permission saved");
+    } catch (err) {
+      setPresetError(
+        formatGovernanceErrorMessage(
+          err,
+          "更新默认权限失败，已保留原有设置，请重试。",
+          "Failed to update default permission. Previous setting was kept; please retry.",
+          isZh,
+        ),
+      );
     } finally {
       setSaving(false);
     }
   };
 
-  const saveGovernancePatch = async (patch: Partial<WorkspaceGovernanceConfig>, tip?: string) => {
-    if (saving) return;
+  const saveGovernancePatch = async (
+    patch: Partial<GovernanceWorkspaceConfig>,
+    tip?: string,
+    options?: { errorTarget?: "general" | "llm" | "route" },
+  ): Promise<{ ok: true } | { ok: false; error: string }> => {
+    if (saving) {
+      return {
+        ok: false,
+        error: isZh ? "正在保存中，请稍候。" : "Save already in progress.",
+      };
+    }
+    const errorTarget = options?.errorTarget ?? "general";
     setSaving(true);
+    if (errorTarget === "llm") {
+      setSavingLlm(true);
+      setLlmSaveError(null);
+      setLastFailedLlmPatch(null);
+    } else if (errorTarget === "general") {
+      setGovernanceError(null);
+      setLastFailedGovernancePatch(null);
+    }
     try {
-      const merged: WorkspaceGovernanceConfig = {
-        ...governance,
-        ...patch,
-      };
-      const res = await api.updateAuthPolicy({ governance: merged });
-      const nextGov: WorkspaceGovernanceConfig = {
-        ...DEFAULT_GOVERNANCE,
-        ...(res.policy.governance || merged),
-      };
-      setGovernance(nextGov);
-      setBudgetDraft(String(nextGov.dispatchDailyBudget));
-      if (Array.isArray(res.managers)) {
-        setManagers(res.managers);
-        if (res.managers.length > 0) {
+      const result = await submitGovernancePatch({
+        currentGovernance: governance,
+        patch,
+        updatePolicy: api.updateAuthPolicy,
+        isZh,
+      });
+      if (!result.ok) {
+        setBudgetDraft(String(governance.dispatchDailyBudget));
+        if (errorTarget === "llm") {
+          setLlmSaveError(result.error);
+          setLastFailedLlmPatch({ patch, tip });
+        } else if (errorTarget === "general") {
+          setGovernanceError(result.error);
+          setLastFailedGovernancePatch({ patch, tip });
+        }
+        return { ok: false, error: result.error };
+      }
+      setGovernance(result.governance);
+      setBudgetDraft(String(result.governance.dispatchDailyBudget));
+      if (Array.isArray(result.managers)) {
+        setManagers(result.managers);
+        if (result.managers.length > 0) {
           setShowManagerGovernance(true);
         }
       }
+      setGovernanceError(null);
+      setLastFailedGovernancePatch(null);
+      setLlmSaveError(null);
+      setLastFailedLlmPatch(null);
       onPolicyUpdated?.();
       flashSaved(tip || (isZh ? "已保存" : "Saved"));
+      return { ok: true };
     } finally {
       setSaving(false);
+      if (errorTarget === "llm") {
+        setSavingLlm(false);
+      }
     }
+  };
+
+  const handleDefaultLlmChange = (nextRawValue: string) => {
+    if (saving) return;
+    if (nextRawValue === llmSelectState.selectedValue) return;
+    const nextLlm = decodeDefaultLlmValue(nextRawValue);
+    const tip = nextLlm
+      ? isZh
+        ? `新建 Bot 默认模型已设为 ${nextLlm.mode} / ${nextLlm.model}`
+        : `Default model for new bots set to ${nextLlm.mode} / ${nextLlm.model}`
+      : isZh
+        ? "新建 Bot 默认模型已切换为跟随全局默认"
+        : "Default model for new bots set to follow global default";
+    void saveGovernancePatch({ createdEmployeeDefaultLlm: nextLlm }, tip, { errorTarget: "llm" });
   };
 
   const commitBudgetInput = () => {
@@ -285,15 +392,14 @@ export function PermissionsSettingsPanel({
 
   const saveFixedRoutes = async (next: FixedRouteRule[], tip: string) => {
     setRouteError(null);
-    try {
-      await saveGovernancePatch({ fixedRoutes: next }, tip);
-      return true;
-    } catch (err) {
+    const result = await saveGovernancePatch({ fixedRoutes: next }, tip, { errorTarget: "route" });
+    if (!result.ok) {
       setRouteError(
-        (err instanceof Error && err.message) || (isZh ? "保存固定路由失败，请重试。" : "Failed to save fixed routes."),
+        result.error || (isZh ? "保存固定路由失败，请重试。" : "Failed to save fixed routes."),
       );
       return false;
     }
+    return true;
   };
 
   const handleAddFixedRoute = async () => {
@@ -332,6 +438,8 @@ export function PermissionsSettingsPanel({
   const handleManagerModeChange = async (roomId: string, nextMode: ManagerDispatchMode | null) => {
     if (updatingRoomId) return;
     setUpdatingRoomId(roomId);
+    setGovernanceError(null);
+    setLastFailedGovernancePatch(null);
     try {
       const res = await api.updateRoomAuth(roomId, {
         capabilities: { orchestrate: nextMode },
@@ -349,6 +457,15 @@ export function PermissionsSettingsPanel({
           : isZh
             ? "已更新主管调度模式"
             : "Manager mode updated",
+      );
+    } catch (err) {
+      setGovernanceError(
+        formatGovernanceErrorMessage(
+          err,
+          "更新主管状态失败，请重试。",
+          "Failed to update manager state. Please retry.",
+          isZh,
+        ),
       );
     } finally {
       setUpdatingRoomId(null);
@@ -431,6 +548,16 @@ export function PermissionsSettingsPanel({
             );
           })}
         </div>
+
+        {presetError && (
+          <div
+            role="alert"
+            className="flex items-start gap-1.5 rounded-lg border border-rose-200 bg-rose-50/80 px-2.5 py-1.5 text-[11.5px] text-rose-700"
+          >
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span>{presetError}</span>
+          </div>
+        )}
       </section>
 
       <div className="border-t border-slate-100" />
@@ -458,8 +585,8 @@ export function PermissionsSettingsPanel({
             </div>
             <p className="mt-0.5 text-[11.5px] text-slate-500">
               {isZh
-                ? "管理主管每日免审派单额度、新晋主管调度方式及当前主管列表。"
-                : "Configure daily auto-dispatch limits, defaults for new managers and hires, and active managers."}
+                ? "管理主管每日免审派单额度、新晋主管调度方式、新建 Bot 默认模型及当前主管列表。"
+                : "Configure daily auto-dispatch limits, defaults for new managers and bots, and active managers."}
             </p>
           </div>
           {showManagerGovernance ? (
@@ -471,6 +598,34 @@ export function PermissionsSettingsPanel({
 
         {showManagerGovernance && (
           <div className="space-y-4">
+
+        {governanceError && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50/80 px-3 py-2 text-[11.5px] text-rose-700"
+          >
+            <div className="flex min-w-0 items-start gap-1.5">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span>{governanceError}</span>
+            </div>
+            {lastFailedGovernancePatch && (
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() =>
+                  void saveGovernancePatch(
+                    lastFailedGovernancePatch.patch,
+                    lastFailedGovernancePatch.tip,
+                    { errorTarget: "general" },
+                  )
+                }
+                className="shrink-0 font-medium text-rose-800 underline underline-offset-2 hover:text-rose-950 disabled:opacity-50"
+              >
+                {isZh ? "重试" : "Retry"}
+              </button>
+            )}
+          </div>
+        )}
 
         {/* 2.1 Daily Dispatch Budget */}
         <div className="rounded-xl border border-slate-200/90 bg-slate-50/40 p-4 space-y-3">
@@ -587,11 +742,15 @@ export function PermissionsSettingsPanel({
           </div>
 
           <div className="rounded-xl border border-slate-200/90 bg-white p-3.5 space-y-2.5">
-            <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-slate-900">
+            <label
+              htmlFor="created-employee-default-preset-select"
+              className="flex items-center gap-1.5 text-[12.5px] font-semibold text-slate-900"
+            >
               <UserPlus className="h-3.5 w-3.5 text-slate-500" />
               {isZh ? "主管新建员工的默认权限" : "Manager-Created Employee Default"}
-            </div>
+            </label>
             <select
+              id="created-employee-default-preset-select"
               value={governance.createdEmployeeDefaultPreset}
               disabled={saving}
               onChange={(e) =>
@@ -599,7 +758,7 @@ export function PermissionsSettingsPanel({
                   createdEmployeeDefaultPreset: e.target.value as CreatedEmployeePresetPolicy,
                 })
               }
-              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-[12px] font-medium text-slate-900 outline-none focus:border-slate-400 disabled:opacity-50"
+              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-[12px] font-medium text-slate-900 outline-none focus:border-slate-400 focus-visible:ring-2 focus-visible:ring-slate-900/10 disabled:opacity-50"
             >
               {EMPLOYEE_PRESET_OPTIONS.map((opt) => (
                 <option key={opt.id} value={opt.id}>
@@ -612,6 +771,159 @@ export function PermissionsSettingsPanel({
                 ? "主管通过工作区工具新建的新人一律为普通员工，初始权限按此项生效。"
                 : "New hires created by managers are always employees with this initial preset."}
             </p>
+          </div>
+
+          <div className="rounded-xl border border-slate-200/90 bg-white p-3.5 space-y-2.5 sm:col-span-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label
+                htmlFor="created-employee-default-llm-select"
+                className="flex items-center gap-1.5 text-[12.5px] font-semibold text-slate-900"
+              >
+                <Sparkles className="h-3.5 w-3.5 text-slate-500" />
+                {isZh ? "新建 Bot 的默认模型" : "Default Model for New Bots"}
+              </label>
+              <div className="flex items-center gap-2">
+                {(llmCatalogLoading || savingLlm) && (
+                  <span
+                    aria-live="polite"
+                    className="inline-flex items-center gap-1 text-[11px] text-slate-500"
+                  >
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    {savingLlm
+                      ? isZh
+                        ? "正在保存…"
+                        : "Saving…"
+                      : isZh
+                        ? "正在加载模型列表…"
+                        : "Loading models…"}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  disabled={llmCatalogLoading || saving}
+                  onClick={() => void loadLlmCatalog(true)}
+                  aria-label={isZh ? "刷新模型列表" : "Refresh model catalog"}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 transition hover:border-slate-300 hover:text-slate-900 disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3 w-3 ${llmCatalogLoading ? "animate-spin" : ""}`} />
+                  <span>{isZh ? "刷新列表" : "Refresh"}</span>
+                </button>
+              </div>
+            </div>
+
+            <select
+              id="created-employee-default-llm-select"
+              aria-describedby="created-employee-default-llm-hint"
+              value={llmSelectState.selectedValue}
+              disabled={saving || (llmCatalogLoading && !llmCatalog)}
+              onChange={(e) => handleDefaultLlmChange(e.target.value)}
+              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-[12px] font-medium text-slate-900 outline-none focus:border-slate-400 focus-visible:ring-2 focus-visible:ring-slate-900/10 disabled:opacity-50"
+            >
+              <option value={FOLLOW_GLOBAL_SELECT_VALUE}>
+                {isZh ? "跟随全局默认" : "Follow global default"}
+              </option>
+              {llmSelectState.unavailableSavedOption && (
+                <option value={llmSelectState.unavailableSavedOption.value}>
+                  {llmSelectState.unavailableSavedOption.label}
+                </option>
+              )}
+              {llmSelectState.groups.map((group) => (
+                <optgroup key={group.mode} label={group.label}>
+                  {group.options.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </optgroup>
+              ))}
+            </select>
+
+            <p id="created-employee-default-llm-hint" className="text-[11px] leading-snug text-slate-500">
+              {isZh
+                ? "通过工作区工具或常规建房新创建的 Bot 房间会自动锁定此模型，不随全局默认模型切换而漂移；设为「跟随全局默认」后新建房间不再单独绑定，已有房间不受影响。"
+                : "Newly created bot rooms automatically bind to this model so switching the global default will not drift them. Set to Follow global default to leave new rooms unbound; existing rooms are untouched."}
+            </p>
+
+            {llmSelectState.isCurrentUnavailable && !llmCatalogError && (
+              <div className="flex items-start gap-1.5 rounded-lg border border-amber-200 bg-amber-50/80 px-2.5 py-1.5 text-[11px] text-amber-800">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <span>
+                  {isZh
+                    ? "当前已保存的模型不在已启用模型目录中，配置仍会保留；若对应模块未启用，运行期将安全回落到全局可用模型。"
+                    : "The saved model is not in the currently enabled catalog. Your setting is preserved and will safely fall back to the global model at runtime if the provider is disabled."}
+                </span>
+              </div>
+            )}
+
+            {llmSelectState.isEmptyCatalog && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-slate-200 bg-slate-50/50 px-2.5 py-1.5 text-[11px] text-slate-500">
+                <span>
+                  {isZh
+                    ? "当前未检测到已启用模型，仍可切换为「跟随全局默认」，或在模型设置中启用模块后刷新。"
+                    : "No enabled models found. You can switch to Follow global default or refresh after enabling a provider."}
+                </span>
+                <button
+                  type="button"
+                  disabled={llmCatalogLoading || saving}
+                  onClick={() => void loadLlmCatalog(true)}
+                  className="font-medium text-slate-700 underline underline-offset-2 hover:text-slate-900 disabled:opacity-50"
+                >
+                  {isZh ? "重新加载" : "Reload"}
+                </button>
+              </div>
+            )}
+
+            {llmCatalogError && (
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50/80 px-2.5 py-1.5 text-[11.5px] text-amber-800"
+              >
+                <div className="flex min-w-0 items-start gap-1.5">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span>
+                    {isZh
+                      ? `模型目录加载失败（已保留原有配置）：${llmCatalogError}`
+                      : `Failed to load model catalog (saved setting preserved): ${llmCatalogError}`}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={llmCatalogLoading || saving}
+                  onClick={() => void loadLlmCatalog(true)}
+                  className="shrink-0 font-medium text-amber-900 underline underline-offset-2 hover:text-amber-950 disabled:opacity-50"
+                >
+                  {isZh ? "重试" : "Retry"}
+                </button>
+              </div>
+            )}
+
+            {llmSaveError && (
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50/80 px-2.5 py-1.5 text-[11.5px] text-rose-700"
+              >
+                <div className="flex min-w-0 items-start gap-1.5">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span>{llmSaveError}</span>
+                </div>
+                {lastFailedLlmPatch && (
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() =>
+                      void saveGovernancePatch(
+                        lastFailedLlmPatch.patch,
+                        lastFailedLlmPatch.tip,
+                        { errorTarget: "llm" },
+                      )
+                    }
+                    className="shrink-0 font-medium text-rose-800 underline underline-offset-2 hover:text-rose-950 disabled:opacity-50"
+                  >
+                    {isZh ? "重试" : "Retry"}
+                  </button>
+                )}
+              </div>
+            )}
           </div>
         </div>
 

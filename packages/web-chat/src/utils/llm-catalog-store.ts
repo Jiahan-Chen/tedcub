@@ -31,7 +31,7 @@ export function loadLlmCatalog(force = false): Promise<void> {
   if (!force && loadedAt && Date.now() - loadedAt < CLIENT_TTL_MS) return Promise.resolve();
   setState({ loading: true });
   inflight = api
-    .getLlmCatalog()
+    .getLlmCatalog(force ? { refresh: true } : undefined)
     .then((raw) => {
       setState({ catalog: parseLlmCatalog(raw), error: null });
     })
