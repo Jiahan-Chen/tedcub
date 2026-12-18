@@ -1133,6 +1133,7 @@ test("Phase A.2: tedcub_workflow exposes start_longtask / list_longtasks / stop_
     );
     assert.equal(listed.ok, true);
     assert.match(listed.text, /smoke-sleep/);
+    assert.match(listed.text, /isolation=bwrap/);
 
     const latestRun = runner.getRun(finished.runId)!;
     assert.equal(latestRun.longTasks?.length, 1);

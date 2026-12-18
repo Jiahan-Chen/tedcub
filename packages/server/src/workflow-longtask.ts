@@ -24,6 +24,7 @@ interface LongTaskMetaFile {
   command: string;
   cwd: string;
   launchMode: "systemd-user" | "detached";
+  isolationMode?: WorkflowLongTaskRecord["isolationMode"];
   unitName?: string;
   wrapperPid?: number;
   childPid?: number;
@@ -40,6 +41,13 @@ export interface WorkflowLongTaskAccess {
   writableRoots: string[];
   controlDirectory: string;
   deniedPaths?: readonly string[];
+  hostNative?: boolean;
+}
+
+const HOST_NATIVE_CONTROL_ENV = /^(?:LLM_API_KEY$|NINEROUTER_API_KEY$|TEDCUB_(?:MCP_|API_TOKEN$|AUTH_|SESSION_|INTERNAL_|SECRET))/i;
+
+function buildHostNativeLongTaskEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return Object.fromEntries(Object.entries(env).filter(([name]) => !HOST_NATIVE_CONTROL_ENV.test(name)));
 }
 
 const PRIVATE_DIRECTORIES = new Set([
@@ -52,7 +60,7 @@ export class WorkflowLongTaskDispatchError extends Error {
   }
 }
 
-/** Collect literal shell words for early rejection. The sandbox covers expansions and child commands. */
+/** Collect literal shell words for early rejection. Only bubblewrap restricts runtime filesystem access. */
 export function resolveLongTaskTargets(cwd: string, command: string, args: readonly string[] = []): string[] {
   const words = command.match(/(?:\\[^\n]|"(?:\\.|[^"\\])*"|'[^']*'|[^\s|;&<>()"'`\\])+/g) ?? [];
   const values = words.map((word) => word.replace(/'([^']*)'|"((?:\\.|[^"\\])*)"|\\(.)/g,
@@ -65,11 +73,27 @@ export function resolveLongTaskTargets(cwd: string, command: string, args: reado
       const expanded = candidate === "~" || candidate.startsWith("~/") ? expandHomePath(candidate) : candidate;
       const absolute = path.isAbsolute(expanded) ? expanded : `${cwd}/${expanded}`;
       targets.add(path.resolve(absolute));
-      try {
-        // Pass the original segments to the OS so a symlink followed by `..` resolves correctly.
-        targets.add(fs.realpathSync.native(absolute));
-      } catch {
-        // Policy evaluation also handles targets that do not exist yet.
+      let existing = absolute;
+      const missing: string[] = [];
+      let remainingLinks = 40;
+      while (true) {
+        try {
+          // Preserve the original segments so the OS resolves symlinks before `..`.
+          targets.add(path.resolve(fs.realpathSync.native(existing), ...missing));
+          break;
+        } catch (error) {
+          const parent = path.dirname(existing);
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT" || parent === existing) break;
+          let link: string | undefined;
+          try { link = fs.readlinkSync(existing); } catch { /* Missing or not a symlink. */ }
+          if (link !== undefined) {
+            if (remainingLinks-- === 0) break;
+            existing = path.isAbsolute(link) ? link : `${parent}/${link}`;
+            continue;
+          }
+          missing.unshift(path.basename(existing));
+          existing = parent;
+        }
       }
     }
   }
@@ -332,10 +356,18 @@ for (const sig of ["SIGTERM", "SIGINT"]) {
 }
 
 saveMeta({ wrapperPid: process.pid });
+const env = { ...process.env };
+if (meta.isolationMode === "host-native") {
+  // The user service manager can supply variables independently of the launcher.
+  for (const name of Object.keys(env)) {
+    if (${HOST_NATIVE_CONTROL_ENV}.test(name)) delete env[name];
+  }
+}
 const child = spawn(meta.invocation.file, meta.invocation.args, {
   cwd: meta.cwd,
   stdio: ["ignore", logFd, logFd],
   detached: true,
+  env,
 });
 saveMeta({ childPid: child.pid });
 
@@ -345,6 +377,10 @@ child.on("error", (err) => {
 });
 
 child.on("exit", (code, signal) => {
+  if (meta.isolationMode === "host-native" && meta.launchMode === "detached") {
+    // The shell can exit before background workers in its process group do.
+    try { process.kill(-child.pid, "SIGKILL"); } catch {}
+  }
   finalize(code, signal);
 });
 `.trim();
@@ -363,24 +399,30 @@ export async function launchWorkflowLongTask(input: {
   signal?: AbortSignal;
 }): Promise<WorkflowLongTaskRecord> {
   input.signal?.throwIfAborted();
-  let sandbox: Awaited<ReturnType<typeof buildWorkflowLongTaskSandbox>>;
-  try {
-    sandbox = await buildWorkflowLongTaskSandbox(input.access, input.cwd, input.signal);
-    input.signal?.throwIfAborted();
-    if (!(await runSandboxPreflight(sandbox, input.signal))) {
-      throw new WorkflowLongTaskSandboxError("无法启动 bubblewrap；请确认可使用非特权用户命名空间。");
+  const hostNative = input.access.hostNative === true && input.access.preset === "full-auto";
+  const isolationMode = hostNative ? "host-native" : "bwrap";
+  const launchEnv = hostNative ? buildHostNativeLongTaskEnv(input.env ?? process.env) : input.env ?? process.env;
+  const shell = { file: "/bin/bash", args: ["-c", input.command] };
+  let invocation = shell;
+  if (!hostNative) {
+    try {
+      const sandbox = await buildWorkflowLongTaskSandbox(input.access, input.cwd, input.signal);
+      input.signal?.throwIfAborted();
+      if (!(await runSandboxPreflight(sandbox, input.signal))) {
+        throw new WorkflowLongTaskSandboxError("无法启动 bubblewrap；请确认可使用非特权用户命名空间。");
+      }
+      invocation = { file: sandbox.file, args: [...sandbox.args, "--", shell.file, ...shell.args] };
+    } catch (error) {
+      input.signal?.throwIfAborted();
+      if (error instanceof WorkflowLongTaskSandboxError) throw error;
+      throw new WorkflowLongTaskSandboxError(`无法建立受管长任务沙盒：${(error as Error).message}`);
     }
-  } catch (error) {
-    input.signal?.throwIfAborted();
-    if (error instanceof WorkflowLongTaskSandboxError) throw error;
-    throw new WorkflowLongTaskSandboxError(`无法建立受管长任务沙盒：${(error as Error).message}`);
   }
-  const invocation = { file: sandbox.file, args: [...sandbox.args, "--", "/bin/bash", "-c", input.command] };
   const taskId = sanitizeId(
     input.taskId || `lt-${input.stage}-${randomUUID()}`,
     `lt-${Date.now().toString(36)}`,
   );
-  const useSystemd = !input.forceDetached && (await detectSystemdUser(input.env, input.signal));
+  const useSystemd = !input.forceDetached && (await detectSystemdUser(launchEnv, input.signal));
   input.signal?.throwIfAborted();
   const tasksDir = path.join(input.runDir, "longtasks");
   fs.mkdirSync(tasksDir, { recursive: true });
@@ -402,6 +444,7 @@ export async function launchWorkflowLongTask(input: {
     command: input.command,
     cwd: input.cwd,
     launchMode: useSystemd ? "systemd-user" : "detached",
+    isolationMode,
     ...(unitName ? { unitName } : {}),
     logPath,
     startedAt,
@@ -418,7 +461,11 @@ export async function launchWorkflowLongTask(input: {
   input.signal?.throwIfAborted();
   if (unitName) {
     const description = `Tedcub workflow long task ${input.runId}/${taskId} (${dispatchId})`;
-    const env = systemdEnv({ ...(input.env ?? process.env), LC_ALL: "C" });
+    const env = systemdEnv(hostNative ? launchEnv : { ...launchEnv, LC_ALL: "C" });
+    // NAME-only --setenv reads the value from the client environment without putting it in argv.
+    const envArgs = hostNative ? Object.entries(env)
+      .filter(([name, value]) => value !== undefined && /^[A-Za-z_][A-Za-z0-9_]*$/.test(name))
+      .map(([name]) => `--setenv=${name}`) : [];
     try {
       await execFileAsync(
         "systemd-run",
@@ -429,6 +476,7 @@ export async function launchWorkflowLongTask(input: {
           "--service-type=simple",
           `--working-directory=${input.cwd}`,
           `--description=${description}`,
+          ...envArgs,
           process.execPath,
           wrapperPath,
           metaPath,
@@ -451,7 +499,7 @@ export async function launchWorkflowLongTask(input: {
       cwd: input.cwd,
       detached: true,
       stdio: "ignore",
-      env: input.env ?? process.env,
+      env: launchEnv,
     });
     await once(child, "spawn");
     wrapperPid = child.pid;
@@ -472,6 +520,7 @@ export async function launchWorkflowLongTask(input: {
     command: input.command,
     cwd: input.cwd,
     launchMode: useSystemd ? "systemd-user" : "detached",
+    isolationMode,
     ...(unitName ? { unitName } : {}),
     ...(pendingUnitDescription ? { pendingUnitDescription, summary: "systemd 单元归属待核实。" } : {}),
     pid: meta.childPid,
