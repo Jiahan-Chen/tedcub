@@ -765,6 +765,11 @@ export class ActiveTurnHub {
     };
   }
 
+  getUnsettledRoomTurn(roomId: string): Promise<void> | undefined {
+    const run = this.runsByRoom.get(roomId);
+    return run && !run.settled ? run.settlementPromise : undefined;
+  }
+
   getRunningRun(roomId: string): ActiveTurnRun | null {
     const run = this.runsByRoom.get(roomId);
     if (!run || run.status !== "running") return null;

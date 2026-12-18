@@ -424,6 +424,7 @@ export interface CliInvocationOptions {
   authPreset?: RoomAuthPreset;
   additionalDirectories?: string[];
   readOnlyWorkflow?: boolean;
+  isolatedDecision?: boolean;
   mcpConfigPath?: string;
   mcpServers?: AcpMcpServerConfig[];
 }
@@ -514,6 +515,12 @@ export function buildCliInvocation(
     const args: string[] = isResume
       ? ["exec", "resume", opts.rawSessionId!, "--json", "--skip-git-repo-check"]
       : ["exec", "--json", "--skip-git-repo-check"];
+    if (opts.isolatedDecision) {
+      args.push("--ephemeral", "--ignore-user-config", "--ignore-rules",
+        "-c", "mcp_servers={}", "-c", "features.hooks=false", "-c", 'web_search="disabled"',
+        "-c", "features.shell_tool=false", "-c", "features.unified_exec=false", "-c", "features.multi_agent=false",
+        "-c", "features.multi_agent_v2=false");
+    }
     if (useModel) {
       args.push("--model", useModel);
     }
@@ -642,7 +649,7 @@ export async function runExternalCliTurn(
       opts,
     });
     if (sdkResult) return sdkResult;
-  } else if (provider === "codex-cli") {
+  } else if (provider === "codex-cli" && !opts.isolatedDecision) {
     const appServerResult = await runCodexAppServerTurn({
       binary,
       rawSessionId,
@@ -687,6 +694,7 @@ export async function runExternalCliTurn(
     authPreset: opts.authPreset,
     additionalDirectories: opts.additionalDirectories,
     readOnlyWorkflow: opts.readOnlyWorkflow,
+    isolatedDecision: opts.isolatedDecision,
     mcpConfigPath: tempMcpConfigPath,
     mcpServers: opts.mcpServers,
   });

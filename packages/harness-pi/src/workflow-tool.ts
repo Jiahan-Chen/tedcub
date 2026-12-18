@@ -22,6 +22,10 @@ export interface WorkflowStartToolRequest {
   useWorktree?: boolean;
   baseRef?: string;
   maxRounds?: number;
+  repairParallelMode?: unknown;
+  sharedContractPaths?: unknown;
+  botInterventionAfterRound?: unknown;
+  maxBotInterventions?: unknown;
   gateMode?: "bot-auto" | "human";
   notificationMode?: "quiet" | "verbose";
   maxBotAutoGateRounds?: number;
@@ -37,6 +41,8 @@ export interface WorkflowStartToolRequest {
 
 export interface WorkflowToolHost {
   startRun(req: WorkflowStartToolRequest): Promise<{ ok: boolean; runId?: string; message: string; error?: string }>;
+  inspectRun?(req: { runId: string; callerRoomId: string }): Promise<{ ok: boolean; statusCode: number; message: string; data?: unknown }>;
+  pauseForIntervention?(req: { runId: string; callerRoomId: string; reason: string }): Promise<{ ok: boolean; statusCode: number; message: string; run?: unknown }>;
   getRunStatus(runId: string): { ok: boolean; summary: string; data?: unknown };
   listRuns(projectRoomId?: string): { ok: boolean; summary: string; data?: unknown };
   answerGate(req: {
@@ -47,6 +53,8 @@ export interface WorkflowToolHost {
     /** Forced to "project-bot" by the tool layer so models can never spoof "human". */
     decidedBy: "project-bot";
     reason?: string;
+    interventionEdits?: unknown;
+    interventionTests?: unknown;
   }): Promise<{ ok: boolean; statusCode?: number; message: string }>;
   stopRun(runId: string, reason?: string): Promise<{ ok: boolean; message: string }>;
   probeLoopback(req: {
@@ -88,6 +96,8 @@ export const TEDCUB_WORKFLOW_TOOL: McpToolDefinition = {
           "status",
           "list",
           "answer_gate",
+          "inspect",
+          "pause_for_intervention",
           "stop",
           "start_longtask",
           "list_longtasks",
@@ -185,6 +195,10 @@ export const TEDCUB_WORKFLOW_TOOL: McpToolDefinition = {
       },
       skipFrontend: { type: "boolean", description: "是否跳过前端阶段（默认 false）" },
       skipBackend: { type: "boolean", description: "是否跳过后端阶段（默认 false）" },
+      repairParallelMode: { type: "string", enum: ["serial_on_both", "parallel"] },
+      sharedContractPaths: { type: "array", items: { type: "string" } },
+      botInterventionAfterRound: { type: "integer", minimum: 1 },
+      maxBotInterventions: { type: "integer", minimum: 0 },
       gateId: { type: "string", description: "当前打开的关口 ID（answer_gate 必填）" },
       choice: {
         type: "string",
@@ -192,6 +206,7 @@ export const TEDCUB_WORKFLOW_TOOL: McpToolDefinition = {
           "summarize",
           "fix-all",
           "re-review",
+          "escalate",
           "instruct-frontend",
           "instruct-backend",
           "instruct-contract",
@@ -200,9 +215,28 @@ export const TEDCUB_WORKFLOW_TOOL: McpToolDefinition = {
           "continue",
           "provide-input",
         ],
-        description: "关口决策动作（answer_gate 必填）。宿主验证关口补齐真实回执后选择 re-review，直接进入只读复审。",
+        description: "关口决策动作（answer_gate 必填）。宿主验证或项目 Bot 干预关口可以选择 re-review，直接进入独立复审。",
       },
-      reason: { type: "string", description: "决策理由或返修指示（instruct-* 必填）。re-review 必填宿主机验证回执路径与摘要。" },
+      reason: { type: "string", description: "决策理由或返修指示。暂停干预需要说明原因，干预作答须提供根因与证据（stop 可选）。宿主验证 re-review 需要真实回执路径与摘要。" },
+      interventionEdits: {
+        type: "array", minItems: 1, maxItems: 8,
+        description: "仅 bot_intervention 的 re-review 可用。与 interventionTests 一同提交，验证通过返回 202 后，用同一关口 ID 再提交一次 re-review。",
+        items: {
+          type: "object", required: ["role", "file", "before", "after"], additionalProperties: false,
+          properties: {
+            role: { type: "string", enum: ["backend", "frontend"] },
+            file: { type: "string" }, before: { type: "string" }, after: { type: "string" },
+          },
+        },
+      },
+      interventionTests: {
+        type: "object", additionalProperties: false,
+        description: "按实际修改端提供定向 Node.js 测试文件。路径相对对应隔离工作树。",
+        properties: {
+          backend: { type: "array", minItems: 1, maxItems: 8, items: { type: "string" } },
+          frontend: { type: "array", minItems: 1, maxItems: 8, items: { type: "string" } },
+        },
+      },
     },
     required: ["action"],
   },
@@ -388,6 +422,10 @@ export async function executeWorkflowTool(
       return { ok: false, text: "reviewLoopbackUrls 必须为 URL 字符串数组。" };
     }
     const res = await host.startRun({
+      repairParallelMode: args.repairParallelMode,
+      sharedContractPaths: args.sharedContractPaths,
+      botInterventionAfterRound: args.botInterventionAfterRound,
+      maxBotInterventions: args.maxBotInterventions,
       projectRoomId,
       projectRoot,
       task,
@@ -422,6 +460,23 @@ export async function executeWorkflowTool(
     return { ok: res.ok, text: res.ok ? res.message : res.error || res.message };
   }
 
+  if (action === "inspect" || action === "pause_for_intervention") {
+    if (!callerRoom) return { ok: false, statusCode: 403, text: "仅所属项目母房可以诊断或暂停干预。" };
+    if (!effectiveRunId) return { ok: false, statusCode: 400, text: "必须提供 runId。" };
+    const request = { callerRoomId: callerRoom.id, runId: effectiveRunId };
+    if (action === "inspect" && host.inspectRun) {
+      const result = await host.inspectRun(request);
+      return { ok: result.ok, statusCode: result.statusCode, text: result.ok ? JSON.stringify(result.data) : result.message };
+    }
+    if (action === "pause_for_intervention" && host.pauseForIntervention) {
+      const reason = typeof args.reason === "string" ? args.reason.trim() : "";
+      if (!reason) return { ok: false, statusCode: 400, text: "暂停干预需要非空 reason。" };
+      const result = await host.pauseForIntervention({ ...request, reason });
+      return { ok: result.ok, statusCode: result.statusCode, text: result.ok ? JSON.stringify(result) : result.message };
+    }
+    return { ok: false, statusCode: 409, text: "当前宿主未启用工作流诊断。" };
+  }
+
   if (action === "answer_gate") {
     const runId = String(args.runId || "").trim();
     const gateId = String(args.gateId || "").trim();
@@ -438,6 +493,8 @@ export async function executeWorkflowTool(
       choice,
       decidedBy: "project-bot",
       reason: typeof args.reason === "string" ? args.reason : undefined,
+      interventionEdits: args.interventionEdits,
+      interventionTests: args.interventionTests,
     });
     return { ok: res.ok, statusCode: res.statusCode, text: res.message };
   }

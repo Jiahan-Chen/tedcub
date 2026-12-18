@@ -41,6 +41,8 @@ export interface WorkflowLongTaskAccess {
   writableRoots: string[];
   controlDirectory: string;
   deniedPaths?: readonly string[];
+  isDeniedPath?: (absolutePath: string) => boolean;
+  readOnlyRoots?: boolean;
   hostNative?: boolean;
 }
 
@@ -135,10 +137,11 @@ export async function buildWorkflowLongTaskSandbox(
     }
   }
   const roots = [...new Set(access.writableRoots)].sort();
-  const denied = createDeniedPathMatcher([...new Set([...DEFAULT_DENIED_PATHS, ...(access.deniedPaths ?? [])])]);
+  const matchesDenied = createDeniedPathMatcher([...new Set([...DEFAULT_DENIED_PATHS, ...(access.deniedPaths ?? [])])]);
+  const denied = (target: string) => Boolean(matchesDenied(target) || access.isDeniedPath?.(target));
   for (const root of roots) {
     if (denied(root)) throw new WorkflowLongTaskSandboxError("受管长任务的挂载根目录命中敏感保护规则。");
-    args.push("--bind", root, root);
+    args.push(access.readOnlyRoots ? "--ro-bind" : "--bind", root, root);
   }
 
   const scanned = new Set<string>();

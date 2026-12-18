@@ -410,9 +410,9 @@ test("Phase 2.1: review gate authority machine-checks quota & escalations, and r
                       severity: "P1",
                       owner: "backend",
                       category: "core_blocker",
-                      location: "backend/api.ts:1",
-                      problem: "Bug A",
-                      suggestion: "Fix A",
+                      location: "backend/cache.ts:1",
+                      problem: "Previously missed cache validation",
+                      suggestion: "Validate the cache entry",
                     },
                     {
                       severity: "P0",

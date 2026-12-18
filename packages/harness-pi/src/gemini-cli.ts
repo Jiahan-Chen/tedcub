@@ -95,6 +95,7 @@ export interface AgyCliRunOptions {
   authPreset?: "readonly" | "workspace" | "full-auto";
   additionalDirectories?: string[];
   readOnlyWorkflow?: boolean;
+  isolatedDecision?: boolean;
   transport?: "acp" | "stream-json";
   /** Legacy hard wall-clock timeout override (kept for short jobs like summary/tests). */
   timeoutMs?: number;

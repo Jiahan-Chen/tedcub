@@ -857,6 +857,7 @@ export type WorkflowGateChoice =
   | "summarize"
   | "fix-all"
   | "re-review"
+  | "escalate"
   | "instruct-frontend"
   | "instruct-backend"
   | "instruct-contract"
@@ -881,6 +882,7 @@ export type WorkflowGateDecidedBy = "project-bot" | "human";
 export type WorkflowGateKind =
   | "review"
   | "host_verification"
+  | "bot_intervention"
   | "switch"
   | "handoff"
   | "longtask-limit"
@@ -924,6 +926,10 @@ export interface WorkflowRoundEvolution {
 }
 
 export interface WorkflowGateAuthority {
+  gateKind?: WorkflowGateKind;
+  botInterventionsUsed?: number;
+  maxBotInterventions?: number;
+  botInterventionsRemaining?: number;
   gateMode: "bot-auto" | "human";
   authority: WorkflowGateDecidedBy;
   mustEscalateToHuman: boolean;
@@ -1017,6 +1023,8 @@ export interface WorkflowRetrospectiveResult {
 }
 
 export interface WorkflowGateState {
+  interventionTriggers?: WorkflowBotInterventionTrigger[];
+  rootCauseReport?: string;
   gateId: string;
   baseGateId?: string;
   gateKind?: WorkflowGateKind;
@@ -1110,7 +1118,57 @@ export interface WorkflowFinalReviewState {
 
 export type WorkflowNotificationMode = "quiet" | "verbose";
 
+export type WorkflowRepairParallelMode = "serial_on_both" | "parallel";
+
+export type WorkflowBotInterventionTrigger =
+  | "stagnant"
+  | "persistent_blocker"
+  | "consecutive_regressions"
+  | "auto_round_threshold"
+  | "manual_pause"
+  | "quota_exhausted"
+  | "security_overreach";
+
+export interface WorkflowBotInterventionRecord {
+  gateId: string;
+  round: number;
+  triggers: WorkflowBotInterventionTrigger[];
+  openedAt: string;
+  resolvedAt?: string;
+  decidedBy?: WorkflowGateDecidedBy;
+  choice?: WorkflowGateChoice;
+  reason?: string;
+  diagnosis?: string;
+  changedFiles?: { backend: string[]; frontend: string[] };
+  verification?: {
+    status: "running" | "passed" | "failed" | "recovery_required";
+    files: Array<{ role: "backend" | "frontend"; path: string; sha256: string }>;
+    checks: Array<{
+      role: "backend" | "frontend";
+      testFiles: string[];
+      testFileDigests?: string[];
+      passed: boolean;
+      testsPassed: number;
+      checkedAt: string;
+    }>;
+  };
+  reviewResult?: Pick<WorkflowReviewRecord, "round" | "verdict" | "blockingCount" | "summary">;
+  escalatedToHuman?: boolean;
+}
+
+export interface WorkflowContractMirrorRecord {
+  round: number;
+  path: string;
+  status: "mirrored" | "skipped_dirty" | "skipped_unsafe";
+  sha256?: string;
+  reason?: string;
+}
+
 export interface WorkflowRunOptions {
+  repairParallelMode?: WorkflowRepairParallelMode;
+  sharedContractPaths?: string[];
+  botInterventionAfterRound?: number;
+  maxBotInterventions?: number;
   hostAccess?: boolean;
   extraAllowedDirectories?: string[];
   reviewLoopbackUrls?: string[];
@@ -1156,6 +1214,7 @@ export type WorkflowCurrentStage =
   | null;
 
 export interface WorkflowOperationalCounters {
+  botInterventionsUsed?: number;
   botAutoHostReReviewsUsed?: number;
   botAutoHandoffRetriesUsed: number;
   botAutoLongTaskContinuesUsed: number;
@@ -1180,6 +1239,9 @@ export interface WorkflowRunState {
   autoRoundsUsed: number;
   extraBotAutoRepairsUsed?: number;
   operationalCounters?: WorkflowOperationalCounters;
+  botInterventions?: WorkflowBotInterventionRecord[];
+  contractMirrors?: WorkflowContractMirrorRecord[];
+  rootCauseReport?: string;
   resolvedSkills?: WorkflowResolvedSkillsByStage;
   longTasks?: WorkflowLongTaskRecord[];
   retrospective?: WorkflowRetrospectiveResult | null;
