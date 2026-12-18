@@ -25,6 +25,10 @@ import {
 import { useAppPreferences } from "../preferences";
 import { shellBridge } from "../shell-bridge";
 import { AutoBootstrapPanel } from "./AutoBootstrapPanel";
+import {
+  extractLlmSettingsFormSnapshot,
+  shouldSeedLlmSettingsForm,
+} from "./llmSettingsFormSync";
 
 const MODULE_GROUPS: Array<{
   key: string;
@@ -264,10 +268,12 @@ export function LlmSettingsDialog({
   const [carryoverTurns, setCarryoverTurns] = useState(2);
   const [sopHubDir, setSopHubDir] = useState("");
   const [workspaceRootDir, setWorkspaceRootDir] = useState("");
+  const [dirPickNotice, setDirPickNotice] = useState<string | null>(null);
   const [savingContext, setSavingContext] = useState(false);
   const [contextSavedFlash, setContextSavedFlash] = useState(false);
   const [evaluatingChannels, setEvaluatingChannels] = useState(false);
   const [lastEvaluatedAt, setLastEvaluatedAt] = useState<string | null>(null);
+  const seededForOpenRef = useRef(false);
 
   const handleEvaluateChannels = async () => {
     setEvaluatingChannels(true);
@@ -297,25 +303,53 @@ export function LlmSettingsDialog({
   }, [health?.providers]);
 
   useEffect(() => {
-    if (!open || !health) return;
-    const customMod = health.modules?.find((m) => m.id === "openai-compatible");
-    setCustomBaseUrl(
-      customMod?.baseUrl || (health.llm.mode === "openai-compatible" ? health.llm.baseUrl : "") || "",
-    );
-    setCustomApiKey("");
-    setCustomModelsText(
-      customMod?.models && customMod.models.length > 0
-        ? customMod.models.join(", ")
-        : health.llm.mode === "openai-compatible" && health.llm.model
-          ? health.llm.model
-          : "gpt-4.1",
-    );
-    setSoftTokenLimit(health.kernelConfig?.rolloverSoftTokenLimit || 60000);
-    setAutoRolloverBaton(health.kernelConfig?.autoRolloverBaton !== false);
-    setCarryoverTurns(health.kernelConfig?.rolloverCarryoverTurns ?? 2);
-    setSopHubDir(health.kernelConfig?.sopHubDir || "");
-    setWorkspaceRootDir(health.kernelConfig?.workspaceRootDir || "");
+    const decision = shouldSeedLlmSettingsForm(open, Boolean(health), seededForOpenRef.current);
+    seededForOpenRef.current = decision.nextSeeded;
+    if (!decision.shouldSeed || !health) return;
+    const snap = extractLlmSettingsFormSnapshot(health);
+    setCustomBaseUrl(snap.customBaseUrl);
+    setCustomApiKey(snap.customApiKey);
+    setCustomModelsText(snap.customModelsText);
+    setSoftTokenLimit(snap.softTokenLimit);
+    setAutoRolloverBaton(snap.autoRolloverBaton);
+    setCarryoverTurns(snap.carryoverTurns);
+    setSopHubDir(snap.sopHubDir);
+    setWorkspaceRootDir(snap.workspaceRootDir);
+    setDirPickNotice(null);
   }, [open, health]);
+
+  const handlePickContextDir = async (target: "sopHub" | "workspaceRoot") => {
+    setDirPickNotice(null);
+    if (!window.TedcubNativeShell?.pickDirectory) {
+      setDirPickNotice(
+        isZh
+          ? "当前为浏览器模式，无法唤起系统文件夹选择器，请直接粘贴目录路径。"
+          : "System folder picker requires the desktop app. Paste the directory path directly.",
+      );
+      return;
+    }
+    try {
+      const prompt =
+        target === "sopHub"
+          ? isZh
+            ? "选择 SOP 个人中枢目录"
+            : "Select SOP Hub Directory"
+          : isZh
+            ? "选择常用工作大本营根目录"
+            : "Select Workspace Root Directory";
+      const picked = await shellBridge.pickDirectory(prompt);
+      if (picked) {
+        if (target === "sopHub") setSopHubDir(picked);
+        else setWorkspaceRootDir(picked);
+      }
+    } catch (err) {
+      setDirPickNotice(
+        isZh
+          ? `打开文件夹选择器失败：${(err as Error)?.message || "未知错误"}`
+          : `Failed to open folder picker: ${(err as Error)?.message || "Unknown error"}`,
+      );
+    }
+  };
 
   const enabledCount = useMemo(
     () => (health?.modules || []).filter((m) => m.enabled).length,
@@ -1546,12 +1580,7 @@ export function LlmSettingsDialog({
                     />
                     <button
                       type="button"
-                      onClick={async () => {
-                        const picked = await shellBridge.pickDirectory(
-                          isZh ? "选择 SOP 个人中枢目录" : "Select SOP Hub Directory",
-                        );
-                        if (picked) setSopHubDir(picked);
-                      }}
+                      onClick={() => void handlePickContextDir("sopHub")}
                       title={isZh ? "选择目录" : "Choose folder"}
                       className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-100"
                     >
@@ -1573,12 +1602,7 @@ export function LlmSettingsDialog({
                     />
                     <button
                       type="button"
-                      onClick={async () => {
-                        const picked = await shellBridge.pickDirectory(
-                          isZh ? "选择常用工作大本营根目录" : "Select Workspace Root Directory",
-                        );
-                        if (picked) setWorkspaceRootDir(picked);
-                      }}
+                      onClick={() => void handlePickContextDir("workspaceRoot")}
                       title={isZh ? "选择目录" : "Choose folder"}
                       className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-100"
                     >
@@ -1586,6 +1610,9 @@ export function LlmSettingsDialog({
                     </button>
                   </div>
                 </div>
+                {dirPickNotice && (
+                  <p className="text-[11px] text-amber-600">{dirPickNotice}</p>
+                )}
               </div>
             </div>
 

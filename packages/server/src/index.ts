@@ -91,8 +91,8 @@ function readAppVersionMeta(): {
   build: string;
   displayVersion: string;
 } {
-  let version = "0.1.33";
-  let build = "041";
+  let version = "0.1.36";
+  let build = "044";
   try {
     const raw = JSON.parse(fs.readFileSync(path.join(prototypeRoot, "package.json"), "utf8")) as {
       version?: string;
@@ -4119,12 +4119,18 @@ app.post("/api/trails", async (c) => {
   if (!target || !note) {
     return c.json({ error: "target and note are required" }, 400);
   }
-  const entry = kernel.appendTrail(sign, target, note, {
+  const res = kernel.appendTrailSafe(sign, target, note, {
     until: typeof body.until === "string" && body.until.trim() ? body.until.trim() : undefined,
     req: Array.isArray(body.req) ? body.req.map(String).filter(Boolean) : undefined,
     targetHub: Boolean(body.targetHub),
+    roomId: typeof body.roomId === "string" && body.roomId.trim() ? body.roomId.trim() : undefined,
+    force: body.force === true,
+    allowLocalPaths: body.allowLocalPaths === true,
   });
-  return c.json({ entry, trails: kernel.smellTrails() }, 201);
+  if (!res.ok || !res.entry) {
+    return c.json({ error: res.error || "Blocked by trail governance", ruleId: res.ruleId }, 400);
+  }
+  return c.json({ entry: res.entry, trails: kernel.smellTrails() }, 201);
 });
 
 app.get("/api/llm/catalog", async (c) => {

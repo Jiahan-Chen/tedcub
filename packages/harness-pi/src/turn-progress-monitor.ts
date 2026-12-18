@@ -9,11 +9,144 @@
 
 export type LoopBreakerKind = "repeated_error_loop" | "polling_spin_loop";
 
+export type ToolFaultLayer =
+  | "agent_protocol"
+  | "harness_runtime"
+  | "host_capability"
+  | "external_target";
+
+export interface ToolFaultAttribution {
+  layer: ToolFaultLayer;
+  label: string;
+  suggestion: string;
+  requiresAndonHalt: boolean;
+}
+
 export interface LoopBreakerTripped {
   kind: LoopBreakerKind;
   reason: string;
   signature: string;
   count: number;
+  faultLayer?: ToolFaultLayer;
+  faultLabel?: string;
+  suggestion?: string;
+  requiresAndonHalt?: boolean;
+}
+
+const FAULT_LAYER_LABELS: Record<ToolFaultLayer, string> = {
+  agent_protocol: "代理协议与参数层（工具名/Schema/传参错误）",
+  harness_runtime: "运行时桥接与状态层（租约/快照过期/桥接超时）",
+  host_capability: "宿主机权限与资源层（系统权限/本地命令/算力门禁）",
+  external_target: "外部目标与网络环境层（站点风控/CAPTCHA/4xx/5xx/断网）",
+};
+
+const EXTERNAL_TARGET_ERR_RE =
+  /\b(?:401|403|404|429|500|502|503|504|52\d)\b|captcha|turnstile|recaptcha|hcaptcha|cloudflare|anti-?bot|rate[\s_-]?limit|too many requests|econnrefused|econnreset|etimedout|enotfound|ehostunreach|socket hang up|fetch failed|tls|ssl|upstream|service unavailable|bad gateway|network error|反爬|验证码|限流|人机验证/i;
+
+const AGENT_PROTOCOL_ERR_RE =
+  /unknown tool|invalid (?:argument|arguments|param|parameter|schema|json|regex)|missing required|expected (?:string|number|boolean|object|array)|target (?:content )?not found|must exactly match|not a valid|unrecognized option|unknown flag|参数错误|缺少必填|格式无效/i;
+
+const HOST_CAPABILITY_ERR_RE =
+  /permission denied|operation not permitted|eacces|eperm|tcc|accessibility|screen recording|command not found|enoent|no such file or directory|disk full|enospc|resource gate|slot busy|host busy|权限不足|无辅助功能权限|磁盘空间/i;
+
+const HARNESS_RUNTIME_ERR_RE =
+  /stale (?:observation|snapshot|element_token|ref)|lease busy|bridge timeout|mcp.*(?:closed|disconnected|timeout)|connected authorized browsers:|no active tab|session expired|transport error|daemon.*(?:crashed|exited)|快照过期|租约占用|插件未连接/i;
+
+const STRUCTURED_FAULT_PREFIX_RE =
+  /^\[(agent_protocol|browser_permission|bridge_runtime|target_page)\]\s/i;
+
+/**
+ * 4-Layer Tool Fault Attribution (adapted from embodied governance into desktop/web agent runtime).
+ * Cleanly separates agent argument bugs from runtime bridge issues, host permissions, and external outages.
+ * Directly honors structured `[layer]` tags emitted by AgentLimb and compatible MCP limbs.
+ */
+export function classifyToolFaultLayer(toolName: string, errorText: string): ToolFaultAttribution {
+  const err = `${errorText || ""}`.trim();
+  const tool = `${toolName || ""}`.toLowerCase();
+
+  const tagged = err.match(STRUCTURED_FAULT_PREFIX_RE);
+  if (tagged?.[1]) {
+    const tag = tagged[1].toLowerCase();
+    if (tag === "agent_protocol") {
+      return {
+        layer: "agent_protocol",
+        label: FAULT_LAYER_LABELS.agent_protocol,
+        suggestion:
+          "属于工具调用参数或 Schema 协议错误。请核对目标工具 Schema、重新读取目标文本后再修正传参，禁止原样重试。",
+        requiresAndonHalt: false,
+      };
+    }
+    if (tag === "browser_permission") {
+      return {
+        layer: "host_capability",
+        label: FAULT_LAYER_LABELS.host_capability,
+        suggestion:
+          "属于浏览器/扩展权限或受限页面（Site access / file:// / chrome://）拦截。请引导用户开放权限或切换至可注入网页，勿重复空转。",
+        requiresAndonHalt: true,
+      };
+    }
+    if (tag === "bridge_runtime") {
+      return {
+        layer: "harness_runtime",
+        label: FAULT_LAYER_LABELS.harness_runtime,
+        suggestion:
+          "属于运行时桥接/快照状态过期或租约冲突。请先刷新上下文（如重新获取 tabs_context / ping / get_window_state）后再操作。",
+        requiresAndonHalt: false,
+      };
+    }
+    if (tag === "target_page") {
+      return {
+        layer: "external_target",
+        label: FAULT_LAYER_LABELS.external_target,
+        suggestion:
+          "外部目标/网站或网络环境受阻（含风控/CAPTCHA/页面异常）。请停线止损、检查页面状态或交由用户处理，勿盲目重试。",
+        requiresAndonHalt: true,
+      };
+    }
+  }
+
+  if (EXTERNAL_TARGET_ERR_RE.test(err)) {
+    return {
+      layer: "external_target",
+      label: FAULT_LAYER_LABELS.external_target,
+      suggestion:
+        "外部目标/网站或网络环境受阻（含风控/CAPTCHA/上游故障）。请立即停线止损，勿继续微调参数空转；跳过该目标、记录 `[!]`/`[~]` 痕量，或交由用户人工处理。",
+      requiresAndonHalt: true,
+    };
+  }
+  if (AGENT_PROTOCOL_ERR_RE.test(err)) {
+    return {
+      layer: "agent_protocol",
+      label: FAULT_LAYER_LABELS.agent_protocol,
+      suggestion:
+        "属于工具调用参数或 Schema 协议错误。请核对目标工具 Schema、重新读取目标文本后再修正传参，禁止原样重试。",
+      requiresAndonHalt: false,
+    };
+  }
+  if (HOST_CAPABILITY_ERR_RE.test(err)) {
+    return {
+      layer: "host_capability",
+      label: FAULT_LAYER_LABELS.host_capability,
+      suggestion:
+        "属于宿主机权限/本地命令或算力资源受限。请检查系统权限、命令路径或改用安全替代方案，勿重复碰撞权限墙。",
+      requiresAndonHalt: true,
+    };
+  }
+  if (HARNESS_RUNTIME_ERR_RE.test(err) || /agentlimb|cua-driver|mcp/.test(tool)) {
+    return {
+      layer: "harness_runtime",
+      label: FAULT_LAYER_LABELS.harness_runtime,
+      suggestion:
+        "属于运行时桥接/快照状态过期或租约冲突。请先刷新上下文（如重新获取 tabs_context / get_window_state）后再操作。",
+      requiresAndonHalt: false,
+    };
+  }
+  return {
+    layer: "harness_runtime",
+    label: FAULT_LAYER_LABELS.harness_runtime,
+    suggestion: "请核对报错上下文并调整执行策略，避免重复触发相同失败。",
+    requiresAndonHalt: false,
+  };
 }
 
 export interface TurnProgressMonitorOptions {
@@ -99,6 +232,13 @@ export class TurnProgressMonitor {
   private consecutiveSameToolErrorCount = 0;
   private lastTargetErrorSig = "";
   private consecutiveSameTargetErrorCount = 0;
+  private readonly faultLayerCounts: Record<ToolFaultLayer, number> = {
+    agent_protocol: 0,
+    harness_runtime: 0,
+    host_capability: 0,
+    external_target: 0,
+  };
+  private lastFaultAttribution: ToolFaultAttribution | null = null;
 
   private readonly recentToolWindow: ToolWindowEntry[] = [];
   private tripped: LoopBreakerTripped | null = null;
@@ -149,6 +289,10 @@ export class TurnProgressMonitor {
 
     if (failed) {
       const rawErrText = params.outputPreview || params.detail || "error";
+      const attribution = classifyToolFaultLayer(toolKey, rawErrText);
+      this.faultLayerCounts[attribution.layer] += 1;
+      this.lastFaultAttribution = attribution;
+
       const errNorm = normalizeSignature(rawErrText, 140);
       const toolErrSig = `${toolKey}::${errNorm}`;
       const isHardNonTargetError = NON_TARGET_HARD_ERROR_RE.test(rawErrText);
@@ -180,7 +324,11 @@ export class TurnProgressMonitor {
           kind: "repeated_error_loop",
           signature: hitSameTargetCap ? targetErrSig : toolErrSig,
           count: tripCount,
-          reason: `检测到重复报错死循环：工具「${toolKey}」连续 ${tripCount} 次出现相同失败（${sampleErr}），已自动熔断止损（已完成 ${this.effectiveToolsCount} 次有效操作），请调整调用方式或跳过该步后继续。`,
+          faultLayer: attribution.layer,
+          faultLabel: attribution.label,
+          suggestion: attribution.suggestion,
+          requiresAndonHalt: attribution.requiresAndonHalt,
+          reason: `检测到重复报错死循环 [${attribution.layer} · ${attribution.label}]：工具「${toolKey}」连续 ${tripCount} 次出现相同失败（${sampleErr}），已自动安灯熔断止损（已完成 ${this.effectiveToolsCount} 次有效操作）。建议：${attribution.suggestion}`,
         };
         return this.tripped;
       }
@@ -246,7 +394,11 @@ export class TurnProgressMonitor {
               kind: "polling_spin_loop",
               signature: `spin:${toolsLabel}`,
               count: this.recentToolWindow.length,
-              reason: `检测到无进展轮询死循环：最近连续 ${this.recentToolWindow.length} 次工具调用仅在「${toolsLabel}」间反复空转且无实质写入/推进，已自动熔断止损。若需等待长耗时后台任务，请改用后台执行 + tedcub_schedule(purpose="self_check") 定时复查。`,
+              faultLayer: "harness_runtime",
+              faultLabel: FAULT_LAYER_LABELS.harness_runtime,
+              suggestion: "检测到无进展轮询空转，请改用后台 detached 执行 + tedcub_schedule(purpose=\"self_check\") 定时复查。",
+              requiresAndonHalt: true,
+              reason: `检测到无进展轮询死循环 [harness_runtime]：最近连续 ${this.recentToolWindow.length} 次工具调用仅在「${toolsLabel}」间反复空转且无实质写入/推进，已自动安灯熔断止损。若需等待长耗时后台任务，请改用后台执行 + tedcub_schedule(purpose="self_check") 定时复查。`,
             };
             return this.tripped;
           }
@@ -284,6 +436,8 @@ export class TurnProgressMonitor {
       ),
       graceExtensionsUsed: this.graceExtensionsUsed,
       msSinceLastRealProgress: Math.max(0, now - this.lastRealProgressAt),
+      faultLayerCounts: { ...this.faultLayerCounts },
+      lastFaultAttribution: this.lastFaultAttribution,
     };
   }
 }

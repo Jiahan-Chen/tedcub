@@ -290,8 +290,8 @@ namespace TedcubWindowsShell
                 }
                 if (_webView.CoreWebView2 != null)
                 {
-                    string js = "(() => { document.documentElement.dataset.tedcubSystemAppearance = '" + current +
-                        "'; window.dispatchEvent(new CustomEvent('tedcub:system-appearance', { detail: { appearance: '" + current + "' } })); })();";
+                    string js = "(() => { if (document.documentElement) { document.documentElement.dataset.tedcubSystemAppearance = '" + current +
+                        "'; } window.dispatchEvent(new CustomEvent('tedcub:system-appearance', { detail: { appearance: '" + current + "' } })); })();";
                     _webView.CoreWebView2.ExecuteScriptAsync(js);
                 }
             }));
@@ -340,7 +340,7 @@ namespace TedcubWindowsShell
                 LogShell("WebView2 env created");
                 await _webView.EnsureCoreWebView2Async(env);
                 LogShell("WebView2 core ready");
-                ConfigureWebView2();
+                await ConfigureWebView2Async();
                 ShowSplashScreen("正在启动 Tedcub 本地核心服务…", "Starting Tedcub local core server…");
                 await EnsureCoreAndNavigateAsync();
                 LogShell("EnsureCoreAndNavigateAsync done, url=" + TargetAppUrl);
@@ -357,7 +357,7 @@ namespace TedcubWindowsShell
             }
         }
 
-        private void ConfigureWebView2()
+        private async Task ConfigureWebView2Async()
         {
             CoreWebView2 core = _webView.CoreWebView2;
             core.Settings.IsStatusBarEnabled = false;
@@ -368,7 +368,44 @@ namespace TedcubWindowsShell
 
             core.NewWindowRequested += OnNewWindowRequested;
             core.WebMessageReceived += OnWebMessageReceived;
-            core.AddScriptToExecuteOnDocumentCreatedAsync(BuildBridgeInjectionScript());
+            core.NavigationCompleted += OnNavigationCompleted;
+            try
+            {
+                string scriptId = await core.AddScriptToExecuteOnDocumentCreatedAsync(BuildBridgeInjectionScript());
+                LogShell("WebView2 bridge preload registered: scriptId=" + scriptId);
+            }
+            catch (Exception ex)
+            {
+                LogShell("WebView2 bridge preload registration failed: " + ex);
+            }
+        }
+
+        private async void OnNavigationCompleted(object sender, CoreWebView2NavigationCompletedEventArgs e)
+        {
+            if (_isClosing || _webView.CoreWebView2 == null) return;
+            string currentUri = _webView.CoreWebView2.Source ?? "";
+            if (string.IsNullOrEmpty(currentUri) || currentUri.StartsWith("about:", StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+            if (!e.IsSuccess)
+            {
+                LogShell("NavigationCompleted failed: uri=" + currentUri + " status=" + e.WebErrorStatus);
+                return;
+            }
+            try
+            {
+                string probe = await _webView.CoreWebView2.ExecuteScriptAsync("typeof window.TedcubNativeShell === 'object'");
+                if (!string.Equals(probe, "true", StringComparison.OrdinalIgnoreCase))
+                {
+                    LogShell("TedcubNativeShell missing after NavigationCompleted (uri=" + currentUri + ", probe=" + probe + "); re-injecting bridge script");
+                    await _webView.CoreWebView2.ExecuteScriptAsync(BuildBridgeInjectionScript());
+                }
+            }
+            catch (Exception ex)
+            {
+                LogShell("NavigationCompleted bridge probe/re-inject failed: " + ex);
+            }
         }
 
         private string BuildBridgeInjectionScript()
@@ -376,57 +413,75 @@ namespace TedcubWindowsShell
             string appearance = _lastSystemAppearance;
             StringBuilder sb = new StringBuilder();
             sb.AppendLine("(() => {");
-            sb.AppendLine("  const pending = new Map();");
-            sb.AppendLine("  let seq = 1;");
-            sb.AppendLine("  window.__tedcubBridgeResolve = (id, ok, payload) => {");
-            sb.AppendLine("    const entry = pending.get(id);");
-            sb.AppendLine("    if (!entry) return;");
-            sb.AppendLine("    pending.delete(id);");
-            sb.AppendLine("    if (ok) entry.resolve(payload);");
-            sb.AppendLine("    else entry.reject(new Error(String(payload || 'Native shell call failed')));");
-            sb.AppendLine("  };");
-            sb.AppendLine("  const invoke = (method, args = {}) => new Promise((resolve, reject) => {");
-            sb.AppendLine("    const id = seq++;");
-            sb.AppendLine("    pending.set(id, { resolve, reject });");
-            sb.AppendLine("    window.chrome.webview.postMessage({ id, method, args });");
-            sb.AppendLine("  });");
-            sb.AppendLine("  document.documentElement.dataset.tedcubShell = 'windows';");
-            sb.AppendLine("  document.documentElement.dataset.tedcubSystemAppearance = '" + appearance + "';");
-            sb.AppendLine("  window.TedcubNativeShell = {");
-            sb.AppendLine("    getShellInfo: () => invoke('getShellInfo'),");
-            sb.AppendLine("    pickDirectory: (prompt) => invoke('pickDirectory', { prompt: prompt || '' }),");
-            sb.AppendLine("    pickLocalPaths: (prompt) => invoke('pickLocalPaths', { prompt: prompt || '' }),");
-            sb.AppendLine("    checkOsPermissions: () => invoke('checkOsPermissions'),");
-            sb.AppendLine("    requestFolderPermissions: () => invoke('requestFolderPermissions'),");
-            sb.AppendLine("    openPermissionAssistant: (pane) => invoke('openPermissionAssistant', { pane: pane || 'full_disk_access' }),");
-            sb.AppendLine("    guideFullDiskAccess: () => invoke('guideFullDiskAccess'),");
-            sb.AppendLine("    installToApplications: (relaunch) => invoke('installToApplications', { relaunch: Boolean(relaunch) }),");
-            sb.AppendLine("    openSystemPrivacy: (pane) => invoke('openSystemPrivacy', { pane }),");
-            sb.AppendLine("    revealInFileManager: (targetPath) => invoke('revealInFileManager', { targetPath }),");
-            sb.AppendLine("    revealAppBundle: () => invoke('revealAppBundle'),");
-            sb.AppendLine("    getSystemAppearance: () => invoke('getSystemAppearance'),");
-            sb.AppendLine("    setAppearance: (mode) => invoke('setAppearance', { mode: mode || 'system' }),");
-            sb.AppendLine("  };");
+            sb.AppendLine("  try {");
+            sb.AppendLine("    const applyDataset = () => {");
+            sb.AppendLine("      const root = document.documentElement;");
+            sb.AppendLine("      if (!root) return false;");
+            sb.AppendLine("      root.dataset.tedcubShell = 'windows';");
+            sb.AppendLine("      root.dataset.tedcubSystemAppearance = '" + appearance + "';");
+            sb.AppendLine("      return true;");
+            sb.AppendLine("    };");
+            sb.AppendLine("    if (!applyDataset()) {");
+            sb.AppendLine("      window.addEventListener('DOMContentLoaded', () => { applyDataset(); }, { once: true });");
+            sb.AppendLine("    }");
+            sb.AppendLine("    if (window.__tedcubNativeBridgeInstalled && window.TedcubNativeShell) return;");
+            sb.AppendLine("    const pending = new Map();");
+            sb.AppendLine("    let seq = 1;");
+            sb.AppendLine("    window.__tedcubBridgeResolve = (id, ok, payload) => {");
+            sb.AppendLine("      const entry = pending.get(id);");
+            sb.AppendLine("      if (!entry) return;");
+            sb.AppendLine("      pending.delete(id);");
+            sb.AppendLine("      if (ok) entry.resolve(payload);");
+            sb.AppendLine("      else entry.reject(new Error(String(payload || 'Native shell call failed')));");
+            sb.AppendLine("    };");
+            sb.AppendLine("    const invoke = (method, args = {}) => new Promise((resolve, reject) => {");
+            sb.AppendLine("      const id = seq++;");
+            sb.AppendLine("      pending.set(id, { resolve, reject });");
+            sb.AppendLine("      window.chrome.webview.postMessage({ id, method, args });");
+            sb.AppendLine("    });");
+            sb.AppendLine("    window.TedcubNativeShell = {");
+            sb.AppendLine("      getShellInfo: () => invoke('getShellInfo'),");
+            sb.AppendLine("      pickDirectory: (prompt) => invoke('pickDirectory', { prompt: prompt || '' }),");
+            sb.AppendLine("      pickLocalPaths: (prompt) => invoke('pickLocalPaths', { prompt: prompt || '' }),");
+            sb.AppendLine("      checkOsPermissions: () => invoke('checkOsPermissions'),");
+            sb.AppendLine("      requestFolderPermissions: () => invoke('requestFolderPermissions'),");
+            sb.AppendLine("      openPermissionAssistant: (pane) => invoke('openPermissionAssistant', { pane: pane || 'full_disk_access' }),");
+            sb.AppendLine("      guideFullDiskAccess: () => invoke('guideFullDiskAccess'),");
+            sb.AppendLine("      installToApplications: (relaunch) => invoke('installToApplications', { relaunch: Boolean(relaunch) }),");
+            sb.AppendLine("      openSystemPrivacy: (pane) => invoke('openSystemPrivacy', { pane }),");
+            sb.AppendLine("      revealInFileManager: (targetPath) => invoke('revealInFileManager', { targetPath }),");
+            sb.AppendLine("      revealAppBundle: () => invoke('revealAppBundle'),");
+            sb.AppendLine("      getSystemAppearance: () => invoke('getSystemAppearance'),");
+            sb.AppendLine("      setAppearance: (mode) => invoke('setAppearance', { mode: mode || 'system' }),");
+            sb.AppendLine("    };");
+            sb.AppendLine("    window.__tedcubNativeBridgeInstalled = true;");
             // Native file drop bridge using WebView2 postMessageWithAdditionalObjects
-            sb.AppendLine("  window.addEventListener('dragover', (ev) => {");
-            sb.AppendLine("    if (ev.dataTransfer && ev.dataTransfer.types && Array.from(ev.dataTransfer.types).includes('Files')) {");
-            sb.AppendLine("      window.dispatchEvent(new CustomEvent('tedcub:native-drag-state', { detail: { active: true } }));");
-            sb.AppendLine("    }");
-            sb.AppendLine("  }, true);");
-            sb.AppendLine("  window.addEventListener('dragleave', (ev) => {");
-            sb.AppendLine("    if (ev.clientX <= 0 || ev.clientY <= 0 || ev.clientX >= window.innerWidth || ev.clientY >= window.innerHeight) {");
+            sb.AppendLine("    window.addEventListener('dragover', (ev) => {");
+            sb.AppendLine("      if (ev.dataTransfer && ev.dataTransfer.types && Array.from(ev.dataTransfer.types).includes('Files')) {");
+            sb.AppendLine("        window.dispatchEvent(new CustomEvent('tedcub:native-drag-state', { detail: { active: true } }));");
+            sb.AppendLine("      }");
+            sb.AppendLine("    }, true);");
+            sb.AppendLine("    window.addEventListener('dragleave', (ev) => {");
+            sb.AppendLine("      if (ev.clientX <= 0 || ev.clientY <= 0 || ev.clientX >= window.innerWidth || ev.clientY >= window.innerHeight) {");
+            sb.AppendLine("        window.dispatchEvent(new CustomEvent('tedcub:native-drag-state', { detail: { active: false } }));");
+            sb.AppendLine("      }");
+            sb.AppendLine("    }, true);");
+            sb.AppendLine("    window.addEventListener('drop', (ev) => {");
             sb.AppendLine("      window.dispatchEvent(new CustomEvent('tedcub:native-drag-state', { detail: { active: false } }));");
-            sb.AppendLine("    }");
-            sb.AppendLine("  }, true);");
-            sb.AppendLine("  window.addEventListener('drop', (ev) => {");
-            sb.AppendLine("    window.dispatchEvent(new CustomEvent('tedcub:native-drag-state', { detail: { active: false } }));");
-            sb.AppendLine("    const files = ev.dataTransfer && ev.dataTransfer.files ? Array.from(ev.dataTransfer.files) : [];");
-            sb.AppendLine("    if (files.length > 0 && window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessageWithAdditionalObjects === 'function') {");
-            sb.AppendLine("      ev.preventDefault();");
-            sb.AppendLine("      ev.stopImmediatePropagation();");
-            sb.AppendLine("      window.chrome.webview.postMessageWithAdditionalObjects({ type: 'native-file-drop' }, files);");
-            sb.AppendLine("    }");
-            sb.AppendLine("  }, true);");
+            sb.AppendLine("      const files = ev.dataTransfer && ev.dataTransfer.files ? Array.from(ev.dataTransfer.files) : [];");
+            sb.AppendLine("      if (files.length > 0 && window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessageWithAdditionalObjects === 'function') {");
+            sb.AppendLine("        ev.preventDefault();");
+            sb.AppendLine("        ev.stopImmediatePropagation();");
+            sb.AppendLine("        window.chrome.webview.postMessageWithAdditionalObjects({ type: 'native-file-drop' }, files);");
+            sb.AppendLine("      }");
+            sb.AppendLine("    }, true);");
+            sb.AppendLine("  } catch (err) {");
+            sb.AppendLine("    try {");
+            sb.AppendLine("      if (window.chrome && window.chrome.webview) {");
+            sb.AppendLine("        window.chrome.webview.postMessage({ type: 'bridge-error', message: String(err && err.stack ? err.stack : err) });");
+            sb.AppendLine("      }");
+            sb.AppendLine("    } catch (_) {}");
+            sb.AppendLine("  }");
             sb.AppendLine("})();");
             return sb.ToString();
         }
@@ -776,10 +831,21 @@ namespace TedcubWindowsShell
 
             // Handle native file drop with WebView2 AdditionalObjects
             object typeObj;
-            if (msg.TryGetValue("type", out typeObj) && string.Equals(Convert.ToString(typeObj), "native-file-drop", StringComparison.Ordinal))
+            if (msg.TryGetValue("type", out typeObj))
             {
-                HandleNativeFileDrop(e.AdditionalObjects);
-                return;
+                string msgType = Convert.ToString(typeObj);
+                if (string.Equals(msgType, "native-file-drop", StringComparison.Ordinal))
+                {
+                    HandleNativeFileDrop(e.AdditionalObjects);
+                    return;
+                }
+                if (string.Equals(msgType, "bridge-error", StringComparison.Ordinal))
+                {
+                    object errMsgObj;
+                    string errMsg = msg.TryGetValue("message", out errMsgObj) ? Convert.ToString(errMsgObj) : "unknown";
+                    LogShell("WebView2 bridge script error: " + errMsg);
+                    return;
+                }
             }
 
             if (!msg.ContainsKey("id") || !msg.ContainsKey("method")) return;
@@ -936,6 +1002,7 @@ namespace TedcubWindowsShell
             }
             catch (Exception ex)
             {
+                LogShell("Bridge invoke failed [" + method + "]: " + ex);
                 ResolveBridge(id, false, ex.Message);
             }
         }

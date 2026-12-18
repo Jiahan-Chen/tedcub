@@ -112,6 +112,10 @@ export interface AuthorizationResult {
   requestId?: string;
   /** True when denied specifically by a SOP trails `[x]` guardrail (eligible for single-item skip & auto-continue). */
   sopGuardBlocked?: boolean;
+  /** True when deferred by host compute traffic-light gate (eligible for auto-continue / timer wakeup). */
+  resourceDeferred?: boolean;
+  /** Host compute slot kind associated with `resourceDeferred`. */
+  resourceKind?: "heavy" | "scan";
 }
 
 export interface AuthAuditEntry {

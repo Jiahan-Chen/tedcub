@@ -19,6 +19,7 @@
     <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-macOS.dmg">Download macOS (.dmg)</a> ·
     <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-Windows-x64.zip">Download Windows (.zip)</a> ·
     <a href="https://github.com/hooosberg/SOP.md">SOP.md Protocol Core</a> ·
+    <a href="https://github.com/hooosberg/tedcub-robot">Tedcub Robot (Embodied)</a> ·
     <a href="./THIRD_PARTY_NOTICES.md">Open-Source Notices</a>
   </p>
 </div>
@@ -50,8 +51,11 @@
 | **SOP.md Native Core & Clean Reading** | Natively embeds **[SOP.md](https://github.com/hooosberg/SOP.md)** (`sop-md`), full-width symmetric prose, inline local image & narrow-pane video previews, built-in zero-PII `app-screenshot-studio` skill, and local SQLite history with Trash recovery. |
 
 <details>
-<summary><strong>Recent Milestone Highlights (v0.1.1 – v0.1.33)</strong></summary>
+<summary><strong>Recent Milestone Highlights (v0.1.1 – v0.1.36)</strong></summary>
 
+- **v0.1.36 — `SOP.md v0.3.14` & `AgentLimb v0.9.6` Parity, 6-Layer Anti-Poisoning Memory Governance, Sensory Membrane Token Dehydration & 4-Layer Andon Breaker**: Backported four production reliability pillars from embodied robotics (`hooosberg/tedcub-robot`) across the ecosystem (`FEAT-20261218-01`): bundled `SOP.md v0.3.14` (`81b76e9`) and enforced its 6-layer anti-poisoning writeback gate in `SopHub.appendTrail` / `backpropFieldNote` (`hub.ts`) blocking empty/transient/ungrounded/out-of-scope/duplicate/oversized entries; added a vision & tool sensory membrane (`sensory-membrane.ts` + `pi-runtime.ts`) retaining only the latest 2 historical screenshots (-82% image payload) while dehydrating bulky raw browser/a11y/desktop JSON payloads (-89% text bloat); upgraded `TurnProgressMonitor` (`turn-progress-monitor.ts`) with 4-layer structured fault classification (directly recognizing `AgentLimb v0.9.6`'s `[agent_protocol]` / `[browser_permission]` / `[bridge_runtime]` / `[target_page]` tags and `UNCHANGED_STATE` delta warnings) plus a 5-consecutive-same-fault Andon circuit breaker; added permanent regression gate `npm run test:embodied-backport`; and cross-linked all 4 Tedcub open-source repos (`SOP.md`, `tedcub`, `AgentLimb`, `tedcub-robot`).
+- **v0.1.35 — 3-Tier Structured Turn Auto-Recovery, Mid-Task Silent Drop Fix & Same-Room Heavy Build Grace Window**: Eliminated the ACP mid-task silent-drop blind spot (`agy-acp-client.ts`, `gemini-cli.ts`, `harness-auth/types.ts`) by tracking `textCharsSinceLastDenial`, `textCharsSinceLastToolError`, and first-class `resourceDeferred` signals so partial progress updates spoken earlier in a turn can never mask a trailing permission/compute denial or tool failure as `ok: true`; added `sameRoomWaitTimeoutMs` (default `90s`) in `resource-gate.ts` so back-to-back heavy builds inside the same room queue cleanly instead of self-aborting at `20s`, and separated compute-queue deferral from permanent SOP `[x]` blocks with immediate in-turn retry; introduced a dedicated server-side 3-tier recovery module (`turn-recovery.ts` + `sop-kernel` + `scheduler-runner.ts`) that skips premature segment rollover and schedules up to **3** bounded backoff `self_check` retries (with instant `waitForResource` wakeup on compute deferral, strict exemptions for manual stop / interactive prompts / permanent auth errors / loop-guard stops / existing self-checks, auto-cancellation on user takeover, and a mandatory deterministic final wrap-up report on attempt `3/3`); and added permanent regression gate `npm run test:recovery` (`BUG-20261217-02`).
+- **v0.1.34 — Windows/macOS Native Bridge Race Fix, Settings Form Focus-Refresh Guard & Graceful Long-Task Abort Wrap-up**: Fixed GitHub Issue #2 across both desktop shells and Web UI: awaited `AddScriptToExecuteOnDocumentCreatedAsync` in `shells/windows/Program.cs` before first navigation, added `NavigationCompleted` fallback re-injection and `shell.log` error reporting, and hardened both Windows and macOS `document_start` bridge scripts to mount `window.TedcubNativeShell` first while guarding `document.documentElement` with `DOMContentLoaded` fallback; extracted `shouldSeedLlmSettingsForm` in `LlmSettingsDialog.tsx` so background `/api/health` refreshes on `tedcub:window-focus` (e.g. closing a folder picker or switching windows to copy an API key) never overwrite in-progress settings edits; and added 0-tool `terminal_failure_wrapup` + deterministic fallback progress reports (`turn-watermark.ts` / `engine.ts`) with accurate cross-segment cumulative tool counts when long tasks hit timeout or loop-guard cutoffs (`BUG-20261216-02`, `BUG-20261217-01`).
 - **v0.1.33 — `SOP.md v0.3.13` Parity, Memory Hygiene Hardening, Federated `extra_runs_dirs` & Long-Tool Diagnostics Split**: Bundled upstream `SOP.md v0.3.13` (`89965a9`) so expired `[~]` cooldown trails fade cleanly without leaking into active routing summaries; hardened `HotContextStore` and tool-path extraction (`hot-context.ts`, `agy-acp-client.ts`) to reject trailing escape/shell/regex fragments, pseudo-paths (`/dev/*`, `/api/*`, bare home/root mounts), and multi-project container folders before normalization while auto-purging legacy dirty entries on load; added declarative `extra_runs_dirs` scanning and terminal-state filtering in `SopHub.listActiveRuns()` (`hub.ts`); split normal long-running tool turns (>30s build/render commands) from true model/kernel stalls in `diagnostics.ts` (marked `ok` with long-tool detail instead of false `slow` alerts); and added permanent regression gate `npm run test:memory-hygiene` (`BUG-20261216-01`).
 - **v0.1.32 — Per-Model Token Calibration Overrides, Generalized EOQ Alignment, Cross-Segment Static Prefix Hoisting & One-Click Calibrator**: Added per-model `modelTokenOverrides` (`provider::model`) binding in `sop-kernel` so switching models always recalls each model's latest calibrated or pinned soft limit while unbound models stay on maintained built-in optimal baselines (Antigravity, Claude Code, Codex); added `computeGeneralizedEoqPrediction` (with >200K cliff, mid/local window, and U-curve valley guardrails) and zero-waste read-only local trace telemetry (`summarizeModelTraceTelemetry`); hoisted cross-segment static prompt blocks (`identity + sharedGroup + SOP hub + fixed rules`) strictly ahead of segment-level anchors (`activeSegmentId + hotContext + carryoverBaton`) in `rollover.ts` to cut cross-segment cold-start rewrites; added `POST /api/token-optimization/open-calibrator` reusing a singleton non-contacts calibration assistant; and streamlined the bottom of **Token Optimization** (`TokenOptimizationStage.tsx`) into a clean status + black-box note + one-click **Calibrate Now** flow (`FEAT-20261215-06`).
 
@@ -318,18 +322,25 @@ npm run package:windows:zip
 ## Related Ecosystem, Contributors & License
 
 - **Joint Technical Report (v3.1)**: [*Procedural Long-Term Memory Meets Bounded Context Economics: Co-Designing `SOP.md` and `Tedcub`*](./paper/SOP_Tedcub_Technical_Report_EN.md) ([Web Edition](https://hooosberg.com/sop/report/?utm_source=tedcub&utm_medium=readme) · [Zenodo DOI: `10.5281/zenodo.25184179`](https://doi.org/10.5281/zenodo.25184179) · [中文版](./paper/SOP_Tedcub_Technical_Report_CN.md) · [Reproducible Benchmarks (`paper/`)](./paper))
-- **Core Protocol & Browser Hands**: [**SOP.md**](https://github.com/hooosberg/SOP.md) (workflow contract, `trails.log` pitfall routing & `run.yaml` checkpoints) · [**AgentLimb**](https://agentlimb.com/?utm_source=tedcub&utm_medium=readme) (MIT Chrome MCP bridge) · [**Tedcub Site**](https://tedcub.hooosberg.com/?utm_source=tedcub&utm_medium=readme)
-- **Companion Indie Tools by Hooosberg**:
+- **Core Protocol, Embodied Sibling & Browser Hands**: [**SOP.md**](https://github.com/hooosberg/SOP.md) (workflow contract, `trails.log` pitfall routing, 6-layer anti-poisoning governance & `run.yaml` checkpoints) · [**Tedcub Robot**](https://github.com/hooosberg/tedcub-robot) (real-physics MuJoCo embodied workbench & 3-track benchmark · [Overview](https://hooosberg.com/en/apps/tedcub-robot/?utm_source=tedcub&utm_medium=readme)) · [**AgentLimb**](https://agentlimb.com/?utm_source=tedcub&utm_medium=readme) ([GitHub](https://github.com/hooosberg/AgentLimb), MIT Chrome MCP bridge) · [**Tedcub Site**](https://tedcub.hooosberg.com/?utm_source=tedcub&utm_medium=readme)
+- **Companion Projects by Hooosberg**:
   <table>
     <tr>
-      <td width="50%" align="center" valign="top">
+      <td width="34%" align="center" valign="top">
+        <a href="https://github.com/hooosberg/tedcub-robot">
+          <img src="https://raw.githubusercontent.com/hooosberg/tedcub-robot/main/docs/assets/tedcub-robot-icon.png" alt="Tedcub Robot" width="60" height="60" />
+        </a><br />
+        <strong><a href="https://github.com/hooosberg/tedcub-robot">Tedcub Robot</a></strong> · <a href="https://hooosberg.com/en/apps/tedcub-robot/?utm_source=tedcub&utm_medium=readme">Overview</a><br />
+        <sub>Real-physics MuJoCo embodied workbench powered by <code>SOP.md</code> (Apache-2.0).</sub>
+      </td>
+      <td width="33%" align="center" valign="top">
         <a href="https://needlevox.hooosberg.com/?utm_source=tedcub&utm_medium=readme">
           <img src="https://needlevox.hooosberg.com/product-icons/needlevox.png" alt="NeedleVox" width="60" height="60" />
         </a><br />
         <strong><a href="https://needlevox.hooosberg.com/?utm_source=tedcub&utm_medium=readme">NeedleVox</a></strong> · <a href="https://github.com/hooosberg/NeedleVox-App">GitHub</a><br />
         <sub>~4 MB ultra-light offline Mac voice input for Vibe Coding.</sub>
       </td>
-      <td width="50%" align="center" valign="top">
+      <td width="33%" align="center" valign="top">
         <a href="https://leantake.hooosberg.com/?utm_source=tedcub&utm_medium=readme">
           <img src="https://leantake.hooosberg.com/product-icons/leantake.png" alt="LeanTake" width="60" height="60" />
         </a><br />

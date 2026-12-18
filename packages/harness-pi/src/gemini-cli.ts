@@ -131,9 +131,15 @@ export interface AgyCliRunResult {
   /** True when ACP aborted the sub-turn solely due to a SOP `[x]` guardrail rejection (safe to auto-continue). */
   sopGuardBlocked?: boolean;
   sopGuardReason?: string;
+  /** True when ACP aborted the sub-turn due to host compute traffic-light deferral (safe to auto-continue / schedule wakeup). */
+  resourceDeferred?: boolean;
+  resourceDeferredKind?: "heavy" | "scan";
+  resourceDeferredReason?: string;
   /** True when ACP aborted the sub-turn due to a deterministic policy firewall denial (e.g. .env rule). */
   policyGuardBlocked?: boolean;
   policyGuardReason?: string;
+  /** True when ACP terminated mid-task with zero closing text after a denial or terminal tool error. */
+  abortedMidTask?: boolean;
   text: string;
   sessionId: string;
   resumed: boolean;

@@ -849,11 +849,44 @@ export function handleTedcubMcpRequest(
           const hubConnected = kernel.getHubSnapshot().connected;
           const targetHub =
             typeof args.targetHub === "boolean" ? args.targetHub : hubConnected;
-          const entry = kernel.appendTrail(sign, target, note, {
+          const rawEv =
+            args.evidence && typeof args.evidence === "object"
+              ? (args.evidence as Record<string, unknown>)
+              : undefined;
+          const appendRes = kernel.appendTrailSafe(sign, target, note, {
             until: typeof args.until === "string" && args.until.trim() ? args.until.trim() : undefined,
             req: Array.isArray(args.req) ? args.req.map(String).filter(Boolean) : undefined,
             targetHub,
+            roomId: context?.defaultRoomId,
+            evidence: rawEv
+              ? {
+                  lastToolName: typeof rawEv.lastToolName === "string" ? rawEv.lastToolName : undefined,
+                  lastToolOk: typeof rawEv.lastToolOk === "boolean" ? rawEv.lastToolOk : undefined,
+                  lastVerifyPassed:
+                    typeof rawEv.lastVerifyPassed === "boolean" ? rawEv.lastVerifyPassed : undefined,
+                  andonActive: typeof rawEv.andonActive === "boolean" ? rawEv.andonActive : undefined,
+                  requireVerifiedForPositive:
+                    typeof rawEv.requireVerifiedForPositive === "boolean"
+                      ? rawEv.requireVerifiedForPositive
+                      : undefined,
+                }
+              : undefined,
+            force: args.force === true,
+            allowLocalPaths: args.allowLocalPaths === true,
           });
+          if (!appendRes.ok || !appendRes.entry) {
+            return jsonRpcResult(
+              req.id,
+              logAndReturnToolErr(
+                kernel,
+                toolName,
+                args,
+                `[${appendRes.ruleId || "governance_blocked"}] ${appendRes.error || "append_trail blocked by anti-poisoning governance"}`,
+                context?.defaultRoomId,
+              ),
+            );
+          }
+          const entry = appendRes.entry;
           return jsonRpcResult(
             req.id,
             toolOk(
@@ -880,11 +913,19 @@ export function handleTedcubMcpRequest(
               ),
             );
           }
-          const res = kernel.backpropFieldNote(unitRef, title, note);
+          const res = kernel.backpropFieldNote(unitRef, title, note, {
+            allowLocalPaths: args.allowLocalPaths === true,
+          });
           if (!res.ok) {
             return jsonRpcResult(
               req.id,
-              logAndReturnToolErr(kernel, toolName, args, res.error || "backprop failed", context?.defaultRoomId),
+              logAndReturnToolErr(
+                kernel,
+                toolName,
+                args,
+                res.ruleId ? `[${res.ruleId}] ${res.error || "backprop blocked"}` : res.error || "backprop failed",
+                context?.defaultRoomId,
+              ),
             );
           }
           return jsonRpcResult(

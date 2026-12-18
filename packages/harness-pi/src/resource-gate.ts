@@ -77,6 +77,8 @@ export interface ResourceAcquireOptions {
 export interface ResourceAcquireResult {
   granted: boolean;
   aborted?: boolean;
+  deferredByResource?: boolean;
+  resourceKind?: "heavy" | "scan";
   waitedMs: number;
   leaseId?: string;
   reason?: string;
@@ -96,6 +98,8 @@ export interface HostProbeOverride {
 export interface ResourceGateOptions {
   jobsFilePath?: string;
   defaultWaitTimeoutMs?: number;
+  /** Extended wait budget when the blocking holder belongs to the same room (prevents self-collision aborts). */
+  sameRoomWaitTimeoutMs?: number;
   defaultPollIntervalMs?: number;
   probeHost?: () => HostResourceProfile;
 }
@@ -316,12 +320,19 @@ export class ResourceTrafficLightGate {
   private readonly listeners = new Set<(snap: TrafficLightSnapshot) => void>();
   private readonly jobsFilePathOverride?: string;
   private readonly defaultWaitTimeoutMs: number;
+  private readonly sameRoomWaitTimeoutMs: number;
   private readonly defaultPollIntervalMs: number;
   private readonly probeHost: () => HostResourceProfile;
 
   constructor(opts: ResourceGateOptions = {}) {
     this.jobsFilePathOverride = opts.jobsFilePath;
     this.defaultWaitTimeoutMs = Math.max(200, opts.defaultWaitTimeoutMs ?? 20_000);
+    this.sameRoomWaitTimeoutMs =
+      opts.sameRoomWaitTimeoutMs !== undefined
+        ? Math.max(100, opts.sameRoomWaitTimeoutMs)
+        : opts.defaultWaitTimeoutMs !== undefined
+          ? this.defaultWaitTimeoutMs
+          : 90_000;
     this.defaultPollIntervalMs = Math.max(50, opts.defaultPollIntervalMs ?? 1_000);
     this.probeHost = opts.probeHost ?? (() => probeHostResourceProfile());
   }
@@ -568,10 +579,22 @@ export class ResourceTrafficLightGate {
     });
   }
 
+  private isSameRoomOnlyBlocker(
+    kind: "heavy" | "scan",
+    roomId: string,
+    snap: TrafficLightSnapshot,
+  ): boolean {
+    if (!roomId || this.isMemCritical(snap.host)) return false;
+    const sameKindHolders = snap.holders.filter((h) => h.kind === kind);
+    if (sameKindHolders.length === 0) return false;
+    return sameKindHolders.every((h) => h.roomId === roomId);
+  }
+
   /**
    * Acquires a compute slot under the host traffic light.
    * - `light`: returns immediately (0 overhead).
-   * - `heavy` / `scan`: acquires when slot is free & light != red; otherwise soft-queues up to `waitTimeoutMs`.
+   * - `heavy` / `scan`: acquires when slot is free & light != red; otherwise soft-queues up to `waitTimeoutMs`
+   *   (or `sameRoomWaitTimeoutMs` when waiting on the same room's own parallel build/render).
    */
   async acquire(opts: ResourceAcquireOptions): Promise<ResourceAcquireResult> {
     if (opts.kind === "light") {
@@ -587,7 +610,6 @@ export class ResourceTrafficLightGate {
     const startAt = Date.now();
     const waitTimeoutMs = Math.max(100, opts.waitTimeoutMs ?? this.defaultWaitTimeoutMs);
     const pollIntervalMs = Math.max(50, opts.pollIntervalMs ?? this.defaultPollIntervalMs);
-    const deadline = startAt + waitTimeoutMs;
     let notifiedQueue = false;
 
     while (true) {
@@ -619,7 +641,11 @@ export class ResourceTrafficLightGate {
         };
       }
 
-      const remaining = deadline - Date.now();
+      const effectiveTimeoutMs =
+        opts.waitTimeoutMs === undefined && this.isSameRoomOnlyBlocker(kind, opts.roomId, snap)
+          ? Math.max(waitTimeoutMs, this.sameRoomWaitTimeoutMs)
+          : waitTimeoutMs;
+      const remaining = startAt + effectiveTimeoutMs - Date.now();
       if (remaining <= 0) {
         const holdersText = snap.holders
           .slice(0, 3)
@@ -628,6 +654,8 @@ export class ResourceTrafficLightGate {
         return {
           granted: false,
           aborted: false,
+          deferredByResource: true,
+          resourceKind: kind,
           waitedMs: Date.now() - startAt,
           snapshot: snap,
           reason:

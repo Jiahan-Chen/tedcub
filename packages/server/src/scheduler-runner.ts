@@ -168,6 +168,19 @@ export function buildScheduledExecuteTriggerText(
   const earlyLine = earlyWakeReason ? `\n⚡ 提前唤醒原因：${earlyWakeReason}` : "";
   const probe = probeSelfCheckTarget(meta, nowMs);
   const probeLine = probe ? `\n${probe.summaryLine}` : "";
+
+  if (meta?.recoveryKind) {
+    const originLine = meta.originObjective ? `\n原定任务目标：${meta.originObjective}` : "";
+    const reasonLine = meta.lastFailureReason ? `\n上轮中断原因：${meta.lastFailureReason}` : "";
+    const isFinalHop = attempt >= maxAttempts;
+    const recoveryGuidance = isFinalHop
+      ? `【最终收尾要求 · 第 ${attempt}/${maxAttempts} 次】这是本次异常自动重试的最后一次机会：\n1. 先快速核查当前磁盘/进程/工具真实进度（切勿重复已完成步骤），若现在能直接完成请立刻收尾交付；\n2. 若问题仍无法解决，请停止继续重试（不要再创建新的异常重试定时任务），主动向用户输出清晰的最终收尾汇报：已完成部分、具体卡点与原因、以及建议用户下一步怎么处理。`
+      : meta.waitForResource
+        ? `【异常自动接力 · 第 ${attempt}/${maxAttempts} 次】请先核查上轮已有进度与宿主机算力槽状态：如槽位已空闲请立即完成剩余步骤并正式收尾（长任务用 \`$TEDCUB_DETACH_SCRIPT\` 脱离启动并改用带 \`pid\`/\`logPath\` 的 \`self_check\` 跟踪）；若仍被占用请先做轻量收尾或继续排队。`
+        : `【异常自动接力 · 第 ${attempt}/${maxAttempts} 次】请先核查当前磁盘/进程/上下文真实进度（切勿重复已经成功的步骤）：\n1. 优先直接解决卡点或换稳妥方案完成剩余任务并向用户正式收尾；\n2. 若需要等待长耗时后台命令，请用 \`node "$TEDCUB_DETACH_SCRIPT"\` 脱离运行并调用 \`tedcub_schedule(purpose="self_check")\` 规范盯盘；\n3. 若当前仍有临时故障无法一次解完，简洁说明当前卡点即可，系统仍保留后续自动复查机会。`;
+    return `[异常自动复查接力 #${attempt}/${maxAttempts} · ${task.title}]\n${task.prompt}${originLine}${reasonLine}${anchorLine}${earlyLine}${probeLine}\n${recoveryGuidance}`;
+  }
+
   const guidance = meta?.waitForResource
     ? attempt < maxAttempts
       ? `如槽位已空闲，请立即启动原定重任务（长任务用 \`$TEDCUB_DETACH_SCRIPT\` 脱离启动并改用带 \`pid\`/\`logPath\` 的 \`self_check\` 跟踪）；若仍被其他任务占用，请调用 \`tedcub_schedule(purpose="self_check", waitForResource="${meta.waitForResource}", attempt=${nextAttempt}, maxAttempts=${maxAttempts}, delaySeconds=120)\` 继续排队后结束本轮。`
@@ -662,7 +675,9 @@ export class SchedulerRunner {
         {
           personaId: task.personaId,
           signal: run.abortController.signal,
+          isScheduledTurn: true,
           ...(Object.keys(routeMeta).length ? { userMessageMeta: routeMeta } : {}),
+          ...(task.selfCheckMeta?.recoveryKind ? { recoveryMeta: task.selfCheckMeta } : {}),
         },
       );
       if (!isStillValid()) return;

@@ -528,7 +528,9 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let val = occluded ? "true" : "false"
         let js = """
         (() => {
-          document.documentElement.dataset.tedcubOccluded = '\(val)';
+          if (document.documentElement) {
+            document.documentElement.dataset.tedcubOccluded = '\(val)';
+          }
           window.dispatchEvent(new CustomEvent('tedcub:window-occlusion', { detail: { occluded: \(val) } }));
         })();
         """
@@ -563,7 +565,9 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         lastReportedSystemAppearance = appearance
         let js = """
         (() => {
-          document.documentElement.dataset.tedcubSystemAppearance = '\(appearance)';
+          if (document.documentElement) {
+            document.documentElement.dataset.tedcubSystemAppearance = '\(appearance)';
+          }
           window.dispatchEvent(new CustomEvent('tedcub:system-appearance', { detail: { appearance: '\(appearance)' } }));
         })();
         """
@@ -795,6 +799,18 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
         let bridgeScript = """
         (() => {
+          const applyDataset = () => {
+            const root = document.documentElement;
+            if (!root) return false;
+            root.dataset.tedcubShell = 'macos';
+            root.dataset.tedcubVibrancy = 'macos';
+            root.dataset.tedcubSystemAppearance = '\(initialSystemAppearance)';
+            return true;
+          };
+          if (!applyDataset()) {
+            window.addEventListener('DOMContentLoaded', () => { applyDataset(); }, { once: true });
+          }
+          if (window.__tedcubNativeBridgeInstalled && window.TedcubNativeShell) return;
           const pending = new Map();
           let seq = 1;
           window.__tedcubBridgeResolve = (id, ok, payload) => {
@@ -809,9 +825,6 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             pending.set(id, { resolve, reject });
             window.webkit.messageHandlers.tedcubBridge.postMessage({ id, method, args });
           });
-          document.documentElement.dataset.tedcubShell = 'macos';
-          document.documentElement.dataset.tedcubVibrancy = 'macos';
-          document.documentElement.dataset.tedcubSystemAppearance = '\(initialSystemAppearance)';
           window.TedcubNativeShell = {
             getShellInfo: () => invoke('getShellInfo'),
             pickDirectory: (prompt) => invoke('pickDirectory', { prompt: prompt || '' }),
@@ -834,6 +847,7 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             reloadApp: () => invoke('reloadApp'),
             playNotificationSound: (payload) => invoke('playNotificationSound', payload || {}),
           };
+          window.__tedcubNativeBridgeInstalled = true;
         })();
         """
         contentController.addUserScript(

@@ -19,6 +19,7 @@
     <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-macOS.dmg">下载 macOS (.dmg)</a> ·
     <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-Windows-x64.zip">下载 Windows (.zip)</a> ·
     <a href="https://github.com/hooosberg/SOP.md">SOP.md 底层协议仓</a> ·
+    <a href="https://github.com/hooosberg/tedcub-robot">Tedcub Robot 具身机器人仓</a> ·
     <a href="./THIRD_PARTY_NOTICES.md">第三方开源鸣谢</a>
   </p>
 </div>
@@ -51,8 +52,11 @@
 | **SOP.md 原生内核 & 沉浸阅读体验** | 原生内嵌 **[SOP.md](https://github.com/hooosberg/SOP.md)**（`sop-md`），搭配全宽对称正文、Markdown 内嵌图片与窄栏高清视频预览、内置零隐私 `app-screenshot-studio` 截屏技能及本机 SQLite 存档与回收站恢复。 |
 
 <details>
-<summary><strong>近期重要版本演进（v0.1.1 – v0.1.33）</strong></summary>
+<summary><strong>近期重要版本演进（v0.1.1 – v0.1.36）</strong></summary>
 
+- **v0.1.36 — 对齐 `SOP.md v0.3.14` 与 `AgentLimb v0.9.6`、6 层抗记忆投毒写回门禁、视觉与感官膜双维脱水及 4 层安灯熔断**：将具身机器人项目（`hooosberg/tedcub-robot`）实盘验证的四大可靠性支柱系统化反哺至 Tedcub 生态（`FEAT-20261218-01`）：同步内嵌 `SOP.md v0.3.14`（`81b76e9`）并在 `SopHub.appendTrail` / `backpropFieldNote`（`hub.ts`）落地 6 层抗记忆投毒门禁（拦截空值、瞬态网络/限流误写永久 `[x]`、无证据来源、越界目标、同日重复与超长注入）；新增视觉与工具感官膜（`sensory-membrane.ts` + `pi-runtime.ts`），历史截图只保留最新 2 帧（图像载荷直降 -82%）、超长网页/无障碍树/桌面 JSON 脱水摘要（文本体积直降 -89%）；升级 `TurnProgressMonitor`（`turn-progress-monitor.ts`）支持 4 层结构化错因直认（无缝对接 `AgentLimb v0.9.6` 的 `[agent_protocol]` / `[browser_permission]` / `[bridge_runtime]` / `[target_page]` 标签与 `UNCHANGED_STATE` 防无效点击增量告警）及同错因连续 5 次自动安灯拉闸；固化永久回归门禁 `npm run test:embodied-backport` 并补齐四开源仓（`SOP.md` / `tedcub` / `AgentLimb` / `tedcub-robot`）互链索引。
+- **v0.1.35 — 三层结构化回合自愈、半截播报断尾盲区封堵、同房重编译串行宽限与有上限 3 次定时复查兜底**：在 `agy-acp-client.ts` / `gemini-cli.ts` / `harness-auth/types.ts` 新增 `textCharsSinceLastDenial`、`textCharsSinceLastToolError` 与一等 `resourceDeferred` 信号，彻底根治前半轮进度播报掩盖尾部算力/权限拦截或工具报错导致任务被误判 `ok: true` 原地烂尾的问题；在 `resource-gate.ts` 新增同房串行等待宽限 `sameRoomWaitTimeoutMs`（默认 `90s`），避免同一房间并行重编译在 `20s` 处自相拦截，并将算力让路从 SOP `[x]` 永久禁令中拆出优先回合内即时续接；新增服务端独立自愈模块 `turn-recovery.ts`（联动 `sop-kernel` 与 `scheduler-runner.ts`），任意可恢复异常即时续接仍未收口时跳过误切段并自动挂起最多 **3** 次递增退避 `self_check` 接力（算力延后槽空秒级提前唤醒；手动停止/交互选择/永久鉴权错误/死循环熔断/已自设复查严格豁免；用户插话接管自动撤销过期兜底；第 `3/3` 次强制产出确定性进度与卡点收尾单），同步固化永久回归门禁 `npm run test:recovery`（`BUG-20261217-02`）。
+- **v0.1.34 — Windows/macOS 原生桥注入竞态修复、设置表单重聚焦防覆写与长任务超时自动进度收尾**：彻底修复 GitHub Issue #2 并同步加固双端壳层：`shells/windows/Program.cs` 将 `ConfigureWebView2` 改为 `async Task` 并在首次导航前 `await` 预注脚本，补齐 `NavigationCompleted` 缺失补注与 `shell.log` 报错上报；Windows 与 macOS 注入脚本均优先挂载 `window.TedcubNativeShell` 并对 `document.documentElement` 做空值与 `DOMContentLoaded` 兜底；前端 `LlmSettingsDialog.tsx` 抽离 `shouldSeedLlmSettingsForm` 守卫，弹窗编辑期间不再被 `tedcub:window-focus` 触发的 `/api/health` 刷新覆写路径/API Key；内核层新增 0-tool `terminal_failure_wrapup` 与确定性进度兜底报告并修正跨子回合累计工具步数（`BUG-20261216-02`、`BUG-20261217-01`）。
 - **v0.1.33 — 对齐 `SOP.md v0.3.13`、记忆与路径双层净化、联邦 `extra_runs_dirs` 活跃工单扫描与诊断口径拆分**：同步内嵌上游 `SOP.md v0.3.13`（`89965a9`），过期 `[~]` 冷却轨迹在运行态自然淡出不再污染活跃提示；加固 `hot-context.ts` 与 `agy-acp-client.ts` 路径/资产源头提取与加载自愈（反斜杠规范化前拦截残片、屏蔽 `/dev/*`/`/api/*`/裸用户目录与多项目容器目录、保护带 `.gitignore` 真实项目）；`SopHub.listActiveRuns()`（`hub.ts`）支持解析声明式 `extra_runs_dirs` 并自动过滤 `completed/done/abandoned/cancelled` 工单；`diagnostics.ts` 拆分正常长耗时工具回合（>30s 构建/渲染标为 `ok · 含长耗时工具`）与真实模型/内核卡顿，并固化回归门禁 `npm run test:memory-hygiene`（`BUG-20261216-01`）。
 - **v0.1.32 — 按模型绑定最优切段覆盖、广义 EOQ 预测对齐、跨段静态前缀置顶与底部极简「一键复测优化」**：在 `sop-kernel` 新增 `modelTokenOverrides`（按 `provider::model` 绑定各模型最新复测/手动档位，切模型互不干扰、未测过自动沿用 Antigravity / Claude Code / Codex 三巨头定期维护的内置最优解），内置广义 EOQ 预测公式 `computeGeneralizedEoqPrediction`（含 200K 悬崖、中小窗口与谷底稳健三道护栏）及零额外消耗的本机实盘遥测汇总 `summarizeModelTraceTelemetry`；重构 `rollover.ts` 跨段提示词为严格由静到动（将身份、SOP 中枢索引与固定纪律置顶于段 ID、热上下文与接力棒之前），段内仍 100% 字节冻结、跨段大幅压缩冷启重写税；后端新增 `POST /api/token-optimization/open-calibrator` 幂等复用单例隐藏通讯录搭档「Token 省流校准师」（`inContacts: false`），「省流与账单」底部收敛为现状 + 黑盒说明 + **「一键复测优化」** 极简闭环（`FEAT-20261215-06`）。
 
@@ -320,18 +324,25 @@ npm run package:windows:zip
 
 - **联合技术报告（v3.1）**：[《当程序性长期记忆遇上有界上下文经济学：`SOP.md` 与 `Tedcub` 的双向协同设计》](./paper/SOP_Tedcub_Technical_Report_CN.md)（[English](./paper/SOP_Tedcub_Technical_Report_EN.md) · [网页学术版](https://hooosberg.com/sop/report/?utm_source=tedcub&utm_medium=readme) · [Zenodo DOI: `10.5281/zenodo.25184179`](https://doi.org/10.5281/zenodo.25184179) · [可复现基准脚本 (`paper/`)](./paper)）
 - **工作流开发阶段**：[宿主机验证与目录权限](docs/workflow-host-execution.md)
-- **底层协议与配套执行端**：[**SOP.md**](https://github.com/hooosberg/SOP.md)（工作流契约、`trails.log` 避坑路由与断点续跑规范） · [**AgentLimb**](https://agentlimb.com/?utm_source=tedcub&utm_medium=readme)（MIT 开源浏览器 MCP 插件） · [**Tedcub 中文官网**](https://tedcub.hooosberg.com/zh?utm_source=tedcub&utm_medium=readme) · [**AI 自动化实战课（¥549 合集）**](https://hooosberg.com/courses/?utm_source=tedcub&utm_medium=readme)
-- **同作者生态桌面工具**：
+- **底层协议、具身兄弟仓与配套执行端**：[**SOP.md**](https://github.com/hooosberg/SOP.md)（工作流契约、`trails.log` 避坑路由、6 层抗投毒治理与断点续跑规范） · [**Tedcub Robot**](https://github.com/hooosberg/tedcub-robot)（真物理 MuJoCo 具身智能工作台与三赛道基准 · [产品页](https://hooosberg.com/apps/tedcub-robot/?utm_source=tedcub&utm_medium=readme)） · [**AgentLimb**](https://agentlimb.com/?utm_source=tedcub&utm_medium=readme)（[GitHub](https://github.com/hooosberg/AgentLimb)，MIT 开源浏览器 MCP 插件） · [**Tedcub 中文官网**](https://tedcub.hooosberg.com/zh?utm_source=tedcub&utm_medium=readme) · [**AI 自动化实战课（¥549 合集）**](https://hooosberg.com/courses/?utm_source=tedcub&utm_medium=readme)
+- **同作者生态项目与桌面工具**：
   <table>
     <tr>
-      <td width="50%" align="center" valign="top">
+      <td width="34%" align="center" valign="top">
+        <a href="https://github.com/hooosberg/tedcub-robot">
+          <img src="https://raw.githubusercontent.com/hooosberg/tedcub-robot/main/docs/assets/tedcub-robot-icon.png" alt="Tedcub Robot" width="60" height="60" />
+        </a><br />
+        <strong><a href="https://github.com/hooosberg/tedcub-robot">Tedcub Robot</a></strong> · <a href="https://hooosberg.com/apps/tedcub-robot/?utm_source=tedcub&utm_medium=readme">产品页</a><br />
+        <sub>基于 <code>SOP.md</code> 的真物理 MuJoCo 具身智能实验工作台（Apache-2.0）。</sub>
+      </td>
+      <td width="33%" align="center" valign="top">
         <a href="https://needlevox.hooosberg.com/zh?utm_source=tedcub&utm_medium=readme">
           <img src="https://needlevox.hooosberg.com/product-icons/needlevox.png" alt="轻声说 NeedleVox" width="60" height="60" />
         </a><br />
         <strong><a href="https://needlevox.hooosberg.com/zh?utm_source=tedcub&utm_medium=readme">轻声说 NeedleVox</a></strong> · <a href="https://github.com/hooosberg/NeedleVox-App">GitHub</a><br />
         <sub>Vibe Coding 极速离线 Mac 语音录入工具（~4 MB 本机运行）。</sub>
       </td>
-      <td width="50%" align="center" valign="top">
+      <td width="33%" align="center" valign="top">
         <a href="https://leantake.hooosberg.com/zh?utm_source=tedcub&utm_medium=readme">
           <img src="https://leantake.hooosberg.com/product-icons/leantake.png" alt="恰录 LeanTake" width="60" height="60" />
         </a><br />

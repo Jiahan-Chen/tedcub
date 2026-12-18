@@ -999,6 +999,13 @@ export async function runAgyAcpTurn(
   let lastDeniedByPolicy = false;
   let lastDeniedBySopGuard = false;
   let lastSopGuardReason = "";
+  let lastDeniedByResource = false;
+  let lastResourceDeferredKind: "heavy" | "scan" | undefined;
+  let lastResourceDeferredReason = "";
+  let textCharsSinceLastDenial = 0;
+  let textCharsSinceLastToolError = 0;
+  let sawToolErrorAfterLastText = false;
+  let lastToolErrorDetail = "";
   let permissionDenialCount = 0;
   let pendingApprovalCount = 0;
   let cancelGraceTimer: NodeJS.Timeout | null = null;
@@ -1469,9 +1476,11 @@ export async function runAgyAcpTurn(
           kind: "tool",
           title: authRes.allowed
             ? `已授权 · ${title}`
-            : authRes.sopGuardBlocked
-              ? `红线跳过 · ${title}`
-              : `已拦截 · ${title}`,
+            : authRes.resourceDeferred
+              ? `算力排队延后 · ${title}`
+              : authRes.sopGuardBlocked
+                ? `红线跳过 · ${title}`
+                : `已拦截 · ${title}`,
           detail: detail || command,
           outputPreview: authRes.reason,
           state: authRes.allowed ? "done" : "blocked",
@@ -1491,11 +1500,17 @@ export async function runAgyAcpTurn(
       }
 
       permissionDenialCount += 1;
-      lastDeniedByPolicy = authRes.decision === "deny_policy";
-      lastDeniedBySopGuard = Boolean(authRes.sopGuardBlocked);
+      textCharsSinceLastDenial = 0;
+      lastDeniedByResource = Boolean(authRes.resourceDeferred);
+      if (lastDeniedByResource) {
+        lastResourceDeferredKind = authRes.resourceKind;
+        lastResourceDeferredReason = authRes.reason;
+      }
+      lastDeniedBySopGuard = !lastDeniedByResource && Boolean(authRes.sopGuardBlocked);
       if (lastDeniedBySopGuard) {
         lastSopGuardReason = authRes.reason;
       }
+      lastDeniedByPolicy = !lastDeniedByResource && authRes.decision === "deny_policy";
       lastDeniedReason = `操作「${title}」未获授权（${authRes.reason}）`;
       return { optionId: rejectOptionId };
     });
@@ -1592,6 +1607,9 @@ export async function runAgyAcpTurn(
         if (ttftMs === null) ttftMs = Date.now() - startedAt;
         progressMonitor.recordAssistantText(chunk.length);
         fullText += chunk;
+        textCharsSinceLastDenial += chunk.length;
+        textCharsSinceLastToolError += chunk.length;
+        sawToolErrorAfterLastText = false;
         watermark.add(chunk.length);
         opts.onDelta?.(chunk);
         return;
@@ -1716,6 +1734,8 @@ export async function runAgyAcpTurn(
             // (single-tool rejection is safely handled via `onPermissionRequest` reject_once without aborting the turn).
             if (guardRes.abortTurn === true) {
               permissionDenialCount += 1;
+              textCharsSinceLastDenial = 0;
+              lastDeniedByResource = false;
               lastDeniedByPolicy = true;
               lastDeniedReason = guardReason;
               daemon.notify("session/cancel", { sessionId: conversationId });
@@ -1757,6 +1777,11 @@ export async function runAgyAcpTurn(
             (u.output && typeof u.output === "object" && u.output.isError === true);
           const rawErr = rawStatus === "failed" || rawStatus === "error" || Boolean(structuredErr);
           const isErr = rawErr && !isBenignToolProbeMiss(toolName, outputPreview);
+          if (isErr) {
+            sawToolErrorAfterLastText = true;
+            textCharsSinceLastToolError = 0;
+            lastToolErrorDetail = [title, detail || outputPreview].filter(Boolean).join(": ").slice(0, 180);
+          }
           upsertStep({
             id: stepId,
             kind: "tool",
@@ -2077,16 +2102,37 @@ export async function runAgyAcpTurn(
     }
 
     const isCancelledStop = res.stopReason === "cancelled";
-    const wasBlockedWithoutReply = !fullText.trim() && permissionDenialCount > 0;
+    // Crucial: even if earlier mid-turn progress text exists in `fullText`, zero closing text
+    // AFTER the latest permission/resource denial means ACP aborted mid-task and MUST NOT be
+    // treated as a normal completed turn (`ok: true`).
+    const noReplyAfterLastDenial = permissionDenialCount > 0 && textCharsSinceLastDenial === 0;
+    const wasBlockedWithoutReply = (!fullText.trim() || noReplyAfterLastDenial) && permissionDenialCount > 0;
+    const wasDeferredByResourceAbort =
+      lastDeniedByResource && permissionDenialCount > 0 && (wasBlockedWithoutReply || isCancelledStop);
     const wasBlockedBySopGuardAbort =
-      lastDeniedBySopGuard && permissionDenialCount > 0 && (wasBlockedWithoutReply || isCancelledStop);
-    const wasBlockedByPolicyGuardAbort =
-      lastDeniedByPolicy &&
-      !lastDeniedBySopGuard &&
+      !wasDeferredByResourceAbort &&
+      lastDeniedBySopGuard &&
       permissionDenialCount > 0 &&
       (wasBlockedWithoutReply || isCancelledStop);
-    // Policy/permission-triggered session/cancel must surface as permissionDenied error, NOT user abort!
-    const isUserCancelledStop = isCancelledStop && !wasBlockedWithoutReply && !lastDeniedByPolicy;
+    const wasBlockedByPolicyGuardAbort =
+      !wasDeferredByResourceAbort &&
+      !wasBlockedBySopGuardAbort &&
+      lastDeniedByPolicy &&
+      permissionDenialCount > 0 &&
+      (wasBlockedWithoutReply || isCancelledStop);
+    const endedSilentlyAfterToolError =
+      !isCancelledStop &&
+      !wasBlockedWithoutReply &&
+      !capturedInteractivePrompt &&
+      sawToolErrorAfterLastText &&
+      textCharsSinceLastToolError === 0;
+    // Policy/permission/resource-triggered session/cancel must surface as structured error, NOT user abort!
+    const isUserCancelledStop =
+      isCancelledStop &&
+      !wasBlockedWithoutReply &&
+      !lastDeniedByPolicy &&
+      !lastDeniedByResource &&
+      !lastDeniedBySopGuard;
     let effectiveText = fullText.trim();
     if (!effectiveText && capturedInteractivePrompt && !isCancelledStop) {
       effectiveText = formatInteractivePromptFallbackText(capturedInteractivePrompt, opts.locale);
@@ -2096,7 +2142,13 @@ export async function runAgyAcpTurn(
     const completedToolSteps = Array.from(stepsMap.values()).filter(
       (s) => s.kind === "tool" && s.state === "done",
     );
-    if (!effectiveText && !isCancelledStop && !wasBlockedWithoutReply && completedToolSteps.length > 0) {
+    if (
+      !effectiveText &&
+      !isCancelledStop &&
+      !wasBlockedWithoutReply &&
+      !endedSilentlyAfterToolError &&
+      completedToolSteps.length > 0
+    ) {
       const summaryLabels = completedToolSteps
         .slice(-3)
         .map((s) => `${s.title}${s.detail ? ` (${s.detail})` : ""}`)
@@ -2113,21 +2165,35 @@ export async function runAgyAcpTurn(
     applyFallbackTokenEstimates(effectiveText, completedToolSteps.length);
 
     const hasUsableReply = Boolean(effectiveText) || Boolean(capturedInteractivePrompt);
-    const finalSteps = finalizeSteps(!isCancelledStop && hasUsableReply);
+    const hadMidTaskDrop =
+      wasDeferredByResourceAbort ||
+      wasBlockedBySopGuardAbort ||
+      wasBlockedByPolicyGuardAbort ||
+      wasBlockedWithoutReply ||
+      endedSilentlyAfterToolError;
+    const isOk = !isCancelledStop && hasUsableReply && !hadMidTaskDrop;
+    const finalSteps = finalizeSteps(isOk);
 
     return {
       result: {
-        ok: !isCancelledStop && hasUsableReply,
+        ok: isOk,
         aborted: isUserCancelledStop || undefined,
         permissionDenied:
-          (wasBlockedWithoutReply || wasBlockedBySopGuardAbort || wasBlockedByPolicyGuardAbort) ||
+          (!wasDeferredByResourceAbort &&
+            (wasBlockedWithoutReply || wasBlockedBySopGuardAbort || wasBlockedByPolicyGuardAbort)) ||
           undefined,
+        resourceDeferred: wasDeferredByResourceAbort || undefined,
+        resourceDeferredKind: wasDeferredByResourceAbort ? lastResourceDeferredKind : undefined,
+        resourceDeferredReason: wasDeferredByResourceAbort
+          ? lastResourceDeferredReason || lastDeniedReason
+          : undefined,
         sopGuardBlocked: wasBlockedBySopGuardAbort || undefined,
         sopGuardReason: wasBlockedBySopGuardAbort
           ? lastSopGuardReason || lastDeniedReason
           : undefined,
         policyGuardBlocked: wasBlockedByPolicyGuardAbort || undefined,
         policyGuardReason: wasBlockedByPolicyGuardAbort ? lastDeniedReason : undefined,
+        abortedMidTask: (hadMidTaskDrop && !isUserCancelledStop) || undefined,
         text: effectiveText,
         sessionId: conversationId,
         resumed,
@@ -2143,13 +2209,17 @@ export async function runAgyAcpTurn(
         ...(capturedInteractivePrompt ? { interactivePrompt: capturedInteractivePrompt } : {}),
         error: isUserCancelledStop
           ? "用户已停止生成"
-          : hasUsableReply
+          : isOk
             ? undefined
-            : wasBlockedWithoutReply
-              ? lastDeniedByPolicy
-                ? `${lastDeniedReason}。该操作命中安全策略保护红线，已被直接拦截。`
-                : `${lastDeniedReason}。如需放行，可在聊天审批卡点击允许，或点击输入框旁权限胶囊调整本对话授权规则。`
-              : "ACP 未返回文本内容",
+            : wasDeferredByResourceAbort
+              ? lastResourceDeferredReason || lastDeniedReason
+              : endedSilentlyAfterToolError
+                ? `工具执行出错后回合意外中断${lastToolErrorDetail ? `（${lastToolErrorDetail}）` : ""}`
+                : wasBlockedWithoutReply
+                  ? lastDeniedByPolicy
+                    ? `${lastDeniedReason}。该操作命中安全策略保护红线，已被直接拦截。`
+                    : `${lastDeniedReason}。如需放行，可在聊天审批卡点击允许，或点击输入框旁权限胶囊调整本对话授权规则。`
+                  : "ACP 未返回文本内容",
       },
     };
   } catch (err) {
