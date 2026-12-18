@@ -298,6 +298,7 @@ engine.setModelCapabilityResolver(({ mode, model, baseUrl }) => {
   return capability ? {
     contextWindow: capability.contextWindow,
     supportsMaxEffort: capability.effortLevels.includes("max"),
+    maxOutputTokens: capability.maxOutputTokens,
   } : undefined;
 });
 engine.setOnCompletedTurn(({ mode, model }) => {
@@ -377,6 +378,8 @@ engine
     lastWorking: persistedLlm?.lastWorking ?? null,
   })
   .then(({ changed, modules }) => {
+    const persistedModules = engine.getPersistedModulesSnapshot();
+    llmCatalog.prewarmOpenAiCompatible(modules, persistedModules["openai-compatible"]);
     const cfg = engine.getLlmPublicConfig();
     const fbCfg = engine.getPersistedFallbackConfig();
     const enabledNames = modules
@@ -389,7 +392,7 @@ engine
         baseUrl: cfg.baseUrl || persistedLlm?.baseUrl,
         model: cfg.model,
         effort: cfg.effort,
-        modules: engine.getPersistedModulesSnapshot(),
+        modules: persistedModules,
         fallbackModule: fbCfg.fallbackModule,
         lastWorking: fbCfg.lastWorking,
       });

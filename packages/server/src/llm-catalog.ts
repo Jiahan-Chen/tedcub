@@ -14,6 +14,7 @@ export interface CatalogModel {
   defaultEffort?: ThinkingEffort;
   effortModelMap?: Partial<Record<ThinkingEffort, string>>;
   contextWindow?: number;
+  maxOutputTokens?: number;
   providerGroup?: string;
 }
 
@@ -62,6 +63,10 @@ export function parseModelMetadata(rows: unknown): CatalogModel[] {
       : [];
     const defaultLevel: unknown = row.default_reasoning_level ?? row.defaultReasoningEffort;
     const contextWindow: unknown = row.context_window ?? row.context_length ?? row.contextWindow;
+    const outputLimits: unknown[] = [row.max_output_tokens, row.max_completion_tokens, row.maxOutputTokens];
+    const maxOutputTokens = outputLimits.find(
+      (value): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0,
+    );
     models.set(id, {
       id,
       displayName: safeLabel(row.display_name ?? row.displayName) ?? id,
@@ -69,6 +74,7 @@ export function parseModelMetadata(rows: unknown): CatalogModel[] {
       effortLevels,
       defaultEffort: isThinkingEffort(defaultLevel) && effortLevels.includes(defaultLevel) ? defaultLevel : effortLevels[0],
       contextWindow: typeof contextWindow === "number" && Number.isSafeInteger(contextWindow) && contextWindow > 0 ? contextWindow : undefined,
+      ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
       providerGroup: safeLabel(row.owned_by) ?? (id.includes("/") ? id.split("/")[0] : undefined),
     });
   }
@@ -89,12 +95,18 @@ function presetModels(module: ProviderModulePublicState): CatalogModel[] {
 }
 
 type CatalogResult = { models: CatalogModel[]; source: "live" | "preset" };
+type CatalogProviderConfig = { baseUrl?: string; apiKey?: string };
 
 export class LlmCatalog {
   private cache = new Map<string, { baseUrl: string; expiresAt: number; value: CatalogResult; liveIds: Set<string> }>();
   private pending = new Map<string, { baseUrl: string; promise: Promise<CatalogResult> }>();
 
-  async get(module: ProviderModulePublicState, config?: { baseUrl?: string; apiKey?: string }, refresh = false) {
+  prewarmOpenAiCompatible(modules: ProviderModulePublicState[], config?: CatalogProviderConfig): void {
+    const module = modules.find((m) => m.id === "openai-compatible" && m.enabled && m.available);
+    if (module) void this.get(module, config).catch(() => {});
+  }
+
+  async get(module: ProviderModulePublicState, config?: CatalogProviderConfig, refresh = false) {
     const baseUrl = config?.baseUrl ?? module.baseUrl ?? "";
     const cached = this.cache.get(module.id);
     if (!refresh && cached?.baseUrl === baseUrl && cached.expiresAt > Date.now()) return cached.value;
