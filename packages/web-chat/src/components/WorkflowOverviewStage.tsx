@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Clock,
   ExternalLink,
+  FolderGit2,
   FolderOpen,
   Layers,
   Loader2,
@@ -25,6 +26,7 @@ import {
   api,
   type VirtualRoom,
   type WorkflowRunState,
+  type WorktreeOverviewResponse,
 } from "../api";
 import { useAppPreferences } from "../preferences";
 import { handleFramelessTopbarMouseDown } from "../shell-bridge";
@@ -69,12 +71,20 @@ import {
   type WorkflowStageLivePatch,
 } from "../plugins/workflow-board/workflow-view-helpers";
 import { WorkflowRunDetailBody } from "../plugins/workflow-board/WorkflowRunDetailBody";
+import { WorkflowDisplayTitle } from "../plugins/workflow-board/WorkflowDisplayTitle";
+import {
+  WorktreeTopologyWorkspace,
+  computeWorktreeSummaryCounts,
+} from "../plugins/workflow-board/WorktreeTopologyGraph";
+import { formatWorktreeErrorMessage } from "../plugins/workflow-board/WorktreeDiffPreview";
 
 export interface WorkflowOverviewStageProps {
   workflowRuns: WorkflowRunState[];
   liveStageByKey: Record<string, WorkflowStageLivePatch>;
   rooms: VirtualRoom[];
   onRefreshRuns: () => Promise<void>;
+  onWorktreesMutated?: (runId: string) => void;
+  worktreeRefreshSeq?: number;
   onRoomsUpdated?: (rooms: VirtualRoom[]) => void;
   onNotice?: (message: string) => void;
   onOpenProjectRoom: (projectRoomId: string) => void;
@@ -95,6 +105,8 @@ interface WorkflowOverviewCardProps {
   onToggleExpand: (runId: string) => void;
   onOpenSection: (runId: string, section: "gate" | "final_review") => void;
   onRefreshRuns: () => Promise<void>;
+  onWorktreesMutated?: (runId: string) => void;
+  worktreeRefreshSeq?: number;
   onRoomsUpdated?: (rooms: VirtualRoom[]) => void;
   onNotice?: (message: string) => void;
   onOpenProjectRoom: (projectRoomId: string) => void;
@@ -114,6 +126,8 @@ const WorkflowOverviewCard = React.memo(function WorkflowOverviewCard({
   onToggleExpand,
   onOpenSection,
   onRefreshRuns,
+  onWorktreesMutated,
+  worktreeRefreshSeq = 0,
   onRoomsUpdated,
   onNotice,
   onOpenProjectRoom,
@@ -236,92 +250,89 @@ const WorkflowOverviewCard = React.memo(function WorkflowOverviewCard({
         className="cursor-pointer px-4 py-3.5 transition-colors hover:bg-slate-50/50"
       >
         <div className="flex flex-wrap items-start justify-between gap-3">
-          {/* Left & Top Metadata + Task */}
-          <div className="min-w-0 flex-1 space-y-1.5">
-            <div className="flex flex-wrap items-center gap-1.5">
-              {showProjectBadge && (
-                projectMeta.archived ? (
+          {/* Left & Top Metadata + Semantic Title */}
+          <div className="min-w-0 flex-1">
+            <WorkflowDisplayTitle
+              run={run}
+              isZh={isZh}
+              size="card"
+              expanded={expanded}
+              onNotice={onNotice}
+              badges={
+                <>
+                  {showProjectBadge && (
+                    projectMeta.archived ? (
+                      <span
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-100 px-1.5 py-0.5 text-[10.5px] font-medium text-slate-500"
+                        title={isZh ? "项目房已归档，无法直接跳转" : "Project room archived"}
+                      >
+                        <Archive className="h-3 w-3" />
+                        <span className="max-w-[140px] truncate">{projectMeta.projectName}</span>
+                        <span className="rounded bg-slate-200/80 px-1 text-[9.5px] text-slate-600">
+                          {isZh ? "已归档" : "Archived"}
+                        </span>
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenProjectRoom(projectMeta.projectRoomId);
+                        }}
+                        title={
+                          isZh
+                            ? `进入项目母房：${projectMeta.projectName}`
+                            : `Open project room: ${projectMeta.projectName}`
+                        }
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10.5px] font-medium text-slate-700 transition hover:border-emerald-300 hover:bg-emerald-50 hover:text-emerald-800"
+                      >
+                        <FolderOpen className="h-3 w-3 text-slate-400" />
+                        <span className="max-w-[160px] truncate">{projectMeta.projectName}</span>
+                        <ExternalLink className="h-2.5 w-2.5 text-slate-400" />
+                      </button>
+                    )
+                  )}
+
                   <span
-                    className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-100 px-1.5 py-0.5 text-[10.5px] font-medium text-slate-500"
-                    title={isZh ? "项目房已归档，无法直接跳转" : "Project room archived"}
+                    className={`rounded-full border px-2 py-0.5 text-[10.5px] font-semibold ${statusBadge.className}`}
                   >
-                    <Archive className="h-3 w-3" />
-                    <span className="max-w-[140px] truncate">{projectMeta.projectName}</span>
-                    <span className="rounded bg-slate-200/80 px-1 text-[9.5px] text-slate-600">
-                      {isZh ? "已归档" : "Archived"}
-                    </span>
+                    {statusBadge.label}
                   </span>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onOpenProjectRoom(projectMeta.projectRoomId);
-                    }}
-                    title={isZh ? `进入项目母房：${projectMeta.projectName}` : `Open project room: ${projectMeta.projectName}`}
-                    className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10.5px] font-medium text-slate-700 transition hover:border-emerald-300 hover:bg-emerald-50 hover:text-emerald-800"
+
+                  <span
+                    className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold ${
+                      needsHuman
+                        ? "bg-rose-100/80 text-rose-800"
+                        : isRunningOrAuto
+                          ? "bg-sky-100/80 text-sky-800"
+                          : "bg-slate-100 text-slate-700"
+                    }`}
                   >
-                    <FolderOpen className="h-3 w-3 text-slate-400" />
-                    <span className="max-w-[160px] truncate">{projectMeta.projectName}</span>
-                    <ExternalLink className="h-2.5 w-2.5 text-slate-400" />
-                  </button>
-                )
-              )}
+                    {stageRoundLabel}
+                  </span>
 
-              <span
-                className={`rounded-full border px-2 py-0.5 text-[10.5px] font-semibold ${statusBadge.className}`}
-              >
-                {statusBadge.label}
-              </span>
+                  <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600">
+                    {run.profileName}
+                  </span>
 
-              <span
-                className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold ${
-                  needsHuman
-                    ? "bg-rose-100/80 text-rose-800"
-                    : isRunningOrAuto
-                      ? "bg-sky-100/80 text-sky-800"
-                      : "bg-slate-100 text-slate-700"
-                }`}
-              >
-                {stageRoundLabel}
-              </span>
+                  {latestReview && (
+                    <span className="inline-flex items-center gap-1 text-[10px] font-mono">
+                      <span className="rounded bg-red-50 px-1 py-0.2 text-red-700">P0:{p0Count}</span>
+                      <span className="rounded bg-amber-50 px-1 py-0.2 text-amber-800">P1:{p1Count}</span>
+                      <span className="rounded bg-slate-100 px-1 py-0.2 text-slate-600">P2:{p2Count}</span>
+                    </span>
+                  )}
 
-              {run.proposalId && (
-                <span className="rounded-md bg-indigo-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-indigo-700">
-                  {run.proposalId}
-                </span>
-              )}
-
-              <span className="font-mono text-[10.5px] text-slate-500">{run.runId}</span>
-
-              <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600">
-                {run.profileName}
-              </span>
-
-              {latestReview && (
-                <span className="inline-flex items-center gap-1 text-[10px] font-mono">
-                  <span className="rounded bg-red-50 px-1 py-0.2 text-red-700">P0:{p0Count}</span>
-                  <span className="rounded bg-amber-50 px-1 py-0.2 text-amber-800">P1:{p1Count}</span>
-                  <span className="rounded bg-slate-100 px-1 py-0.2 text-slate-600">P2:{p2Count}</span>
-                </span>
-              )}
-
-              <span
-                title={updatedIso || undefined}
-                className="inline-flex items-center gap-1 text-[10.5px] tabular-nums text-slate-400"
-              >
-                <Clock className="h-3 w-3" />
-                {updatedLabel}
-              </span>
-            </div>
-
-            <div
-              className={`text-[13px] font-medium leading-snug text-slate-900 ${
-                expanded ? "" : "line-clamp-2"
-              }`}
-            >
-              {run.task}
-            </div>
+                  <span
+                    title={updatedIso || undefined}
+                    className="inline-flex items-center gap-1 text-[10.5px] tabular-nums text-slate-400"
+                  >
+                    <Clock className="h-3 w-3" />
+                    {updatedLabel}
+                  </span>
+                </>
+              }
+            />
           </div>
 
           {/* Right Quick Actions (isolated per runId) */}
@@ -689,8 +700,10 @@ const WorkflowOverviewCard = React.memo(function WorkflowOverviewCard({
             showOverviewHeader={false}
             focusSection={focusSection}
             focusSectionSeq={focusSectionSeq}
+            worktreeRefreshSeq={worktreeRefreshSeq}
             onOpenStageSubRoom={onOpenStageSubRoom}
             onRefreshRuns={onRefreshRuns}
+            onWorktreesMutated={onWorktreesMutated}
             onRoomsUpdated={onRoomsUpdated}
             onNotice={onNotice}
           />
@@ -705,6 +718,8 @@ export const WorkflowOverviewStage = React.memo(function WorkflowOverviewStage({
   liveStageByKey,
   rooms,
   onRefreshRuns,
+  onWorktreesMutated,
+  worktreeRefreshSeq = 0,
   onRoomsUpdated,
   onNotice,
   onOpenProjectRoom,
@@ -714,11 +729,27 @@ export const WorkflowOverviewStage = React.memo(function WorkflowOverviewStage({
   const { t, language } = useAppPreferences();
   const isZh = language !== "en";
 
+  const [activeView, setActiveView] = useState<"list" | "worktrees">("list");
   const [groupBy, setGroupBy] = useState<WorkflowOverviewGroupBy>("project");
   const [statusFilter, setStatusFilter] = useState<WorkflowOverviewStatusFilter>("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [refreshing, setRefreshing] = useState(false);
   const [refreshError, setRefreshError] = useState<string | null>(null);
+  const [worktreeOverview, setWorktreeOverview] = useState<WorktreeOverviewResponse | null>(null);
+  const [worktreeOverviewStale, setWorktreeOverviewStale] = useState(false);
+  const [worktreeSnapshotVersion, setWorktreeSnapshotVersion] = useState(0);
+  const [listWorktreeRefreshSeq, setListWorktreeRefreshSeq] = useState(0);
+  const [worktreeLoading, setWorktreeLoading] = useState(false);
+  const [worktreeError, setWorktreeError] = useState<string | null>(null);
+  const worktreeAbortRef = useRef<AbortController | null>(null);
+  const worktreeReqSeqRef = useRef(0);
+  const worktreeDataChangeRef = useRef(0);
+  const activeViewRef = useRef(activeView);
+  activeViewRef.current = activeView;
+  const worktreeOverviewRef = useRef(worktreeOverview);
+  worktreeOverviewRef.current = worktreeOverview;
+  const worktreeLoadingRef = useRef(worktreeLoading);
+  worktreeLoadingRef.current = worktreeLoading;
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
   const [expandedRunIds, setExpandedRunIds] = useState<Record<string, boolean>>({});
   const [focusTarget, setFocusTarget] = useState<{
@@ -765,18 +796,119 @@ export const WorkflowOverviewStage = React.memo(function WorkflowOverviewStage({
     [groupBy, filteredRuns, nowMs],
   );
 
+  const loadWorktreeOverview = useCallback(async () => {
+    worktreeAbortRef.current?.abort();
+    const controller = new AbortController();
+    worktreeAbortRef.current = controller;
+    const seq = ++worktreeReqSeqRef.current;
+    const dataVersion = worktreeDataChangeRef.current;
+    setWorktreeLoading(true);
+    setWorktreeError(null);
+    try {
+      const res = await api.listWorkflowWorktrees(undefined, {
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted || worktreeReqSeqRef.current !== seq) return;
+      setWorktreeOverview(res);
+      setWorktreeOverviewStale(dataVersion !== worktreeDataChangeRef.current);
+      setWorktreeSnapshotVersion((v) => v + 1);
+    } catch (err) {
+      if (
+        controller.signal.aborted ||
+        worktreeReqSeqRef.current !== seq ||
+        (err instanceof Error && err.name === "AbortError")
+      ) {
+        return;
+      }
+      setWorktreeError(formatWorktreeErrorMessage(err, isZh));
+    } finally {
+      if (!controller.signal.aborted && worktreeReqSeqRef.current === seq) {
+        setWorktreeLoading(false);
+      }
+    }
+  }, [isZh]);
+
+  const invalidateWorktreeOverview = useCallback(() => {
+    worktreeDataChangeRef.current += 1;
+    setWorktreeOverviewStale(true);
+    if (activeViewRef.current === "worktrees") {
+      void loadWorktreeOverview();
+    }
+  }, [loadWorktreeOverview]);
+
+  const runsWorktreeSignature = useMemo(
+    () =>
+      workflowRuns
+        .map((r) =>
+          [
+            r.runId,
+            r.updatedAt,
+            r.status,
+            r.worktrees.backend?.status ?? "",
+            r.worktrees.backend?.path ?? "",
+            r.worktrees.frontend?.status ?? "",
+            r.worktrees.frontend?.path ?? "",
+          ].join(":"),
+        )
+        .sort()
+        .join("|"),
+    [workflowRuns],
+  );
+  const prevRunsWorktreeSigRef = useRef(runsWorktreeSignature);
+
+  useEffect(() => {
+    if (prevRunsWorktreeSigRef.current === runsWorktreeSignature) return;
+    prevRunsWorktreeSigRef.current = runsWorktreeSignature;
+    worktreeDataChangeRef.current += 1;
+    setWorktreeOverviewStale(true);
+  }, [runsWorktreeSignature]);
+
+  useEffect(() => {
+    return () => {
+      worktreeAbortRef.current?.abort();
+    };
+  }, []);
+
+  const handleSelectView = useCallback(
+    (nextView: "list" | "worktrees") => {
+      setActiveView(nextView);
+      if (
+        nextView === "worktrees" &&
+        (!worktreeOverview || worktreeOverviewStale) &&
+        !worktreeLoading
+      ) {
+        void loadWorktreeOverview();
+      }
+    },
+    [worktreeOverview, worktreeOverviewStale, worktreeLoading, loadWorktreeOverview],
+  );
+
+  const worktreeSummaryCounts = useMemo(
+    () => (worktreeOverview ? computeWorktreeSummaryCounts(worktreeOverview.projects) : null),
+    [worktreeOverview],
+  );
+
   const handleManualRefresh = useCallback(async () => {
     if (refreshing) return;
     setRefreshing(true);
     setRefreshError(null);
     try {
-      await onRefreshRuns();
+      if (activeView === "worktrees") {
+        setListWorktreeRefreshSeq((v) => v + 1);
+        await Promise.all([onRefreshRuns(), loadWorktreeOverview()]);
+      } else {
+        if (worktreeOverviewRef.current !== null || worktreeLoadingRef.current) {
+          invalidateWorktreeOverview();
+        }
+        setListWorktreeRefreshSeq((v) => v + 1);
+        await onRefreshRuns();
+      }
     } catch (err) {
       setRefreshError(err instanceof Error ? err.message : String(err));
     } finally {
       setRefreshing(false);
     }
-  }, [refreshing, onRefreshRuns]);
+  }, [refreshing, activeView, onRefreshRuns, loadWorktreeOverview, invalidateWorktreeOverview]);
 
   const handleToggleExpandRun = useCallback((runId: string) => {
     setExpandedRunIds((prev) => ({ ...prev, [runId]: !prev[runId] }));
@@ -882,45 +1014,90 @@ export const WorkflowOverviewStage = React.memo(function WorkflowOverviewStage({
               {t("workflows.title")}
             </h1>
           </div>
-          <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium tabular-nums text-slate-600 max-sm:hidden">
-            {counts.all}
-          </span>
-        </div>
 
-        <div className="flex shrink-0 items-center gap-2">
-          {/* Group By Segmented Control */}
+          {/* Segmented View Switch: Workflow List | Worktree Topology */}
           <div
             role="group"
-            aria-label={isZh ? "分组方式" : "Group by"}
+            aria-label={isZh ? "视图切换" : "View mode"}
             className="inline-flex rounded-lg border border-slate-200/90 bg-slate-100/80 p-0.5"
           >
             <button
               type="button"
-              aria-pressed={groupBy === "project"}
-              onClick={() => setGroupBy("project")}
-              className={`inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] font-medium transition ${
-                groupBy === "project"
+              data-testid="overview-tab-list"
+              aria-pressed={activeView === "list"}
+              onClick={() => handleSelectView("list")}
+              className={`inline-flex h-6 items-center gap-1.5 rounded-md px-2 text-[11px] font-medium transition ${
+                activeView === "list"
                   ? "bg-white text-slate-900 shadow-xs"
                   : "text-slate-600 hover:text-slate-900"
               }`}
             >
-              <Layers className="h-3 w-3" />
-              <span>{t("workflows.groupBy.project")}</span>
+              <span>{t("workflows.view.list")}</span>
+              <span className="rounded-full bg-slate-100 px-1.5 text-[9.5px] tabular-nums text-slate-600">
+                {counts.all}
+              </span>
             </button>
             <button
               type="button"
-              aria-pressed={groupBy === "time"}
-              onClick={() => setGroupBy("time")}
-              className={`inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] font-medium transition ${
-                groupBy === "time"
+              data-testid="overview-tab-worktrees"
+              aria-pressed={activeView === "worktrees"}
+              onClick={() => handleSelectView("worktrees")}
+              className={`inline-flex h-6 items-center gap-1.5 rounded-md px-2 text-[11px] font-medium transition ${
+                activeView === "worktrees"
                   ? "bg-white text-slate-900 shadow-xs"
                   : "text-slate-600 hover:text-slate-900"
               }`}
             >
-              <Clock className="h-3 w-3" />
-              <span>{t("workflows.groupBy.time")}</span>
+              <FolderGit2 className="h-3 w-3 text-sky-600" />
+              <span>{t("workflows.view.worktrees")}</span>
+              <span
+                data-testid="overview-worktrees-badge"
+                className="rounded-full bg-slate-100 px-1.5 text-[9.5px] tabular-nums text-slate-600"
+              >
+                {worktreeSummaryCounts
+                  ? `${worktreeSummaryCounts.running}/${worktreeSummaryCounts.mergedCleanable + worktreeSummaryCounts.orphans}`
+                  : "--"}
+              </span>
             </button>
           </div>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-2">
+          {/* Group By Segmented Control (List View Only) */}
+          {activeView === "list" && (
+            <div
+              role="group"
+              aria-label={isZh ? "分组方式" : "Group by"}
+              className="inline-flex rounded-lg border border-slate-200/90 bg-slate-100/80 p-0.5"
+            >
+              <button
+                type="button"
+                aria-pressed={groupBy === "project"}
+                onClick={() => setGroupBy("project")}
+                className={`inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] font-medium transition ${
+                  groupBy === "project"
+                    ? "bg-white text-slate-900 shadow-xs"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
+              >
+                <Layers className="h-3 w-3" />
+                <span>{t("workflows.groupBy.project")}</span>
+              </button>
+              <button
+                type="button"
+                aria-pressed={groupBy === "time"}
+                onClick={() => setGroupBy("time")}
+                className={`inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] font-medium transition ${
+                  groupBy === "time"
+                    ? "bg-white text-slate-900 shadow-xs"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
+              >
+                <Clock className="h-3 w-3" />
+                <span>{t("workflows.groupBy.time")}</span>
+              </button>
+            </div>
+          )}
 
           <button
             type="button"
@@ -941,9 +1118,30 @@ export const WorkflowOverviewStage = React.memo(function WorkflowOverviewStage({
       {/* Main Scrollable Content */}
       <div
         className="min-h-0 flex-1 overflow-y-auto bg-slate-50/50 px-6 py-5 max-md:px-4 max-md:py-4"
-        aria-busy={refreshing}
+        aria-busy={refreshing || worktreeLoading}
       >
         <div className="mx-auto flex w-full max-w-[1040px] flex-col gap-4">
+          {activeView === "worktrees" ? (
+            <WorktreeTopologyWorkspace
+              projects={worktreeOverview?.projects ?? []}
+              generatedAt={worktreeOverview?.generatedAt ?? null}
+              stale={worktreeOverviewStale}
+              snapshotVersion={worktreeSnapshotVersion}
+              loading={worktreeLoading}
+              error={worktreeError}
+              isZh={isZh}
+              onRetry={loadWorktreeOverview}
+              onAfterMutation={async () => {
+                setListWorktreeRefreshSeq((v) => v + 1);
+                await Promise.all([loadWorktreeOverview(), onRefreshRuns()]);
+              }}
+              onOpenStageSubRoom={onOpenStageSubRoom}
+              onOpenProjectRoom={onOpenProjectRoom}
+              onRoomsUpdated={onRoomsUpdated}
+              onNotice={onNotice}
+            />
+          ) : (
+            <>
           {/* Filter Pills + Search Row */}
           <div className="flex flex-col gap-3 rounded-xl border border-slate-200/80 bg-white p-3.5">
             <div className="flex flex-wrap items-center gap-1.5">
@@ -981,6 +1179,7 @@ export const WorkflowOverviewStage = React.memo(function WorkflowOverviewStage({
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
+                  data-testid="overview-workflow-search"
                   placeholder={t("workflows.searchPlaceholder")}
                   aria-label={t("workflows.searchPlaceholder")}
                   className="h-8 w-full rounded-lg border border-slate-200 bg-slate-50/60 pl-8 pr-8 text-[12px] text-slate-800 outline-none transition placeholder:text-slate-400 focus:border-emerald-400 focus:bg-white"
@@ -1199,6 +1398,8 @@ export const WorkflowOverviewStage = React.memo(function WorkflowOverviewStage({
                             onToggleExpand={handleToggleExpandRun}
                             onOpenSection={handleOpenRunSection}
                             onRefreshRuns={onRefreshRuns}
+                            onWorktreesMutated={invalidateWorktreeOverview}
+                            worktreeRefreshSeq={listWorktreeRefreshSeq}
                             onRoomsUpdated={onRoomsUpdated}
                             onNotice={onNotice}
                             onOpenProjectRoom={onOpenProjectRoom}
@@ -1267,6 +1468,8 @@ export const WorkflowOverviewStage = React.memo(function WorkflowOverviewStage({
                           onToggleExpand={handleToggleExpandRun}
                           onOpenSection={handleOpenRunSection}
                           onRefreshRuns={onRefreshRuns}
+                          onWorktreesMutated={invalidateWorktreeOverview}
+                          worktreeRefreshSeq={listWorktreeRefreshSeq}
                           onRoomsUpdated={onRoomsUpdated}
                           onNotice={onNotice}
                           onOpenProjectRoom={onOpenProjectRoom}
@@ -1278,6 +1481,8 @@ export const WorkflowOverviewStage = React.memo(function WorkflowOverviewStage({
                 );
               })}
             </div>
+          )}
+            </>
           )}
         </div>
       </div>

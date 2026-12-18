@@ -12,10 +12,12 @@ import {
   classifyWorkflowTimeBucket,
   computeWorkflowOverviewCounts,
   computeWorkflowRailIndicator,
+  deriveClientWorkflowShortTitle,
   describeWorkflowCurrentStageAndRound,
   filterWorkflowRuns,
   formatConvergenceFuseProgress,
   formatConvergenceFuseReason,
+  formatWorkflowDisplayLabel,
   getWorkflowBotSignoff,
   getWorkflowConvergenceFuseInfo,
   groupWorkflowRunsByProject,
@@ -25,7 +27,9 @@ import {
   mergeWorkflowRunByRevision,
   mergeWorkflowRunsSnapshotByRevision,
   mergeWorkflowStageLivePatch,
+  resolveWorkflowDisplayMeta,
   resolveWorkflowProjectMeta,
+  truncateUnicode,
 } from "./workflow-overview-model";
 import {
   loadPersistedWorkspaceState,
@@ -1181,5 +1185,98 @@ test("convergence fuse and bot-auto gates stay out of human red-dot, read custom
   assert.equal(
     describeWorkflowCurrentStageAndRound(signedFinalRun, true),
     "待提交前总审 · Bot 已把关 · 共 8 轮",
+  );
+});
+
+test("Proposal 1136: semantic display title derivation, Unicode truncation, formatting, and search matching", () => {
+  // 1. Unicode truncation never splits surrogate pairs
+  const emojiTitle = "🚀工作流语义命名与分支拓扑可视化功能全链路升级验收测试";
+  const truncated = truncateUnicode(emojiTitle, 24);
+  assert.equal(Array.from(truncated).length, 24);
+  assert.ok(truncated.startsWith("🚀工作流语义命名"));
+
+  // 2. Boilerplate prefix stripping
+  assert.equal(
+    deriveClientWorkflowShortTitle(
+      "实施提案 20261218-1136：Tedcub 工作流全链路语义命名与拓扑可视化。其余详细约束...",
+    ),
+    "Tedcub 工作流全链路语义命名与拓扑可视化",
+  );
+  assert.equal(
+    deriveClientWorkflowShortTitle("请实现：修复登录过期后的重试弹窗；附加测试"),
+    "修复登录过期后的重试弹窗",
+  );
+  assert.equal(
+    deriveClientWorkflowShortTitle("   ", "提案中文标题作为保底"),
+    "提案中文标题作为保底",
+  );
+
+  // 3. Resolution priority: displayTitle > title > derived task > proposalTitle > runId
+  const explicitRun = makeRun({
+    runId: "wf_20261218_1553_348d",
+    projectRoomId: "room_a",
+    task: "实施提案 20261218-1136：一大段很长的原始任务描述",
+    proposalId: "20261218-1136-tedcub-workflow-semantic-naming-and-worktree-viz",
+    ...({
+      title: "工作流语义命名与分支拓扑",
+      proposalTitle: "Tedcub 工作流全链路语义命名与 Worktree 实时体检",
+      displayTitle: "工作流语义命名与分支拓扑",
+      proposalPath: "/proposals/20261218-1136.md",
+    } as Record<string, unknown>),
+  });
+  const explicitMeta = resolveWorkflowDisplayMeta(explicitRun);
+  assert.equal(explicitMeta.displayTitle, "工作流语义命名与分支拓扑");
+  assert.equal(explicitMeta.proposalTitle, "Tedcub 工作流全链路语义命名与 Worktree 实时体检");
+  assert.equal(explicitMeta.proposalPath, "/proposals/20261218-1136.md");
+  assert.equal(explicitMeta.shortRunId, "348d");
+  assert.equal(
+    formatWorkflowDisplayLabel(explicitRun),
+    "《工作流语义命名与分支拓扑》（wf_20261218_1553_348d） · 提案《Tedcub 工作流全链路语义命名与 Worktree 实时体检》",
+  );
+
+  // Duplicate proposalTitle omitted in label
+  const sameProposalRun = makeRun({
+    runId: "wf_same_0001",
+    projectRoomId: "room_a",
+    task: "无关任务",
+    ...({
+      displayTitle: "模型并发扩容",
+      proposalTitle: "模型并发扩容",
+    } as Record<string, unknown>),
+  });
+  assert.equal(
+    formatWorkflowDisplayLabel(sameProposalRun),
+    "《模型并发扩容》（wf_same_0001）",
+  );
+
+  // Legacy run without title/displayTitle derives cleanly, and empty task falls back to runId
+  const legacyRun = makeRun({
+    runId: "wf_legacy_9b68",
+    projectRoomId: "room_a",
+    task: "实施提案 20261218-0912：双端返修串行防撞车",
+  });
+  assert.equal(resolveWorkflowDisplayMeta(legacyRun).displayTitle, "双端返修串行防撞车");
+
+  const blankRun = makeRun({
+    runId: "wf_blank_0002",
+    projectRoomId: "room_a",
+    task: "   ",
+  });
+  assert.equal(resolveWorkflowDisplayMeta(blankRun).displayTitle, "wf_blank_0002");
+
+  // 4. Search matches title, proposalTitle, proposalId, task, projectName, and runId
+  const roomsById = buildRoomsByIdMap([{ id: "room_a", name: "tedcub · 项目 bot" }]);
+  const runs = [explicitRun, sameProposalRun, legacyRun];
+  assert.deepEqual(
+    filterWorkflowRuns(runs, { statusFilter: "all", query: "分支拓扑", roomsById }).map((r) => r.runId),
+    ["wf_20261218_1553_348d"],
+  );
+  assert.deepEqual(
+    filterWorkflowRuns(runs, { statusFilter: "all", query: "实时体检", roomsById }).map((r) => r.runId),
+    ["wf_20261218_1553_348d"],
+  );
+  assert.deepEqual(
+    filterWorkflowRuns(runs, { statusFilter: "all", query: "防撞车 9b68", roomsById }).map((r) => r.runId),
+    ["wf_legacy_9b68"],
   );
 });

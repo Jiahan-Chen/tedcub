@@ -891,12 +891,14 @@ test("End-to-end 5-stage pipeline: worktree isolation, review->same-subroom repa
     assert.equal(cleanupGuard.ok, false);
     assert.equal(cleanupGuard.statusCode, 409);
     assert.equal(cleanupGuard.requiresConfirmation, true);
+    assert.ok(cleanupGuard.confirmationId);
 
-    // Cleanup worktrees with force=true -> safely removed from git worktree list
+    // Confirm the exact risk reported by the preflight.
     const cleanupOk = await runnerAfterRestart.finalizeRun({
       runId: started.runId,
       action: "cleanup_worktrees",
       force: true,
+      confirmationId: cleanupGuard.confirmationId,
     });
     assert.equal(cleanupOk.ok, true);
     const wtList = await gitStdout(repoDir, ["worktree", "list"]);

@@ -43,6 +43,116 @@ export interface WorkflowProjectMeta {
   archived: boolean;
 }
 
+export interface WorkflowRunDisplayMeta {
+  displayTitle: string;
+  title?: string;
+  proposalTitle?: string;
+  proposalId?: string;
+  proposalPath?: string;
+  shortRunId: string;
+}
+
+type WorkflowRunSemanticCompat = WorkflowRunState & {
+  title?: unknown;
+  proposalTitle?: unknown;
+  displayTitle?: unknown;
+  proposalPath?: unknown;
+};
+
+function readNonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+export function truncateUnicode(text: string, maxChars: number): string {
+  if (maxChars <= 0) return "";
+  const chars = Array.from(text);
+  if (chars.length <= maxChars) return text;
+  return chars.slice(0, maxChars).join("");
+}
+
+/**
+ * Client-side fallback matching backend deriveWorkflowShortTitle(task, proposalTitle).
+ * Used when displaying legacy cached runs or mock runs that omit displayTitle.
+ */
+export function deriveClientWorkflowShortTitle(
+  task: string,
+  proposalTitle?: string,
+): string {
+  const normalizedProposal = readNonEmptyString(proposalTitle);
+  const raw = typeof task === "string" ? task.trim() : "";
+  if (raw) {
+    let cleaned = raw.replace(/\r\n/g, "\n").trim();
+    // Strip common leading boilerplate and proposal ID prefixes (repeat up to 3 times for stacked prefixes)
+    for (let i = 0; i < 3; i += 1) {
+      const next = cleaned
+        .replace(
+          /^(?:请|帮我|帮忙)?(?:立即|尽快|先)?(?:按|按照|基于|根据)?(?:实施|执行|落地|推进|开始|启动|处理|完成)?\s*(?:提案|方案)\s*(?:20\d{6}-\d{4}(?:-[a-zA-Z0-9._-]+)?)?\s*[:：\-—–、，,]?\s*/u,
+          "",
+        )
+        .replace(
+          /^(?:请|帮我|帮忙)(?:立即|尽快|先)?(?:实现|执行|实施|完成|处理)\s*[:：\-—–]?\s*/u,
+          "",
+        )
+        .replace(
+          /^(?:执行以下任务|实施以下任务|任务目标|目标|需求|开发任务|研发任务)\s*[:：\-—–]\s*/u,
+          "",
+        )
+        .trim();
+      if (next === cleaned) break;
+      cleaned = next;
+    }
+    const firstClause = cleaned
+      .split(/[\n。；;！!？?]/u)
+      .map((part) => part.trim())
+      .find((part) => part.length > 0);
+    if (firstClause) {
+      return truncateUnicode(firstClause.replace(/^[【\[（(]+|[】\]）)]+$/gu, "").trim() || firstClause, 24);
+    }
+  }
+  if (normalizedProposal) {
+    return truncateUnicode(normalizedProposal, 24);
+  }
+  return "";
+}
+
+export function resolveWorkflowDisplayMeta(run: WorkflowRunState): WorkflowRunDisplayMeta {
+  const compat = run as WorkflowRunSemanticCompat;
+  const title = readNonEmptyString(compat.title);
+  const proposalTitle = readNonEmptyString(compat.proposalTitle);
+  const serverDisplayTitle = readNonEmptyString(compat.displayTitle);
+  const proposalPath = readNonEmptyString(compat.proposalPath);
+  const proposalId = readNonEmptyString(run.proposalId);
+
+  const displayTitle =
+    serverDisplayTitle ||
+    title ||
+    deriveClientWorkflowShortTitle(run.task || "", proposalTitle) ||
+    proposalTitle ||
+    run.runId;
+
+  const shortRunId = run.runId.length > 4 ? run.runId.slice(-4) : run.runId;
+
+  return {
+    displayTitle,
+    title,
+    proposalTitle,
+    proposalId,
+    proposalPath,
+    shortRunId,
+  };
+}
+
+export function formatWorkflowDisplayLabel(run: WorkflowRunState): string {
+  const meta = resolveWorkflowDisplayMeta(run);
+  const base = `《${meta.displayTitle}》（${run.runId}）`;
+  if (meta.proposalTitle && meta.proposalTitle !== meta.displayTitle) {
+    return `${base} · 提案《${meta.proposalTitle}》`;
+  }
+  return base;
+}
+
 export interface WorkflowProjectGroup {
   projectRoomId: string;
   projectName: string;
@@ -395,7 +505,11 @@ export function filterWorkflowRuns(
     }
     if (tokens.length === 0) return true;
     const meta = resolveWorkflowProjectMeta(run, options.roomsById);
+    const displayMeta = resolveWorkflowDisplayMeta(run);
     const haystack = [
+      displayMeta.displayTitle,
+      displayMeta.title || "",
+      displayMeta.proposalTitle || "",
       meta.projectName,
       run.projectSlug,
       run.projectRoomId,

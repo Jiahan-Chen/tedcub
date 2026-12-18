@@ -228,7 +228,129 @@ export interface WorkflowGateAnswerResponse {
   ok: boolean;
   statusCode?: number;
   message: string;
-  run?: WorkflowRunState;
+  run?: WorkflowRunView;
+}
+
+export interface WorkflowRunSemanticFields {
+  title?: string;
+  proposalTitle?: string;
+  displayTitle?: string;
+  proposalPath?: string;
+}
+
+export type WorkflowRunView = WorkflowRunState & WorkflowRunSemanticFields;
+
+export type WorktreeRole = "backend" | "frontend";
+
+export type WorktreeHealthState =
+  | "running"
+  | "awaiting_merge"
+  | "merged_cleanable"
+  | "stale_dirty"
+  | "missing_dir";
+
+export interface WorktreeCommitInfo {
+  hash: string;
+  shortHash: string;
+  subject: string;
+  committedAt: string;
+}
+
+export interface WorktreeTrunkCommit extends WorktreeCommitInfo {
+  behindMainCount: number | null;
+}
+
+export interface WorktreeChangedFile {
+  path: string;
+  status: "M" | "A" | "D" | "?";
+  additions: number | null;
+  deletions: number | null;
+}
+
+export interface WorktreeItem {
+  runId: string;
+  displayTitle: string;
+  proposalTitle?: string;
+  proposalId?: string;
+  projectRoomId: string;
+  runStatus: WorkflowRunStatus;
+  stageSubRoomId: string | null;
+
+  role: WorktreeRole;
+  branch: string;
+  path: string;
+  exists: boolean;
+  registeredInGit: boolean;
+
+  baseCommit: WorktreeCommitInfo | null;
+  headCommit: WorktreeCommitInfo | null;
+  aheadCount: number | null;
+  behindMainCount: number | null;
+  dirtyCount: number | null;
+  changedFiles: WorktreeChangedFile[];
+  overlappingFiles: string[];
+  healthState: WorktreeHealthState;
+}
+
+export interface WorktreeOrphan {
+  kind: "untracked_git_worktree" | "empty_residual_dir";
+  path: string;
+  branch: string | null;
+}
+
+export interface WorktreeProjectSnapshot {
+  projectRoot: string;
+  projectSlug: string;
+  mainRepo: {
+    branch: string | null;
+    headCommit: WorktreeCommitInfo | null;
+    mainDirtyCount: number | null;
+  };
+  trunkCommits: WorktreeTrunkCommit[];
+  items: WorktreeItem[];
+  orphans: WorktreeOrphan[];
+  warnings: string[];
+}
+
+export interface WorktreeOverviewResponse {
+  generatedAt: string;
+  projects: WorktreeProjectSnapshot[];
+}
+
+export interface RunWorktreesResponse {
+  generatedAt: string;
+  runId: string;
+  projectRoot: string;
+  items: WorktreeItem[];
+  warnings: string[];
+}
+
+export interface WorktreeDiffResponse {
+  runId: string;
+  role: WorktreeRole;
+  file: string | null;
+  diff: string;
+  truncated: boolean;
+  binary: boolean;
+}
+
+export interface WorktreeOrphanCleanupResponse {
+  ok: boolean;
+  removedPath?: string;
+  kind?: WorktreeOrphan["kind"];
+  warnings?: string[];
+  code?: string;
+  message?: string;
+  requiresConfirmation?: boolean;
+  confirmationId?: string;
+}
+
+export interface WorktreeErrorPayload {
+  ok: false;
+  code: string;
+  message: string;
+  requiresConfirmation?: boolean;
+  warnings?: string[];
 }
 
 export type {
@@ -2994,16 +3116,17 @@ export const api = {
 
   listWorkflowRuns: (projectRoomId?: string) => {
     const qs = projectRoomId ? `?projectRoomId=${encodeURIComponent(projectRoomId)}` : "";
-    return jsonFetch<{ revision: number; runs: WorkflowRunState[] }>(`/api/workflows/runs${qs}`);
+    return jsonFetch<{ revision: number; runs: WorkflowRunView[] }>(`/api/workflows/runs${qs}`);
   },
 
   getWorkflowRun: (runId: string) =>
-    jsonFetch<{ run: WorkflowRunState }>(`/api/workflows/runs/${encodeURIComponent(runId)}`),
+    jsonFetch<{ run: WorkflowRunView }>(`/api/workflows/runs/${encodeURIComponent(runId)}`),
 
   startWorkflowRun: (payload: {
     projectRoomId: string;
     projectRoot: string;
     task: string;
+    title?: string;
     constraints?: string;
     proposalId?: string;
     profile?: string;
@@ -3029,7 +3152,7 @@ export const api = {
     extraAllowedDirectories?: string[];
     reviewLoopbackUrls?: string[];
   }) =>
-    jsonFetch<{ run: WorkflowRunState; rooms?: VirtualRoom[] }>("/api/workflows/runs", {
+    jsonFetch<{ run: WorkflowRunView; rooms?: VirtualRoom[] }>("/api/workflows/runs", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
@@ -3087,11 +3210,15 @@ export const api = {
       action: "mark_done" | "request_changes" | "cleanup_worktrees";
       instruction?: string;
       force?: boolean;
+      confirmationId?: string;
     },
+    options?: { signal?: AbortSignal },
   ) =>
     jsonFetch<{
       ok: boolean;
       statusCode?: number;
+      code?: string;
+      confirmationId?: string;
       message: string;
       requiresConfirmation?: boolean;
       warnings?: string[];
@@ -3099,6 +3226,7 @@ export const api = {
       rooms?: VirtualRoom[];
     }>(`/api/workflows/runs/${encodeURIComponent(runId)}/finalize`, {
       method: "POST",
+      signal: options?.signal,
       body: JSON.stringify(payload),
     }),
 
@@ -3107,8 +3235,57 @@ export const api = {
       ok: boolean;
       statusCode: number;
       tasks: WorkflowLongTaskRecord[];
-      run?: WorkflowRunState;
+      run?: WorkflowRunView;
     }>(`/api/workflows/runs/${encodeURIComponent(runId)}/longtasks`),
+
+  listWorkflowWorktrees: (
+    projectRoot?: string,
+    options?: { signal?: AbortSignal },
+  ) => {
+    const qs = projectRoot ? `?projectRoot=${encodeURIComponent(projectRoot)}` : "";
+    return jsonFetch<WorktreeOverviewResponse>(`/api/workflows/worktrees${qs}`, {
+      signal: options?.signal,
+    });
+  },
+
+  getRunWorktrees: (
+    runId: string,
+    options?: { signal?: AbortSignal },
+  ) =>
+    jsonFetch<RunWorktreesResponse>(
+      `/api/workflows/runs/${encodeURIComponent(runId)}/worktrees`,
+      { signal: options?.signal },
+    ),
+
+  getWorktreeDiff: (
+    runId: string,
+    role: WorktreeRole,
+    file?: string | null,
+    options?: { signal?: AbortSignal },
+  ) => {
+    const qs = file ? `?file=${encodeURIComponent(file)}` : "";
+    return jsonFetch<WorktreeDiffResponse>(
+      `/api/workflows/runs/${encodeURIComponent(runId)}/worktrees/${encodeURIComponent(role)}/diff${qs}`,
+      { signal: options?.signal },
+    );
+  },
+
+  cleanupOrphanWorktree: (payload: {
+    projectRoot: string;
+    targetPath: string;
+    force?: boolean;
+    confirmationId?: string;
+  }, options?: { signal?: AbortSignal }) =>
+    jsonFetch<WorktreeOrphanCleanupResponse>("/api/workflows/worktrees/cleanup-orphan", {
+      method: "POST",
+      signal: options?.signal,
+      body: JSON.stringify({
+        projectRoot: payload.projectRoot,
+        targetPath: payload.targetPath,
+        force: payload.force === true,
+        confirmationId: payload.confirmationId,
+      }),
+    }),
 
   subscribeWorkflowEvents: (
     handlers: {
