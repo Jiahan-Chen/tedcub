@@ -149,12 +149,12 @@ test("workflow-profiles defaults map local-only & magpie-only to Magpie openai-c
       MAGPIE_DEFAULT_BASE_URL,
     );
     assert.deepEqual(profilesFile.concurrencyLimits, {
-      "claude-cli": 3,
-      "codex-cli": 3,
-      "gemini-cli": 3,
+      "claude-cli": 6,
+      "codex-cli": 6,
+      "gemini-cli": 6,
       "local-model": 2,
       ollama: 2,
-      "openai-compatible": 4,
+      "openai-compatible": 8,
     });
 
     assert.equal(
