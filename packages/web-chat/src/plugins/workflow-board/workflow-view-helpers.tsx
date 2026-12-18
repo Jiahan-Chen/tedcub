@@ -28,7 +28,28 @@ import type {
   WorkflowStageId,
   WorkflowStageRuntimeState,
 } from "../../api";
-import { WORKFLOW_STAGE_ORDER } from "../../utils/workflow-overview-model";
+import {
+  DEFAULT_MAX_CONSECUTIVE_STAGNANT_BOT_INTERVENTIONS,
+  DEFAULT_MAX_TOTAL_REPAIR_ROUNDS,
+  WORKFLOW_STAGE_ORDER,
+  formatConvergenceFuseProgress,
+  formatConvergenceFuseReason,
+  getWorkflowBotSignoff,
+  getWorkflowConvergenceFuseInfo,
+  type WorkflowBotSignoffCompat,
+  type WorkflowConvergenceFuseInfo,
+} from "../../utils/workflow-overview-model";
+
+export {
+  DEFAULT_MAX_CONSECUTIVE_STAGNANT_BOT_INTERVENTIONS,
+  DEFAULT_MAX_TOTAL_REPAIR_ROUNDS,
+  formatConvergenceFuseProgress,
+  formatConvergenceFuseReason,
+  getWorkflowBotSignoff,
+  getWorkflowConvergenceFuseInfo,
+  type WorkflowBotSignoffCompat,
+  type WorkflowConvergenceFuseInfo,
+};
 
 export interface WorkflowStageLivePatch {
   runId: string;
@@ -106,16 +127,29 @@ export function runStatusBadge(
   switch (status) {
     case "running":
       return { label: "执行中", className: "bg-sky-50 text-sky-700 border-sky-200" };
-    case "waiting_gate":
-      if (isBotInterventionGate(activeGate)) {
-        const isHumanOnly = Boolean(
-          activeGate?.humanOnly || activeGate?.authority?.mustEscalateToHuman,
-        );
-        return isHumanOnly
-          ? { label: "干预已升级", className: "bg-rose-50 text-rose-700 border-rose-200" }
-          : { label: "Bot 干预中", className: "bg-sky-50 text-sky-700 border-sky-200" };
+    case "waiting_gate": {
+      const isHumanOnly = Boolean(
+        activeGate?.humanOnly || activeGate?.authority?.mustEscalateToHuman,
+      );
+      if (isConvergenceFuseTriggeredGate(activeGate) && !isHumanOnly) {
+        return {
+          label: "防烧光收口审查中",
+          className: "bg-slate-100 text-slate-700 border-slate-300",
+        };
       }
-      return { label: "待关口决策", className: "bg-rose-50 text-rose-700 border-rose-200" };
+      if (isBotInterventionGate(activeGate)) {
+        return isHumanOnly
+          ? { label: "待主人处理", className: "bg-rose-50 text-rose-700 border-rose-200" }
+          : { label: "项目 Bot 自主把关", className: "bg-sky-50 text-sky-700 border-sky-200" };
+      }
+      if (activeGate && !isHumanOnly) {
+        return {
+          label: "项目 Bot 自主把关",
+          className: "bg-sky-50 text-sky-700 border-sky-200",
+        };
+      }
+      return { label: "待主人处理", className: "bg-rose-50 text-rose-700 border-rose-200" };
+    }
     case "awaiting_final_review":
       return { label: "待提交前总审", className: "bg-amber-50 text-amber-800 border-amber-200" };
     case "paused":
@@ -259,6 +293,15 @@ export function isBotInterventionGate(
   return kind === "bot_intervention";
 }
 
+export function isConvergenceFuseTriggeredGate(
+  gate: WorkflowGateState | null | undefined,
+): boolean {
+  const authority = gate?.authority as
+    | { convergenceFuseTriggered?: boolean }
+    | undefined;
+  return Boolean(authority?.convergenceFuseTriggered);
+}
+
 export function isRunWaitingHostVerification(run: WorkflowRunState): boolean {
   return run.status === "waiting_gate" && isHostVerificationGate(run.activeGate);
 }
@@ -275,15 +318,12 @@ export function isEnvironmentBlockerFinding(finding: WorkflowReviewFinding): boo
 export function getGateAllowedChoices(
   gate: WorkflowGateState | null | undefined,
 ): WorkflowGateChoiceCompat[] {
-  if (!gate) return [];
+  if (!gate || !Array.isArray(gate.allowedChoices)) return [];
   const raw: ReadonlyArray<WorkflowGateChoiceCompat> = gate.allowedChoices;
   if (isHostVerificationGate(gate)) {
     return raw.filter((choice) => choice !== "fix-all");
   }
-  if (isBotInterventionGate(gate)) {
-    return raw.filter((choice) => choice !== "summarize");
-  }
-  return raw.filter((choice) => choice !== "re-review");
+  return [...raw];
 }
 
 type HostVerificationAuthorityFields = {
@@ -341,7 +381,7 @@ export function getHostVerificationQuota(run: WorkflowRunState): HostVerificatio
   const max =
     normalizeNonNegativeInt(authority?.maxBotAutoHostReReviews) ??
     normalizeNonNegativeInt(options?.maxBotAutoHostReReviews) ??
-    3;
+    5;
   const used =
     normalizeNonNegativeInt(authority?.botAutoHostReReviewsUsed) ??
     normalizeNonNegativeInt(counters?.botAutoHostReReviewsUsed) ??
@@ -374,7 +414,7 @@ export function getBotInterventionQuota(run: WorkflowRunState): BotInterventionQ
   const max =
     normalizeNonNegativeInt(authority?.maxBotInterventions) ??
     normalizeNonNegativeInt(options?.maxBotInterventions) ??
-    3;
+    5;
   const used =
     normalizeNonNegativeInt(authority?.botInterventionsUsed) ??
     normalizeNonNegativeInt(counters?.botInterventionsUsed) ??
@@ -413,7 +453,7 @@ export function formatBotInterventionBadgeLabel(
       ? `项目 bot 诊断干预中（第 ${quota.current}/${quota.max} 次）`
       : `Bot Intervening (${quota.current}/${quota.max})`;
   }
-  return isZh ? "项目 bot 诊断干预中" : "Bot Intervening";
+  return isZh ? "项目 Bot 自主把关" : "Project Bot Autonomy";
 }
 
 export function getBotInterventions(run: WorkflowRunState): WorkflowBotInterventionRecord[] {

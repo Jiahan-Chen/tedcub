@@ -31,6 +31,8 @@ import {
   STAGE_META,
   formatBotInterventionBadgeLabel,
   formatBotInterventionTriggerLabel,
+  formatConvergenceFuseProgress,
+  formatConvergenceFuseReason,
   formatDurationMs,
   getActiveInterventionWorktreeRoles,
   getBotInterventionQuota,
@@ -41,6 +43,8 @@ import {
   getGateRootCauseReport,
   getHostVerificationQuota,
   getLatestReviewCounts,
+  getWorkflowBotSignoff,
+  getWorkflowConvergenceFuseInfo,
   isBotInterventionGate,
   isEnvironmentBlockerFinding,
   isHostVerificationGate,
@@ -158,17 +162,21 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
   const isWaitingHostVerification = isRunWaitingHostVerification(run);
   const isWaitingBotIntervention = isRunWaitingBotIntervention(run);
   const effectiveAllowedChoices = getGateAllowedChoices(activeGate);
-  const canReReview =
-    (isHostVerification || isBotIntervention) && effectiveAllowedChoices.includes("re-review");
+  const canReReview = effectiveAllowedChoices.includes("re-review");
   const autoOpenReReview = isHostVerification && canReReview;
   const hostQuota = isHostVerification ? getHostVerificationQuota(run) : null;
   const botInterventionQuota = isBotIntervention ? getBotInterventionQuota(run) : null;
+  const convergenceFuse = getWorkflowConvergenceFuseInfo(run);
+  const isConvergenceFuse = convergenceFuse.triggered && !activeGate?.humanOnly;
+  const botSignoff = getWorkflowBotSignoff(run);
   const botInterventions = getBotInterventions(run);
   const interventionTriggers = isBotIntervention ? getGateInterventionTriggers(activeGate) : [];
   const gateRootCauseReport = getGateRootCauseReport(activeGate);
+  const isAutoBotGate = Boolean(activeGate) && !activeGate?.humanOnly;
   const isCalmAutoGate =
-    (isHostVerification && !hostQuota?.humanTakeover) ||
-    (isBotIntervention && !botInterventionQuota?.humanTakeover);
+    isAutoBotGate &&
+    !(isHostVerification && hostQuota?.humanTakeover) &&
+    !(isBotIntervention && botInterventionQuota?.humanTakeover);
   const latestInterventionWithDiagnosis =
     botInterventions.length > 0
       ? [...botInterventions]
@@ -502,14 +510,11 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
       const requestGateKey = `${requestRunId}:${requestGateId}`;
       const trimmedReason = (reason || "").trim();
       const interventionGate = isBotInterventionGate(run.activeGate);
-
-      if (choice === "summarize" && interventionGate) {
-        setActionError("干预关口禁止跳过独立审阅直接进入最终总结。");
-        return;
-      }
+      const hostGate = isHostVerificationGate(run.activeGate);
+      const allowedNow = getGateAllowedChoices(run.activeGate);
 
       if (choice === "re-review") {
-        if (!isHostVerificationGate(run.activeGate) && !interventionGate) {
+        if (!allowedNow.includes("re-review")) {
           setActionError("当前关口不支持直接复审。");
           return;
         }
@@ -518,7 +523,9 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
           setActionError(
             interventionGate
               ? "请填写根因诊断与改动说明后再提交直接复审。"
-              : "请填写宿主机验证回执路径与摘要后再提交直接复审。",
+              : hostGate
+                ? "请填写宿主机验证回执路径与摘要后再提交直接复审。"
+                : "请填写变更核对说明或复审重点后再提交直接复审。",
           );
           if (reReviewTextareaRef.current) {
             reReviewTextareaRef.current.focus();
@@ -540,7 +547,7 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
         (choice === "instruct-backend" ||
           choice === "instruct-frontend" ||
           choice === "instruct-contract" ||
-          (choice === "fix-all" && interventionGate)) &&
+          ((choice === "fix-all" || choice === "summarize") && interventionGate)) &&
         !trimmedReason
       ) {
         setPendingGateChoice(choice);
@@ -926,12 +933,12 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
                 >
                   {runStatusBadge(run.status, run.activeGate).label}
                 </span>
-                {isWaitingHostVerification && (
+                {isWaitingHostVerification && !isConvergenceFuse && (
                   <span className="rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[10px] font-medium text-indigo-700">
                     待宿主验证
                   </span>
                 )}
-                {isWaitingBotIntervention && botInterventionQuota && (
+                {isWaitingBotIntervention && botInterventionQuota && !isConvergenceFuse && (
                   <span
                     className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${
                       botInterventionQuota.humanTakeover
@@ -947,6 +954,12 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
                 </span>
                 <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] text-slate-600">
                   第 {run.currentRound}/{run.options.maxRounds} 轮
+                </span>
+                <span
+                  data-testid="workflow-fuse-progress"
+                  className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] text-slate-600"
+                >
+                  {formatConvergenceFuseProgress(convergenceFuse, true)}
                 </span>
               </div>
               <div className="mt-1.5 text-xs font-medium text-slate-800">{run.task}</div>
@@ -1130,31 +1143,37 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
         <div
           ref={gateCardRef}
           className={`space-y-2.5 rounded-xl border-2 p-3 ${
-            isHostVerification && !hostQuota?.humanTakeover
-              ? "border-indigo-300 bg-indigo-50/50"
-              : isBotIntervention && !botInterventionQuota?.humanTakeover
-                ? "border-sky-300 bg-sky-50/50"
-                : "border-rose-300 bg-rose-50/60"
+            isConvergenceFuse
+              ? "border-slate-300 bg-slate-50/80"
+              : isHostVerification && !hostQuota?.humanTakeover
+                ? "border-indigo-300 bg-indigo-50/50"
+                : isCalmAutoGate
+                  ? "border-sky-300 bg-sky-50/50"
+                  : "border-rose-300 bg-rose-50/60"
           }`}
         >
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5">
               <ShieldAlert
                 className={`h-4 w-4 ${
-                  isHostVerification && !hostQuota?.humanTakeover
-                    ? "text-indigo-600"
-                    : isBotIntervention && !botInterventionQuota?.humanTakeover
-                      ? "text-sky-600"
-                      : "text-rose-600"
+                  isConvergenceFuse
+                    ? "text-slate-600"
+                    : isHostVerification && !hostQuota?.humanTakeover
+                      ? "text-indigo-600"
+                      : isCalmAutoGate
+                        ? "text-sky-600"
+                        : "text-rose-600"
                 }`}
               />
               <span
                 className={`text-xs font-semibold ${
-                  isHostVerification && !hostQuota?.humanTakeover
-                    ? "text-indigo-950"
-                    : isBotIntervention && !botInterventionQuota?.humanTakeover
-                      ? "text-sky-950"
-                      : "text-rose-900"
+                  isConvergenceFuse
+                    ? "text-slate-900"
+                    : isHostVerification && !hostQuota?.humanTakeover
+                      ? "text-indigo-950"
+                      : isCalmAutoGate
+                        ? "text-sky-950"
+                        : "text-rose-900"
                 }`}
               >
                 {isHostVerification
@@ -1165,31 +1184,60 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
               </span>
             </div>
             <span
+              data-testid="active-gate-status-badge"
               className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                isHostVerification
-                  ? hostQuota?.humanTakeover
-                    ? "bg-rose-600 text-white"
-                    : "bg-indigo-100 text-indigo-800"
-                  : isBotIntervention && botInterventionQuota
-                    ? botInterventionQuota.humanTakeover
+                isConvergenceFuse
+                  ? "bg-slate-200 text-slate-800"
+                  : isHostVerification
+                    ? hostQuota?.humanTakeover
                       ? "bg-rose-600 text-white"
-                      : "bg-sky-100 text-sky-800"
-                    : run.activeGate.humanOnly
-                      ? "bg-rose-600 text-white"
-                      : "bg-amber-100 text-amber-800"
+                      : "bg-indigo-100 text-indigo-800"
+                    : isBotIntervention && botInterventionQuota
+                      ? botInterventionQuota.humanTakeover
+                        ? "bg-rose-600 text-white"
+                        : "bg-sky-100 text-sky-800"
+                      : run.activeGate.humanOnly
+                        ? "bg-rose-600 text-white"
+                        : "bg-sky-100 text-sky-800"
               }`}
             >
-              {isHostVerification
-                ? hostQuota?.humanTakeover
-                  ? "已由主人接管"
-                  : "项目 bot 可自主复审"
-                : isBotIntervention && botInterventionQuota
-                  ? formatBotInterventionBadgeLabel(botInterventionQuota, true)
-                  : run.activeGate.humanOnly
-                    ? "需主人拍板"
-                    : "项目 bot 自主判断中"}
+              {isConvergenceFuse
+                ? "防烧光收口审查中"
+                : isHostVerification
+                  ? hostQuota?.humanTakeover
+                    ? "已由主人接管"
+                    : "项目 bot 可自主复审"
+                  : isBotIntervention && botInterventionQuota
+                    ? formatBotInterventionBadgeLabel(botInterventionQuota, true)
+                    : run.activeGate.humanOnly
+                      ? "待主人处理"
+                      : "项目 Bot 自主把关"}
             </span>
           </div>
+
+          {convergenceFuse.triggered && (
+            <div
+              data-testid="convergence-fuse-banner"
+              className="space-y-1 rounded-lg border border-slate-300 bg-white/95 px-2.5 py-2 text-[11px] text-slate-800"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <span className="font-semibold text-slate-900">
+                  防烧光收口审查中（{formatConvergenceFuseReason(convergenceFuse.reason, true)}）
+                </span>
+                <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-700">
+                  {formatConvergenceFuseProgress(convergenceFuse, true)}
+                </span>
+              </div>
+              <div className="text-[10.5px] text-slate-600">
+                项目 Bot 动作已收窄为 summarize / stop / escalate（不计入主人待办红点，主人可随时直接接管）。
+              </div>
+              {convergenceFuse.fuseSoftRetries > 0 && (
+                <div className="text-[10.5px] text-amber-800">
+                  已触发 {convergenceFuse.fuseSoftRetries} 次非法续修 409 自纠拦截（连续 2 次将兜底停止并保留现场）。
+                </div>
+              )}
+            </div>
+          )}
 
           {showPinnedRootCause && (
             <div
@@ -1234,11 +1282,13 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
 
           <div
             className={`text-xs ${
-              isHostVerification && !hostQuota?.humanTakeover
-                ? "text-indigo-950"
-                : isBotIntervention && !botInterventionQuota?.humanTakeover
-                  ? "text-sky-950"
-                  : "text-rose-900"
+              isConvergenceFuse
+                ? "text-slate-800"
+                : isHostVerification && !hostQuota?.humanTakeover
+                  ? "text-indigo-950"
+                  : isCalmAutoGate
+                    ? "text-sky-950"
+                    : "text-rose-900"
             }`}
           >
             {run.activeGate.reason}
@@ -1251,11 +1301,13 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
             run.activeGate.authority) && (
             <div
               className={`space-y-1 rounded-lg border bg-white/90 p-2 text-[11px] text-slate-700 ${
-                isHostVerification && !hostQuota?.humanTakeover
-                  ? "border-indigo-200"
-                  : isCalmAutoGate
-                    ? "border-sky-200"
-                    : "border-rose-200"
+                isConvergenceFuse
+                  ? "border-slate-200"
+                  : isHostVerification && !hostQuota?.humanTakeover
+                    ? "border-indigo-200"
+                    : isCalmAutoGate
+                      ? "border-sky-200"
+                      : "border-rose-200"
               }`}
             >
               {isHostVerification && hostQuota && (
@@ -1275,10 +1327,10 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
                       {hostQuota.humanTakeover
                         ? run.options.gateMode === "human"
                           ? "已由主人接管（human 模式）"
-                          : hostQuota.exhausted
-                            ? "已由主人接管（自主复审额度已用尽）"
-                            : "已由主人接管"
-                        : "bot 可在补齐宿主机证据后自主复审"}
+                          : "已由主人接管"
+                        : hostQuota.exhausted
+                          ? "已达宿主复审软上限，项目 Bot 可自主收口"
+                          : "bot 可在补齐宿主机证据后自主复审"}
                     </span>
                   </div>
                   {run.activeGate.authority?.escalationReasons &&
@@ -1301,17 +1353,18 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
                       className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
                         botInterventionQuota.humanTakeover
                           ? "bg-rose-100 text-rose-700"
-                          : "bg-sky-50 text-sky-700"
+                          : isConvergenceFuse
+                            ? "bg-slate-200 text-slate-700"
+                            : "bg-sky-50 text-sky-700"
                       }`}
                     >
                       {botInterventionQuota.humanTakeover
                         ? interventionTriggers.includes("security_overreach")
-                          ? "安全越权已拦截，转主人接管"
-                          : botInterventionQuota.exhausted ||
-                              interventionTriggers.includes("quota_exhausted")
-                            ? "自主干预额度已耗尽，转主人接管"
-                            : "已升级主人接管"
-                        : "静默诊断中（不计入主人待办红点，可随时接管）"}
+                          ? "安全越权已拦截，待主人处理"
+                          : "已升级主人接管"
+                        : isConvergenceFuse
+                          ? "防烧光收口审查中（不计入主人待办红点，可随时接管）"
+                          : "静默诊断中（不计入主人待办红点，可随时接管）"}
                     </span>
                   </div>
                   {interventionTriggers.length > 0 && (
@@ -1321,7 +1374,7 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
                         <span
                           key={trig}
                           className={`rounded px-1.5 py-0.2 font-medium ${
-                            trig === "quota_exhausted" || trig === "security_overreach"
+                            trig === "security_overreach"
                               ? "bg-rose-100 text-rose-700"
                               : "bg-sky-100 text-sky-800"
                           }`}
@@ -1349,21 +1402,37 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
                 </div>
               )}
               {!isHostVerification && !isBotIntervention && run.activeGate.authority && (
-                <div className="text-[10px] text-slate-600">
-                  裁决权：{run.activeGate.authority.mustEscalateToHuman ? "主人专属" : "项目 bot 可自主"}
-                  {typeof run.activeGate.authority.botAutoGateRoundsRemaining === "number" && (
-                    <span>
-                      {" "}
-                      · 自主续修剩余 {run.activeGate.authority.botAutoGateRoundsRemaining}/
-                      {run.activeGate.authority.maxBotAutoGateRounds ?? 3}
-                    </span>
-                  )}
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] text-slate-600">
+                  <span>
+                    裁决权：
+                    {run.activeGate.humanOnly
+                      ? "待主人处理（人类硬边界）"
+                      : isConvergenceFuse
+                        ? "防烧光收口审查中（项目 Bot）"
+                        : "项目 Bot 自主把关"}
+                  </span>
+                  <span>· {formatConvergenceFuseProgress(convergenceFuse, true)}</span>
+                  {!run.activeGate.humanOnly &&
+                    Array.isArray(run.activeGate.authority.allowedBotChoices) &&
+                    run.activeGate.authority.allowedBotChoices.length > 0 && (
+                      <span className="font-mono text-slate-500">
+                        · Bot 允许：[{run.activeGate.authority.allowedBotChoices.join(", ")}]
+                      </span>
+                    )}
                 </div>
               )}
               {run.activeGate.rejectedBotAnswers &&
                 run.activeGate.rejectedBotAnswers.length > 0 && (
-                  <div className="rounded bg-rose-50 px-2 py-1 text-[10px] text-rose-800">
-                    已拦截 {run.activeGate.rejectedBotAnswers.length} 次越权自主作答并重开为主人专属关口
+                  <div
+                    className={`rounded px-2 py-1 text-[10px] ${
+                      run.activeGate.humanOnly
+                        ? "bg-rose-50 text-rose-800"
+                        : "bg-amber-50 text-amber-900"
+                    }`}
+                  >
+                    {run.activeGate.humanOnly
+                      ? `已拦截 ${run.activeGate.rejectedBotAnswers.length} 次越权自主作答并转为待主人处理`
+                      : `已记录 ${run.activeGate.rejectedBotAnswers.length} 次 Bot 越权或保险丝拒答（当前仍由项目 Bot 自主收口）`}
                   </div>
                 )}
             </div>
@@ -1438,11 +1507,17 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
                 直接复审
               </button>
             )}
-            {!isBotIntervention && effectiveAllowedChoices.includes("summarize") && (
+            {effectiveAllowedChoices.includes("summarize") && (
               <button
                 type="button"
                 disabled={busyAction !== null}
-                onClick={() => void handleGateSubmit("summarize")}
+                onClick={() => {
+                  if (isBotIntervention) {
+                    setPendingGateChoice("summarize");
+                  } else {
+                    void handleGateSubmit("summarize");
+                  }
+                }}
                 className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
               >
                 进入最终总结
@@ -1544,7 +1619,9 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
               >
                 {isBotIntervention
                   ? "根因诊断与直接复审说明（必填）："
-                  : "宿主机验证回执路径与摘要（直接复审必填）："}
+                  : isHostVerification
+                    ? "宿主机验证回执路径与摘要（直接复审必填）："
+                    : "变更核对与直接复审说明（必填）："}
               </label>
               <textarea
                 id={`host-evidence-${run.runId}-${run.activeGate.gateId}`}
@@ -1558,7 +1635,9 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
                 placeholder={
                   isBotIntervention
                     ? "写明已定位的根因、本次受控修改的意图与验收要点，将注入下一轮独立审阅..."
-                    : "填写宿主机已完成验证的回执路径、关键输出摘要与验收结论，将自动注入下一轮独立审阅..."
+                    : isHostVerification
+                      ? "填写宿主机已完成验证的回执路径、关键输出摘要与验收结论，将自动注入下一轮独立审阅..."
+                      : "写明工作区最新变更或复审重点，将直接进入新一轮只读独立审阅..."
                 }
                 className="w-full rounded border border-slate-200 px-2 py-1.5 text-xs outline-none focus:border-indigo-400 focus:ring-1 focus:ring-indigo-400/30"
               />
@@ -1813,7 +1892,7 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
                     : "将跳过开发返修，直接进入新一轮只读独立审阅。"}
                 </span>
                 <div className="flex items-center gap-1.5">
-                  {isBotIntervention && (
+                  {!isHostVerification && (
                     <button
                       type="button"
                       disabled={busyAction !== null}
@@ -1864,7 +1943,9 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
                 className="block text-[11px] font-medium text-slate-700"
               >
                 {isBotIntervention
-                  ? `填写 ${pendingGateChoice} 根因与修复指示（必填）：`
+                  ? pendingGateChoice === "summarize"
+                    ? "填写干预收口与进入最终总结理由（必填）："
+                    : `填写 ${pendingGateChoice} 根因与修复指示（必填）：`
                   : `填写 ${pendingGateChoice} 具体指示：`}
               </label>
               <textarea
@@ -1877,7 +1958,9 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
                 }}
                 placeholder={
                   isBotIntervention
-                    ? "写明已确认的根因与需要对应端落实的具体修改要求..."
+                    ? pendingGateChoice === "summarize"
+                      ? "写明核心验收核对情况、剩余项处置意见与进入最终总结的理由..."
+                      : "写明已确认的根因与需要对应端落实的具体修改要求..."
                     : "写明需要修改的具体位置与要求..."
                 }
                 className="w-full rounded border border-slate-200 px-2 py-1 text-xs outline-none focus:border-emerald-400"
@@ -1899,7 +1982,7 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
                   onClick={() => void handleGateSubmit(pendingGateChoice, gateReason)}
                   className="rounded bg-emerald-600 px-2.5 py-0.5 text-[11px] font-medium text-white disabled:opacity-50"
                 >
-                  确认派发
+                  {pendingGateChoice === "summarize" ? "确认进入总结" : "确认派发"}
                 </button>
               </div>
             </div>
@@ -2039,6 +2122,28 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
             </span>
           </div>
 
+          {botSignoff && (
+            <div
+              data-testid="final-review-bot-signoff"
+              className="space-y-1.5 rounded-lg border border-emerald-200 bg-white/95 p-2.5 text-[11px] text-slate-800"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <span className="font-semibold text-emerald-800">
+                  项目 Bot 自主把关审查结论
+                </span>
+                <span className="rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-[10px] text-emerald-700">
+                  第 {botSignoff.round} 轮{botSignoff.gateId ? ` · ${botSignoff.gateId}` : ""}
+                </span>
+              </div>
+              <div className="max-h-36 overflow-y-auto whitespace-pre-wrap leading-relaxed text-slate-700">
+                {botSignoff.summary}
+              </div>
+              <div className="text-[10px] text-slate-500">
+                仅作中间把关审查意见；最终是否合入或提交仍须主人亲自拍板。
+              </div>
+            </div>
+          )}
+
           {run.finalReview.overlappingFiles.length > 0 && (
             <div className="rounded-lg border border-red-200 bg-red-50 p-2 text-[11px] text-red-800">
               <div className="font-semibold">
@@ -2145,6 +2250,26 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
               </div>
             </div>
           )}
+        </div>
+      )}
+
+      {/* Read-only Bot Signoff Card on completed runs when present */}
+      {run.status === "done" && botSignoff && (
+        <div
+          data-testid="final-review-bot-signoff"
+          className="space-y-1.5 rounded-xl border border-emerald-200 bg-emerald-50/40 p-3 text-[11px] text-slate-800"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-1.5">
+            <span className="font-semibold text-emerald-800">
+              项目 Bot 自主把关审查结论
+            </span>
+            <span className="rounded bg-white px-1.5 py-0.5 font-mono text-[10px] text-emerald-700">
+              第 {botSignoff.round} 轮{botSignoff.gateId ? ` · ${botSignoff.gateId}` : ""}
+            </span>
+          </div>
+          <div className="max-h-36 overflow-y-auto whitespace-pre-wrap leading-relaxed text-slate-700">
+            {botSignoff.summary}
+          </div>
         </div>
       )}
 

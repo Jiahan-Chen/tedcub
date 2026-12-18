@@ -6,12 +6,18 @@ import type {
   WorkflowStageRuntimeState,
 } from "@chat-sop/sop-kernel/types";
 import {
+  DEFAULT_MAX_CONSECUTIVE_STAGNANT_BOT_INTERVENTIONS,
+  DEFAULT_MAX_TOTAL_REPAIR_ROUNDS,
   buildRoomsByIdMap,
   classifyWorkflowTimeBucket,
   computeWorkflowOverviewCounts,
   computeWorkflowRailIndicator,
   describeWorkflowCurrentStageAndRound,
   filterWorkflowRuns,
+  formatConvergenceFuseProgress,
+  formatConvergenceFuseReason,
+  getWorkflowBotSignoff,
+  getWorkflowConvergenceFuseInfo,
   groupWorkflowRunsByProject,
   groupWorkflowRunsByTime,
   isWorkflowNeedsHuman,
@@ -998,4 +1004,182 @@ test("mergeWorkflowRunsSnapshotByRevision preserves SSE-added runs and red-dot s
   const mergedSameRev = mergeWorkflowRunsSnapshotByRevision([sameRevNewerTs], [sameRevOlderTs]);
   assert.equal(mergedSameRev[0].status, "waiting_gate");
   assert.equal(mergedSameRev[0].activeGate?.gateId, "g-newer");
+});
+
+test("convergence fuse and bot-auto gates stay out of human red-dot, read custom thresholds, and default safely on legacy runs", () => {
+  // C08: Legacy run omitting all 1322 fields falls back to documented defaults
+  const legacyRun = makeRun({
+    runId: "wf_legacy_1322",
+    projectRoomId: "room_a",
+    status: "running",
+    currentStage: "repair",
+    currentRound: 4,
+    options: { maxRounds: 5 } as WorkflowRunState["options"],
+  });
+  const legacyFuse = getWorkflowConvergenceFuseInfo(legacyRun);
+  assert.deepEqual(legacyFuse, {
+    totalRepairRounds: 4,
+    maxTotalRepairRounds: DEFAULT_MAX_TOTAL_REPAIR_ROUNDS,
+    consecutiveStagnantBotInterventions: 0,
+    maxConsecutiveStagnantBotInterventions: DEFAULT_MAX_CONSECUTIVE_STAGNANT_BOT_INTERVENTIONS,
+    triggered: false,
+    reason: null,
+    fuseSoftRetries: 0,
+    humanOnly: false,
+  });
+  assert.equal(getWorkflowBotSignoff(legacyRun), null);
+  assert.equal(
+    describeWorkflowCurrentStageAndRound(legacyRun, true),
+    "定向返修 · 累计返修 4/15 轮 · 连续无进展干预 0/5 次",
+  );
+
+  // D01: Triggered convergence fuse with custom thresholds keeps human red-dot off
+  const fuseRun = makeRun({
+    runId: "wf_fuse_1322",
+    projectRoomId: "room_a",
+    status: "waiting_gate",
+    currentStage: "review",
+    currentRound: 12,
+    options: {
+      maxRounds: 5,
+      gateMode: "bot-auto",
+      ...({
+        maxTotalRepairRounds: 12,
+        maxConsecutiveStagnantBotInterventions: 3,
+      } as Record<string, unknown>),
+    } as WorkflowRunState["options"],
+    operationalCounters: {
+      consecutiveStagnantBotInterventions: 2,
+    } as unknown as WorkflowRunState["operationalCounters"],
+    activeGate: makeGate({
+      gateId: "gate-r12",
+      gateKind: "review",
+      humanOnly: false,
+      recommendedChoice: "summarize",
+      allowedChoices: ["fix-all", "re-review", "summarize", "stop"],
+      authority: {
+        gateMode: "bot-auto",
+        authority: "project-bot",
+        mustEscalateToHuman: false,
+        escalationReasons: [],
+        allowedBotChoices: ["summarize", "stop", "escalate"],
+        ...({
+          convergenceFuseTriggered: true,
+          convergenceFuseReason: "max_total_repair_rounds",
+          fuseSoftRetries: 1,
+        } as Record<string, unknown>),
+      } as unknown as WorkflowGateState["authority"],
+    }),
+  });
+
+  const fuseInfo = getWorkflowConvergenceFuseInfo(fuseRun);
+  assert.equal(fuseInfo.triggered, true);
+  assert.equal(fuseInfo.maxTotalRepairRounds, 12);
+  assert.equal(fuseInfo.maxConsecutiveStagnantBotInterventions, 3);
+  assert.equal(fuseInfo.consecutiveStagnantBotInterventions, 2);
+  assert.equal(fuseInfo.fuseSoftRetries, 1);
+  assert.equal(
+    formatConvergenceFuseProgress(fuseInfo, true),
+    "累计返修 12/12 轮 · 连续无进展干预 2/3 次",
+  );
+  assert.equal(
+    formatConvergenceFuseReason(fuseInfo.reason, true),
+    "已达累计返修上限",
+  );
+  assert.equal(
+    formatConvergenceFuseReason("max_consecutive_stagnant_bot_interventions", true),
+    "已达连续无进展干预上限",
+  );
+  assert.equal(isWorkflowNeedsHuman(fuseRun), false);
+  assert.equal(isWorkflowRunningOrAutoGate(fuseRun), true);
+  assert.deepEqual(computeWorkflowRailIndicator([fuseRun]), {
+    tone: "running",
+    needsHumanCount: 0,
+    runningCount: 1,
+  });
+  assert.equal(
+    describeWorkflowCurrentStageAndRound(fuseRun, true),
+    "防烧光收口审查中 · 累计返修 12/12 轮 · 连续无进展干预 2/3 次",
+  );
+
+  // Normal bot-auto gate vs real human hard boundary
+  const normalBotGate = makeRun({
+    runId: "wf_bot_auto_gate",
+    projectRoomId: "room_a",
+    status: "waiting_gate",
+    currentStage: "review",
+    currentRound: 6,
+    options: {
+      maxRounds: 5,
+      ...({
+        maxTotalRepairRounds: 15,
+        maxConsecutiveStagnantBotInterventions: 5,
+      } as Record<string, unknown>),
+    } as WorkflowRunState["options"],
+    operationalCounters: {
+      consecutiveStagnantBotInterventions: 1,
+    } as unknown as WorkflowRunState["operationalCounters"],
+    activeGate: makeGate({
+      gateId: "gate-r6",
+      gateKind: "review",
+      humanOnly: false,
+      allowedChoices: ["fix-all", "summarize", "stop"],
+    }),
+  });
+  assert.equal(isWorkflowNeedsHuman(normalBotGate), false);
+  assert.equal(
+    describeWorkflowCurrentStageAndRound(normalBotGate, true),
+    "项目 Bot 自主把关 · 累计返修 6/15 轮 · 连续无进展干预 1/5 次",
+  );
+
+  const humanHardBoundary = makeRun({
+    runId: "wf_human_hard",
+    projectRoomId: "room_a",
+    status: "waiting_gate",
+    currentStage: "review",
+    currentRound: 6,
+    activeGate: makeGate({
+      gateId: "gate-escalated",
+      gateKind: "review",
+      humanOnly: true,
+      allowedChoices: ["fix-all", "summarize", "stop"],
+    }),
+  });
+  assert.equal(isWorkflowNeedsHuman(humanHardBoundary), true);
+  assert.equal(
+    describeWorkflowCurrentStageAndRound(humanHardBoundary, true),
+    "待主人处理 · 第 6/5 轮",
+  );
+
+  // D02: botSignoff parsing and awaiting_final_review description
+  const signedFinalRun = makeRun({
+    runId: "wf_signed_final",
+    projectRoomId: "room_a",
+    status: "awaiting_final_review",
+    currentStage: "summary",
+    currentRound: 8,
+    finalReview: {
+      summarySubRoomId: null,
+      overlappingFiles: [],
+      finalizedBy: null,
+      finalizedAt: null,
+      summaryExcerpt: "总结摘要",
+      ...({
+        botSignoff: {
+          decidedAt: "2026-12-18T14:30:00.000Z",
+          round: 8,
+          gateId: "gate-r8",
+          summary: "核心验收与回归单测均已通过，剩余项为宿主机环境限制，已列入总审风险说明。",
+        },
+      } as Record<string, unknown>),
+    } as WorkflowRunState["finalReview"],
+  });
+  const signoff = getWorkflowBotSignoff(signedFinalRun);
+  assert.ok(signoff);
+  assert.equal(signoff.round, 8);
+  assert.equal(signoff.gateId, "gate-r8");
+  assert.equal(
+    describeWorkflowCurrentStageAndRound(signedFinalRun, true),
+    "待提交前总审 · Bot 已把关 · 共 8 轮",
+  );
 });
