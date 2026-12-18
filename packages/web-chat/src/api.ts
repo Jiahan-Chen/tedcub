@@ -116,6 +116,20 @@ import type {
 } from "@chat-sop/provider-plugins";
 import type { TrafficLightSnapshot } from "@chat-sop/harness-pi";
 
+export interface CreatedEmployeeDefaultLlm {
+  mode: string;
+  model: string;
+  effort?: string;
+}
+
+export interface GovernanceWorkspaceConfig extends WorkspaceGovernanceConfig {
+  createdEmployeeDefaultLlm?: CreatedEmployeeDefaultLlm | null;
+}
+
+export type GovernanceHarnessAuthPolicy = Omit<HarnessAuthPolicy, "governance"> & {
+  governance?: GovernanceWorkspaceConfig;
+};
+
 export type { TrafficLightSnapshot };
 
 export {
@@ -557,7 +571,7 @@ export interface HealthInfo {
     approvalPolicy: string;
     allowedDirectoriesCount: number;
     pendingCount: number;
-    governance?: WorkspaceGovernanceConfig;
+    governance?: GovernanceWorkspaceConfig;
   };
   trafficLight?: TrafficLightSnapshot;
   sopCore: UpstreamCoreStatus;
@@ -1546,6 +1560,7 @@ export const api = {
     goal?: string;
     leadPersonaId?: string;
     personaIds: string[];
+    preferredLlm?: VirtualRoom["preferredLlm"] | null;
   }) =>
     jsonFetch<{ room: VirtualRoom; rooms: VirtualRoom[] }>("/api/groups", {
       method: "POST",
@@ -2494,7 +2509,7 @@ export const api = {
 
   getAuthPolicy: () =>
     jsonFetch<{
-      policy: HarnessAuthPolicy;
+      policy: GovernanceHarnessAuthPolicy;
       managers?: Array<{
         roomId: string;
         name: string;
@@ -2510,10 +2525,13 @@ export const api = {
     }>("/api/auth/policy"),
 
   updateAuthPolicy: (
-    patch: Partial<HarnessAuthPolicy> & { applyPresetOnly?: PermissionProfilePreset },
+    patch: Omit<Partial<HarnessAuthPolicy>, "governance"> & {
+      governance?: Partial<GovernanceWorkspaceConfig>;
+      applyPresetOnly?: PermissionProfilePreset;
+    },
   ) =>
     jsonFetch<{
-      policy: HarnessAuthPolicy;
+      policy: GovernanceHarnessAuthPolicy;
       managers?: Array<{
         roomId: string;
         name: string;
