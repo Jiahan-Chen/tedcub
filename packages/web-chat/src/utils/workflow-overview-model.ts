@@ -465,11 +465,51 @@ export function describeWorkflowCurrentStageAndRound(
 
   if (run.status === "waiting_gate") {
     const gateKind = run.activeGate?.gateKind as
-      | (WorkflowGateKind | "host_verification")
+      | (WorkflowGateKind | "host_verification" | "bot_intervention")
       | undefined;
     if (gateKind === "host_verification") {
       const hostLabel = isZh ? "待宿主验证" : "Host Verification";
       return `${hostLabel} · ${roundPart}`;
+    }
+    if (gateKind === "bot_intervention") {
+      const authority = run.activeGate?.authority as
+        | {
+            mustEscalateToHuman?: boolean;
+            botInterventionsUsed?: number;
+            maxBotInterventions?: number;
+          }
+        | undefined;
+      const counters = run.operationalCounters as
+        | { botInterventionsUsed?: number }
+        | undefined;
+      const options = run.options as { maxBotInterventions?: number } | undefined;
+      const rawMax = authority?.maxBotInterventions ?? options?.maxBotInterventions;
+      const max =
+        typeof rawMax === "number" && Number.isFinite(rawMax) && rawMax >= 0
+          ? Math.floor(rawMax)
+          : 3;
+      const rawUsed = authority?.botInterventionsUsed ?? counters?.botInterventionsUsed;
+      const used =
+        typeof rawUsed === "number" && Number.isFinite(rawUsed) && rawUsed >= 0
+          ? Math.floor(rawUsed)
+          : 0;
+      const isHumanOnly = Boolean(run.activeGate?.humanOnly || authority?.mustEscalateToHuman);
+      if (isHumanOnly) {
+        const escalatedLabel = isZh
+          ? `干预已升级主人（已用 ${used}/${max} 次）`
+          : `Escalated to Human (${used}/${max})`;
+        return `${escalatedLabel} · ${roundPart}`;
+      }
+      const current = max > 0 ? Math.min(used + 1, max) : 0;
+      const botLabel =
+        max > 0 && used < max
+          ? isZh
+            ? `项目 bot 诊断干预中（第 ${current}/${max} 次）`
+            : `Bot Intervening (${current}/${max})`
+          : isZh
+            ? "项目 bot 诊断干预中"
+            : "Bot Intervening";
+      return `${botLabel} · ${roundPart}`;
     }
   }
 
@@ -557,4 +597,80 @@ export function mergeWorkflowStageLivePatch(
           : undefined,
     startedAt: incoming.startedAt,
   };
+}
+
+function parseTimestampMs(iso: string | undefined): number | null {
+  if (!iso) return null;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function isIncomingRevisionStale(
+  existing: WorkflowRunState | undefined,
+  incoming: WorkflowRunState,
+): boolean {
+  if (!existing) return false;
+  const existingRev = typeof existing.revision === "number" ? existing.revision : null;
+  const incomingRev = typeof incoming.revision === "number" ? incoming.revision : null;
+  if (existingRev !== null && incomingRev !== null) {
+    if (incomingRev < existingRev) return true;
+    if (incomingRev > existingRev) return false;
+  }
+  const existingUpdatedMs = parseTimestampMs(existing.updatedAt);
+  const incomingUpdatedMs = parseTimestampMs(incoming.updatedAt);
+  if (existingUpdatedMs !== null && incomingUpdatedMs !== null) {
+    return incomingUpdatedMs < existingUpdatedMs;
+  }
+  return false;
+}
+
+/** Merge a single workflow_run_updated event without letting an older revision clobber newer state. */
+export function mergeWorkflowRunByRevision(
+  prev: readonly WorkflowRunState[],
+  incoming: WorkflowRunState,
+): WorkflowRunState[] {
+  const idx = prev.findIndex((r) => r.runId === incoming.runId);
+  if (idx === -1) return [incoming, ...prev];
+  if (isIncomingRevisionStale(prev[idx], incoming)) {
+    return prev.slice();
+  }
+  const next = prev.slice();
+  next[idx] = incoming;
+  return next;
+}
+
+/**
+ * Merge a snapshot list by runId without dropping runs already received via SSE
+ * when an older HTTP snapshot arrives late, keeping the newer version per runId.
+ */
+export function mergeWorkflowRunsSnapshotByRevision(
+  prev: readonly WorkflowRunState[],
+  incoming: readonly WorkflowRunState[],
+): WorkflowRunState[] {
+  if (prev.length === 0) return incoming.slice();
+
+  const mergedIncoming = new Map<string, WorkflowRunState>();
+  for (const run of incoming) {
+    const seen = mergedIncoming.get(run.runId);
+    if (!seen || !isIncomingRevisionStale(seen, run)) {
+      mergedIncoming.set(run.runId, run);
+    }
+  }
+
+  const prevById = new Map<string, WorkflowRunState>();
+  const retainedFromPrev: WorkflowRunState[] = [];
+  for (const run of prev) {
+    prevById.set(run.runId, run);
+    if (!mergedIncoming.has(run.runId)) {
+      retainedFromPrev.push(run);
+    }
+  }
+
+  const mergedFromIncoming: WorkflowRunState[] = [];
+  for (const run of mergedIncoming.values()) {
+    const existing = prevById.get(run.runId);
+    mergedFromIncoming.push(isIncomingRevisionStale(existing, run) ? existing! : run);
+  }
+
+  return [...retainedFromPrev, ...mergedFromIncoming];
 }

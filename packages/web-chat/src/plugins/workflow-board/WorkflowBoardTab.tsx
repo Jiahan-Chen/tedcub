@@ -11,6 +11,9 @@ import { compareWorkflowRuns, isWorkflowNeedsHuman } from "../../utils/workflow-
 import {
   ACTIVE_WORKFLOW_STATUSES,
   HOST_VERIFICATION_READY_HINT_ZH,
+  formatBotInterventionBadgeLabel,
+  getBotInterventionQuota,
+  isRunWaitingBotIntervention,
   isRunWaitingHostVerification,
   runStatusBadge,
   type WorkflowStageLivePatch,
@@ -220,11 +223,21 @@ export const WorkflowBoardTab: React.FC<{
               const isSelected = selectedRun?.runId === run.runId;
               const needsHuman = isWorkflowNeedsHuman(run);
               const waitingHost = isRunWaitingHostVerification(run);
+              const waitingBotIntervention = isRunWaitingBotIntervention(run);
+              const botInterventionQuota = waitingBotIntervention
+                ? getBotInterventionQuota(run)
+                : null;
               return (
                 <button
                   key={run.runId}
                   type="button"
-                  title={waitingHost ? HOST_VERIFICATION_READY_HINT_ZH : run.task}
+                  title={
+                    waitingHost
+                      ? HOST_VERIFICATION_READY_HINT_ZH
+                      : waitingBotIntervention && botInterventionQuota
+                        ? formatBotInterventionBadgeLabel(botInterventionQuota, true)
+                        : run.task
+                  }
                   onClick={() => setSelectedRunId(run.runId)}
                   className={`flex shrink-0 items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] transition-colors ${
                     isSelected
@@ -236,7 +249,7 @@ export const WorkflowBoardTab: React.FC<{
                     className={`h-2 w-2 rounded-full ${
                       needsHuman
                         ? "animate-pulse bg-rose-500"
-                        : run.status === "running"
+                        : run.status === "running" || (waitingBotIntervention && !needsHuman)
                           ? "animate-pulse bg-sky-500"
                           : "bg-amber-400"
                     }`}
@@ -252,6 +265,21 @@ export const WorkflowBoardTab: React.FC<{
                       }`}
                     >
                       {needsHuman ? "宿主验证·接管" : "待宿主验证"}
+                    </span>
+                  )}
+                  {waitingBotIntervention && botInterventionQuota && (
+                    <span
+                      className={`rounded px-1 py-0.2 text-[9.5px] font-medium ${
+                        needsHuman
+                          ? "bg-rose-100 text-rose-700"
+                          : "bg-sky-100 text-sky-700"
+                      }`}
+                    >
+                      {needsHuman
+                        ? "干预·待接管"
+                        : botInterventionQuota.max > 0 && !botInterventionQuota.exhausted
+                          ? `bot 干预 ${botInterventionQuota.current}/${botInterventionQuota.max}`
+                          : "bot 干预中"}
                     </span>
                   )}
                 </button>

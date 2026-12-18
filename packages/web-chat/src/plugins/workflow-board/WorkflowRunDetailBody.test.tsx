@@ -11,7 +11,11 @@ import type {
   WorkflowRunState,
   WorkflowStageRuntimeState,
 } from "@chat-sop/sop-kernel/types";
-import { api } from "../../api";
+import {
+  api,
+  type WorkflowBotInterventionRecord,
+  type WorkflowBotInterventionTrigger,
+} from "../../api";
 import { WorkflowOverviewStage } from "../../components/WorkflowOverviewStage";
 import { WorkflowBoardTab } from "./WorkflowBoardTab";
 import {
@@ -20,8 +24,12 @@ import {
   extractCleanupConfirmationWarnings,
 } from "./WorkflowRunDetailBody";
 import {
+  formatBotInterventionBadgeLabel,
+  getBotInterventionQuota,
+  getGateAllowedChoices,
   getLongTaskIsolationMode,
   longTaskIsolationBadge,
+  validateInterventionPrepareInput,
 } from "./workflow-view-helpers";
 
 // ---------------------------------------------------------------------------
@@ -204,6 +212,9 @@ class MiniElement extends MiniNode {
   private _value = "";
   checked = false;
   disabled = false;
+  selected = false;
+  defaultSelected = false;
+  multiple = false;
   type = "";
 
   constructor(tagName: string, doc: MiniDocument, ns = "http://www.w3.org/1999/xhtml") {
@@ -212,11 +223,22 @@ class MiniElement extends MiniNode {
     this.namespaceURI = ns;
   }
 
+  get options(): MiniElement[] {
+    return this.childNodes.filter(
+      (child): child is MiniElement => child instanceof MiniElement && child.tagName === "OPTION",
+    );
+  }
+
   get value(): string {
     return this._value;
   }
   set value(val: string) {
     this._value = String(val);
+    if (this.tagName === "SELECT") {
+      for (const opt of this.options) {
+        opt.selected = opt.value === this._value;
+      }
+    }
   }
 
   get className(): string {
@@ -1783,4 +1805,1533 @@ test("WorkflowRunDetailBody probes managed long tasks with server tasks schema, 
       globalThis.fetch = origFetch;
     }
   });
+});
+
+// ---------------------------------------------------------------------------
+// Bot Intervention Gate, Escalation Root Cause & Strict API Mock Regressions
+// ---------------------------------------------------------------------------
+
+function makeBotInterventionRun(overrides?: {
+  runId?: string;
+  gateId?: string;
+  task?: string;
+  humanOnly?: boolean;
+  used?: number;
+  max?: number;
+  remaining?: number;
+  allowedChoices?: string[];
+  triggers?: WorkflowBotInterventionTrigger[];
+  rootCauseReport?: string;
+  escalationReasons?: string[];
+  botInterventions?: WorkflowBotInterventionRecord[];
+  status?: WorkflowRunState["status"];
+}): WorkflowRunState {
+  const runId = overrides?.runId ?? "wf_bot_int_1";
+  const gateId = overrides?.gateId ?? "gate-intervention-r2";
+  const used = overrides?.used ?? 1;
+  const max = overrides?.max ?? 3;
+  const remaining = overrides?.remaining ?? Math.max(0, max - used);
+  const humanOnly = overrides?.humanOnly ?? false;
+  const triggers = overrides?.triggers ?? ["stagnant", "persistent_blocker"];
+  const allowedChoices = overrides?.allowedChoices ?? [
+    "instruct-backend",
+    "instruct-frontend",
+    "instruct-contract",
+    "fix-all",
+    "re-review",
+    "summarize",
+    "escalate",
+    "stop",
+  ];
+  const base = makeCleanableRun(
+    runId,
+    overrides?.task ?? "双端返修接口对齐任务",
+    "2026-12-18T12:30:00.000Z",
+  );
+  const status = overrides?.status ?? "waiting_gate";
+
+  return {
+    ...base,
+    options: {
+      ...base.options,
+      gateMode: "bot-auto",
+      ...({
+        repairParallelMode: "serial_on_both",
+        sharedContractPaths: ["packages/shared"],
+        botInterventionAfterRound: 2,
+        maxBotInterventions: max,
+      } as Record<string, unknown>),
+    },
+    status,
+    currentStage: status === "awaiting_final_review" ? "summary" : "review",
+    currentRound: 2,
+    operationalCounters: {
+      botAutoHandoffRetriesUsed: 0,
+      botAutoLongTaskContinuesUsed: 0,
+      ...({ botInterventionsUsed: used } as Record<string, unknown>),
+    },
+    ...({
+      botInterventions: overrides?.botInterventions,
+    } as Record<string, unknown>),
+    activeGate:
+      status === "waiting_gate"
+        ? {
+            gateId,
+            gateKind: "bot_intervention" as WorkflowGateState["gateKind"],
+            round: 2,
+            reason: humanOnly
+              ? "自主干预已达上限，需主人结合根因报告拍板"
+              : "连续 2 轮停滞且同位阻断未消，已静默唤醒项目 bot 诊断",
+            humanOnly,
+            recommendedChoice: "re-review" as WorkflowGateState["recommendedChoice"],
+            allowedChoices: allowedChoices as WorkflowGateState["allowedChoices"],
+            summary: "分页参数不一致导致集成失败",
+            blockingCount: 1,
+            noteCount: 0,
+            openedAt: "2026-12-18T12:30:00.000Z",
+            ...({
+              interventionTriggers: triggers,
+              rootCauseReport: overrides?.rootCauseReport,
+            } as Record<string, unknown>),
+            authority: {
+              gateMode: "bot-auto",
+              authority: humanOnly ? "human" : "project-bot",
+              mustEscalateToHuman: humanOnly,
+              escalationReasons:
+                overrides?.escalationReasons ??
+                (humanOnly ? ["项目 bot 自主干预次数已达上限（3/3）"] : []),
+              allowedBotChoices: humanOnly
+                ? []
+                : ([
+                    "instruct-backend",
+                    "instruct-frontend",
+                    "fix-all",
+                    "re-review",
+                    "stop",
+                  ] as WorkflowGateState["allowedChoices"]),
+              recommendedAction: "re-review",
+              recommendedReason: "定位并修复 worktree 卡点后提交直接复审",
+              ...({
+                botInterventionsUsed: used,
+                maxBotInterventions: max,
+                botInterventionsRemaining: remaining,
+              } as Record<string, unknown>),
+            },
+          }
+        : null,
+    finalReview:
+      status === "awaiting_final_review"
+        ? {
+            summarySubRoomId: "sub_summary_1",
+            summaryExcerpt: "所有阻断已清零，等待主人提交前总审。",
+            overlappingFiles: [],
+            finalizedBy: null,
+            finalizedAt: null,
+          }
+        : base.finalReview,
+  };
+}
+
+function createStrictWorkflowFetchMock(handlers: {
+  onStart?: (body: Record<string, unknown>) => Response | Promise<Response>;
+  onGate?: (runId: string, body: Record<string, unknown>) => Response | Promise<Response>;
+}) {
+  const START_REQUIRED_KEYS = new Set(["projectRoomId", "projectRoot", "task"]);
+  const START_ALLOWED_KEYS = new Set([
+    "projectRoomId",
+    "projectRoot",
+    "task",
+    "constraints",
+    "proposalId",
+    "profile",
+    "useWorktree",
+    "baseRef",
+    "maxRounds",
+    "gateMode",
+    "maxBotAutoGateRounds",
+    "maxBotAutoHandoffRetries",
+    "maxBotAutoLongTaskContinues",
+    "maxBotAutoHostReReviews",
+    "repairParallelMode",
+    "sharedContractPaths",
+    "botInterventionAfterRound",
+    "maxBotInterventions",
+    "skillMode",
+    "skills",
+    "skipFrontend",
+    "skipBackend",
+    "hostAccess",
+    "extraAllowedDirectories",
+    "reviewLoopbackUrls",
+  ]);
+  const GATE_REQUIRED_KEYS = new Set(["gateId", "choice", "decidedBy"]);
+  const GATE_ALLOWED_KEYS = new Set([
+    "gateId",
+    "choice",
+    "decidedBy",
+    "reason",
+    "switchModel",
+    "interventionEdits",
+    "interventionTests",
+  ]);
+  const EDIT_REQUIRED_KEYS = new Set(["role", "file", "before", "after"]);
+  const EDIT_ALLOWED_KEYS = new Set(["role", "file", "before", "after"]);
+  const TEST_ALLOWED_KEYS = new Set(["backend", "frontend"]);
+
+  const validateStrictObject = (
+    body: Record<string, unknown>,
+    requiredKeys: Set<string>,
+    allowedKeys: Set<string>,
+  ): string | null => {
+    for (const key of requiredKeys) {
+      if (!(key in body) || body[key] === undefined || body[key] === null || body[key] === "") {
+        return `Missing required field: ${key}`;
+      }
+    }
+    for (const key of Object.keys(body)) {
+      if (!allowedKeys.has(key)) {
+        return `Unknown field rejected by strict schema: ${key}`;
+      }
+    }
+    return null;
+  };
+
+  const validateInterventionPayload = (body: Record<string, unknown>): string | null => {
+    if ("interventionEdits" in body && body.interventionEdits !== undefined) {
+      if (!Array.isArray(body.interventionEdits) || body.interventionEdits.length === 0) {
+        return "Invalid field: interventionEdits must be a non-empty array";
+      }
+      for (const item of body.interventionEdits) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) {
+          return "Invalid field: interventionEdits entry must be an object";
+        }
+        const editErr = validateStrictObject(
+          item as Record<string, unknown>,
+          EDIT_REQUIRED_KEYS,
+          EDIT_ALLOWED_KEYS,
+        );
+        if (editErr) return editErr;
+      }
+    }
+    if ("interventionTests" in body && body.interventionTests !== undefined) {
+      if (
+        !body.interventionTests ||
+        typeof body.interventionTests !== "object" ||
+        Array.isArray(body.interventionTests)
+      ) {
+        return "Invalid field: interventionTests must be an object";
+      }
+      for (const key of Object.keys(body.interventionTests as Record<string, unknown>)) {
+        if (!TEST_ALLOWED_KEYS.has(key)) {
+          return `Unknown field rejected by strict schema: interventionTests.${key}`;
+        }
+      }
+    }
+    return null;
+  };
+
+  return (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method || "GET").toUpperCase();
+    const body = init?.body
+      ? (JSON.parse(String(init.body)) as Record<string, unknown>)
+      : ({} as Record<string, unknown>);
+
+    if (url === "/api/workflows/runs" && method === "POST") {
+      const err = validateStrictObject(body, START_REQUIRED_KEYS, START_ALLOWED_KEYS);
+      if (err) {
+        return new Response(JSON.stringify({ error: err }), {
+          status: 400,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (handlers.onStart) return await handlers.onStart(body);
+    }
+
+    const gateMatch = url.match(/^\/api\/workflows\/runs\/([^/]+)\/gate$/);
+    if (gateMatch && method === "POST") {
+      const err =
+        validateStrictObject(body, GATE_REQUIRED_KEYS, GATE_ALLOWED_KEYS) ||
+        validateInterventionPayload(body);
+      if (err) {
+        return new Response(JSON.stringify({ error: err }), {
+          status: 400,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (handlers.onGate) {
+        return await handlers.onGate(decodeURIComponent(gateMatch[1]), body);
+      }
+    }
+
+    return new Response(JSON.stringify({ error: `Unexpected ${method} ${url}` }), {
+      status: 404,
+      headers: { "Content-Type": "application/json" },
+    });
+  }) as typeof fetch;
+}
+
+function findElementByAriaLabel(root: MiniElement, label: string): MiniElement | undefined {
+  let found: MiniElement | undefined;
+  const walk = (node: MiniNode) => {
+    if (found) return;
+    if (node instanceof MiniElement && node.getAttribute("aria-label") === label) {
+      found = node;
+      return;
+    }
+    for (const child of node.childNodes) walk(child);
+  };
+  walk(root);
+  return found;
+}
+
+/**
+ * Stateful simulator faithfully mirroring backend WorkflowRunner.answerGate + verifyIntervention
+ * two-step protocol for bot_intervention re-review:
+ * - Step 1 (with interventionEdits / interventionTests) -> 202 with passed verification receipt on current gate
+ * - Step 2 (without edits/tests) -> requires current gate passed receipt & unchanged disk, else 409; valid -> 200
+ */
+function createBotInterventionRunnerStateMachine(initialRun: WorkflowRunState) {
+  let currentRun: WorkflowRunState = structuredClone(initialRun);
+  let diskDrifted = false;
+  const calls: Array<{ runId: string; body: Record<string, unknown>; statusCode: number }> = [];
+
+  const ensureActiveRecord = (gateId: string): WorkflowBotInterventionRecord => {
+    const existingList = (
+      currentRun as WorkflowRunState & { botInterventions?: WorkflowBotInterventionRecord[] }
+    ).botInterventions;
+    const list: WorkflowBotInterventionRecord[] = Array.isArray(existingList) ? existingList : [];
+    (currentRun as WorkflowRunState & { botInterventions?: WorkflowBotInterventionRecord[] }).botInterventions =
+      list;
+    let rec = list.find((item) => item.gateId === gateId && !item.resolvedAt);
+    if (!rec) {
+      rec = {
+        gateId,
+        round: currentRun.activeGate?.round ?? currentRun.currentRound,
+        triggers: ["stagnant"],
+        openedAt: currentRun.activeGate?.openedAt ?? new Date().toISOString(),
+      };
+      list.push(rec);
+    }
+    return rec;
+  };
+
+  return {
+    getRun: () => structuredClone(currentRun),
+    getCalls: () => calls,
+    setDiskDrifted: (drifted: boolean) => {
+      diskDrifted = drifted;
+    },
+    reopenHumanGate: (nextGateId: string, reason = "越权后重开主人专属关口") => {
+      if (!currentRun.activeGate) return;
+      currentRun = {
+        ...currentRun,
+        revision: (currentRun.revision ?? 1) + 1,
+        activeGate: {
+          ...currentRun.activeGate,
+          gateId: nextGateId,
+          humanOnly: true,
+          reason,
+          openedAt: new Date().toISOString(),
+          authority: currentRun.activeGate.authority
+            ? {
+                ...currentRun.activeGate.authority,
+                authority: "human",
+                mustEscalateToHuman: true,
+                allowedBotChoices: [],
+              }
+            : undefined,
+        },
+      };
+      ensureActiveRecord(nextGateId);
+    },
+    handleGate: (runId: string, body: Record<string, unknown>): Response => {
+      const reply = (statusCode: number, payload: Record<string, unknown>) => {
+        calls.push({ runId, body: structuredClone(body), statusCode });
+        return new Response(JSON.stringify(payload), {
+          status: statusCode,
+          headers: { "Content-Type": "application/json" },
+        });
+      };
+
+      const gate = currentRun.activeGate;
+      if (currentRun.status !== "waiting_gate" || !gate) {
+        return reply(409, { ok: false, statusCode: 409, message: "当前没有打开的关口。" });
+      }
+      if (body.gateId !== gate.gateId) {
+        return reply(409, {
+          ok: false,
+          statusCode: 409,
+          message: `关口 ID 不匹配：当前为 ${gate.gateId}，收到 ${String(body.gateId)}。`,
+          run: structuredClone(currentRun),
+        });
+      }
+      const reason = typeof body.reason === "string" ? body.reason.trim() : "";
+      if (body.choice !== "stop" && !reason) {
+        return reply(400, {
+          ok: false,
+          statusCode: 400,
+          message: "干预动作需要在 reason 中提供根因与处理依据。",
+        });
+      }
+
+      const prepare = body.interventionEdits !== undefined || body.interventionTests !== undefined;
+      if (prepare && body.choice !== "re-review") {
+        return reply(400, {
+          ok: false,
+          statusCode: 400,
+          message: "定向验证仅用于干预关口的直接复审。",
+        });
+      }
+
+      if (body.choice === "re-review") {
+        const record = ensureActiveRecord(gate.gateId);
+        if (prepare) {
+          if (record.verification?.status === "passed" || record.verification?.status === "running") {
+            return reply(409, {
+              ok: false,
+              statusCode: 409,
+              message: "当前关口无法准备新的直接修复，请核对已有回执或选择定向返修。",
+              run: structuredClone(currentRun),
+            });
+          }
+          const edits = body.interventionEdits as Array<{
+            role: "backend" | "frontend";
+            file: string;
+            before: string;
+            after: string;
+          }>;
+          const tests = (body.interventionTests ?? {}) as {
+            backend?: string[];
+            frontend?: string[];
+          };
+          const touchedRoles = [...new Set(edits.map((e) => e.role))];
+          for (const role of touchedRoles) {
+            const roleTests = tests[role];
+            if (!Array.isArray(roleTests) || roleTests.length === 0) {
+              return reply(409, {
+                ok: false,
+                statusCode: 409,
+                message: "每个实际改动端需要提供 1 至 8 个定向测试文件。",
+                run: structuredClone(currentRun),
+              });
+            }
+          }
+          record.verification = {
+            status: "passed",
+            files: edits.map((e, idx) => ({
+              role: e.role,
+              path: e.file,
+              sha256: `sha256_${gate.gateId}_${idx}_verified`,
+            })),
+            checks: touchedRoles.map((role) => ({
+              role,
+              testFiles: tests[role]!,
+              testFileDigests: tests[role]!.map((_, idx) => `test_digest_${idx}`),
+              passed: true,
+              testsPassed: tests[role]!.length,
+              checkedAt: "2026-12-18T13:50:00.000Z",
+            })),
+          };
+          currentRun.revision = (currentRun.revision ?? 1) + 1;
+          return reply(202, {
+            ok: true,
+            statusCode: 202,
+            message: `定向测试已通过，请使用同一 gateId 提交直接复审。回执：${JSON.stringify(record.verification.checks)}`,
+            run: structuredClone(currentRun),
+          });
+        }
+
+        if (record.verification?.status !== "passed" || diskDrifted) {
+          return reply(409, {
+            ok: false,
+            statusCode: 409,
+            message:
+              "直接复审需要当前关口实际改动与通过的定向测试回执，请先提交替换和测试文件，或选择定向返修。",
+            run: structuredClone(currentRun),
+          });
+        }
+
+        record.choice = "re-review";
+        record.decidedBy = "human";
+        record.reason = reason;
+        record.resolvedAt = "2026-12-18T13:51:00.000Z";
+        currentRun.status = "running";
+        currentRun.activeGate = null;
+        currentRun.revision = (currentRun.revision ?? 1) + 1;
+        return reply(200, {
+          ok: true,
+          statusCode: 200,
+          message: "已提交直接复审",
+          run: structuredClone(currentRun),
+        });
+      }
+
+      return reply(200, {
+        ok: true,
+        statusCode: 200,
+        message: `accepted ${String(body.choice)}`,
+        run: structuredClone(currentRun),
+      });
+    },
+  };
+}
+
+test("WorkflowRunDetailBody renders auto bot_intervention badge, collapsible records, suppresses summarize, and enforces two-step 202->200 re-review takeover", async () => {
+  await withMiniDom(async (_doc, container) => {
+    const initialRun = makeBotInterventionRun({
+      used: 1,
+      max: 3,
+      remaining: 2,
+      humanOnly: false,
+      triggers: ["stagnant", "persistent_blocker"],
+      allowedChoices: [
+        "instruct-backend",
+        "instruct-frontend",
+        "fix-all",
+        "re-review",
+        "summarize",
+        "escalate",
+        "stop",
+      ],
+      botInterventions: [
+        {
+          gateId: "gate-intervention-r1",
+          round: 1,
+          triggers: ["auto_round_threshold"],
+          openedAt: "2026-12-18T12:15:00.000Z",
+          resolvedAt: "2026-12-18T12:18:00.000Z",
+          decidedBy: "project-bot",
+          choice: "re-review",
+          diagnosis: "前端发送 offset 字段，后端严格校验只接收 cursor。",
+          reason: "已在前端 worktree 改用 cursor 并补齐严格校验单测。",
+          changedFiles: {
+            backend: [],
+            frontend: ["packages/web-chat/src/api.ts"],
+          },
+          reviewResult: {
+            round: 2,
+            verdict: "CHANGES_REQUESTED",
+            blockingCount: 1,
+            summary: "分页已对齐，剩余排序边界问题",
+          },
+        },
+      ],
+    });
+
+    // Helper unit assertions
+    const allowed = getGateAllowedChoices(initialRun.activeGate);
+    assert.ok(allowed.includes("re-review"), "bot_intervention must allow re-review");
+    assert.equal(allowed.includes("summarize"), false, "bot_intervention must forbid summarize");
+    const quota = getBotInterventionQuota(initialRun);
+    assert.equal(quota.current, 2);
+    assert.equal(
+      formatBotInterventionBadgeLabel(quota, true),
+      "项目 bot 诊断干预中（第 2/3 次）",
+    );
+
+    const runnerMachine = createBotInterventionRunnerStateMachine(initialRun);
+    let resolveStep1!: (res: Response) => void;
+    let step1Inflight = true;
+    let refreshCount = 0;
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = createStrictWorkflowFetchMock({
+      onGate: (runId, body) => {
+        if (step1Inflight) {
+          step1Inflight = false;
+          const resp = runnerMachine.handleGate(runId, body);
+          return new Promise<Response>((resolve) => {
+            resolveStep1 = () => resolve(resp);
+          });
+        }
+        return runnerMachine.handleGate(runId, body);
+      },
+    });
+
+    let root: Root | null = null;
+    const renderLatestSync = () => {
+      root!.render(
+        <WorkflowRunDetailBody
+          run={runnerMachine.getRun()}
+          liveStageByKey={{}}
+          showOverviewHeader
+          onOpenStageSubRoom={() => {}}
+          onRefreshRuns={async () => {
+            refreshCount += 1;
+            renderLatestSync();
+          }}
+        />,
+      );
+    };
+    const renderLatest = async () => {
+      await act(async () => {
+        renderLatestSync();
+      });
+    };
+
+    try {
+      root = createRoot(container as unknown as Element);
+      await renderLatest();
+
+      // Badge & trigger labels
+      assert.ok(
+        container.textContent.includes("项目 bot 诊断干预中（第 2/3 次）"),
+        "expected current/max bot intervention badge",
+      );
+      assert.ok(container.textContent.includes("连续停滞"));
+      assert.ok(container.textContent.includes("同位久修未消"));
+
+      // Must NEVER render summarize even when malformed allowedChoices includes it
+      assert.equal(
+        findButtonsByText(container, "进入最终总结").length,
+        0,
+        "bot_intervention must never render summarize button",
+      );
+
+      // Collapsible bot intervention records accordion starts collapsed for non-humanOnly
+      const accordionBtn = findButtonsByText(container, "项目 bot 干预记录 (1)")[0];
+      assert.ok(accordionBtn, "expected bot intervention history accordion button");
+      assert.equal(accordionBtn.getAttribute("aria-expanded"), "false");
+      assert.equal(container.textContent.includes("前端发送 offset 字段"), false);
+
+      await act(async () => {
+        accordionBtn.click();
+      });
+      assert.equal(accordionBtn.getAttribute("aria-expanded"), "true");
+      assert.ok(container.textContent.includes("前端发送 offset 字段"));
+      assert.ok(container.textContent.includes("packages/web-chat/src/api.ts"));
+      assert.ok(container.textContent.includes("复审第 2 轮 · CHANGES_REQUESTED"));
+
+      // Open re-review takeover panel
+      const reReviewBtn = findButtonsByText(container, "直接复审")[0];
+      assert.ok(reReviewBtn, "expected re-review takeover button");
+      await act(async () => {
+        reReviewBtn.click();
+      });
+
+      const confirmBtn = findButtonsByText(container, "确认直接复审")[0];
+      assert.ok(confirmBtn);
+      assert.equal(confirmBtn.disabled, true, "re-review submit must stay disabled when empty");
+
+      // Plain text reason ALONE must NEVER enable confirm (no plain-text bypass!)
+      const reasonTextarea = findElementsByTag(container, "textarea")[0];
+      await act(async () => {
+        setElementValue(reasonTextarea, "根因已定位，通过受控替换修复排序边界并跑通定向单测");
+      });
+      assert.equal(
+        confirmBtn.disabled,
+        true,
+        "plain text reason without passed verification receipt must NOT enable confirm re-review",
+      );
+      assert.ok(
+        findElementByTestId(container, "bot-intervention-prepare-form"),
+        "expected controlled prepare form when no passed receipt exists",
+      );
+
+      // Fill controlled edit & targeted test file for Step 1 (202)
+      const roleSelect = findElementByAriaLabel(container, "替换端 #1")!;
+      const fileInput = findElementByAriaLabel(container, "替换文件路径 #1")!;
+      const beforeInput = findElementByAriaLabel(container, "原文本 #1")!;
+      const afterInput = findElementByAriaLabel(container, "替换后文本 #1")!;
+      assert.ok(roleSelect && fileInput && beforeInput && afterInput);
+
+      await act(async () => {
+        setElementValue(roleSelect, "frontend");
+        setElementValue(fileInput, "packages/web-chat/src/api.ts");
+        setElementValue(beforeInput, "offset: page");
+        setElementValue(afterInput, "cursor: nextCursor");
+      });
+
+      const frontendTestsInput = findElementByAriaLabel(container, "前端定向测试文件")!;
+      assert.ok(frontendTestsInput, "expected frontend targeted test input once role=frontend");
+      await act(async () => {
+        setElementValue(
+          frontendTestsInput,
+          "packages/web-chat/src/utils/workflow-overview-model.test.ts",
+        );
+      });
+
+      const prepareBtn = findButtonsByText(container, "应用替换并运行定向测试")[0];
+      assert.ok(prepareBtn);
+      assert.equal(prepareBtn.disabled, false);
+
+      // Double-click Step 1 while inflight must not duplicate POST
+      await act(async () => {
+        prepareBtn.click();
+      });
+      await act(async () => {
+        prepareBtn.click();
+      });
+      assert.equal(runnerMachine.getCalls().length, 1);
+      assert.equal(runnerMachine.getCalls()[0].statusCode, 202);
+      assert.deepEqual(runnerMachine.getCalls()[0].body, {
+        gateId: "gate-intervention-r2",
+        choice: "re-review",
+        decidedBy: "human",
+        reason: "根因已定位，通过受控替换修复排序边界并跑通定向单测",
+        interventionEdits: [
+          {
+            role: "frontend",
+            file: "packages/web-chat/src/api.ts",
+            before: "offset: page",
+            after: "cursor: nextCursor",
+          },
+        ],
+        interventionTests: {
+          frontend: ["packages/web-chat/src/utils/workflow-overview-model.test.ts"],
+        },
+      });
+
+      // Resolve Step 1 (202): gate MUST stay open, receipt card renders, and Step 2 button becomes enabled
+      await act(async () => {
+        resolveStep1(new Response());
+        await new Promise((r) => setTimeout(r, 0));
+      });
+      assert.equal(refreshCount, 1);
+      assert.equal(
+        runnerMachine.getRun().status,
+        "waiting_gate",
+        "202 prepare must NOT close the gate",
+      );
+      assert.ok(
+        findElementByTestId(container, "bot-intervention-verification-receipt"),
+        "expected passed verification receipt card after 202",
+      );
+      const confirmAfter202 = findButtonsByText(container, "确认直接复审")[0];
+      assert.ok(confirmAfter202);
+      assert.equal(confirmAfter202.disabled, false, "confirm must enable once 202 receipt passes");
+
+      // Step 2 (200): submit confirm WITHOUT interventionEdits / interventionTests
+      await act(async () => {
+        confirmAfter202.click();
+        await new Promise((r) => setTimeout(r, 0));
+      });
+      assert.equal(runnerMachine.getCalls().length, 2);
+      assert.equal(runnerMachine.getCalls()[1].statusCode, 200);
+      assert.deepEqual(runnerMachine.getCalls()[1].body, {
+        gateId: "gate-intervention-r2",
+        choice: "re-review",
+        decidedBy: "human",
+        reason: "根因已定位，通过受控替换修复排序边界并跑通定向单测",
+      });
+      assert.equal(runnerMachine.getRun().status, "running");
+      assert.equal(runnerMachine.getRun().activeGate, null);
+      assert.equal(refreshCount, 2);
+    } finally {
+      if (root) {
+        await act(async () => {
+          root!.unmount();
+        });
+      }
+      globalThis.fetch = origFetch;
+    }
+  });
+});
+
+test("WorkflowRunDetailBody two-step re-review covers reopened humanOnly gate, pre-existing receipt direct confirm, receipt invalidation 409, and mid-flight gate switch", async () => {
+  await withMiniDom(async (_doc, container) => {
+    const origFetch = globalThis.fetch;
+    let root: Root | null = null;
+
+    try {
+      // Scenario A: Escalated humanOnly gate reopened after overreach MUST NOT reuse old gate's passed receipt;
+      // completing 202->200 on the new gateId succeeds.
+      const reopenedRun = makeBotInterventionRun({
+        runId: "wf_reopened_human",
+        gateId: "gate-intervention-r2-human",
+        used: 1,
+        max: 3,
+        humanOnly: true,
+        triggers: ["security_overreach"],
+        rootCauseReport: "越权修改已拦截，转主人接管。",
+        botInterventions: [
+          {
+            gateId: "gate-intervention-r2",
+            round: 2,
+            triggers: ["stagnant"],
+            openedAt: "2026-12-18T12:20:00.000Z",
+            verification: {
+              status: "passed",
+              files: [{ role: "backend", path: "packages/server/src/index.ts", sha256: "old_sha" }],
+              checks: [
+                {
+                  role: "backend",
+                  testFiles: ["packages/server/src/workflow-runner.test.ts"],
+                  passed: true,
+                  testsPassed: 5,
+                  checkedAt: "2026-12-18T12:21:00.000Z",
+                },
+              ],
+            },
+          },
+        ],
+      });
+      const machineA = createBotInterventionRunnerStateMachine(reopenedRun);
+      globalThis.fetch = createStrictWorkflowFetchMock({
+        onGate: (runId, body) => machineA.handleGate(runId, body),
+      });
+
+      root = createRoot(container as unknown as Element);
+      const renderASync = () => {
+        root!.render(
+          <WorkflowRunDetailBody
+            run={machineA.getRun()}
+            liveStageByKey={{}}
+            showOverviewHeader
+            onOpenStageSubRoom={() => {}}
+            onRefreshRuns={async () => {
+              renderASync();
+            }}
+          />,
+        );
+      };
+      const renderA = async () => {
+        await act(async () => {
+          renderASync();
+        });
+      };
+      await renderA();
+
+      await act(async () => {
+        findButtonsByText(container, "直接复审")[0].click();
+      });
+      await act(async () => {
+        setElementValue(
+          findElementsByTag(container, "textarea")[0],
+          "主人核对新关口并执行受控替换",
+        );
+      });
+      // Old gate's passed receipt must NOT unlock new gate-intervention-r2-human
+      assert.equal(
+        findButtonsByText(container, "确认直接复审")[0].disabled,
+        true,
+        "reopened humanOnly gate must not inherit passed receipt from previous gateId",
+      );
+      await act(async () => {
+        setElementValue(findElementByAriaLabel(container, "替换端 #1")!, "backend");
+        setElementValue(
+          findElementByAriaLabel(container, "替换文件路径 #1")!,
+          "packages/server/src/workflow-http.ts",
+        );
+        setElementValue(findElementByAriaLabel(container, "原文本 #1")!, "status: 500");
+        setElementValue(findElementByAriaLabel(container, "替换后文本 #1")!, "status: 400");
+        setElementValue(
+          findElementByAriaLabel(container, "后端定向测试文件")!,
+          "packages/server/src/workflow-runner.test.ts",
+        );
+      });
+      await act(async () => {
+        findButtonsByText(container, "应用替换并运行定向测试")[0].click();
+        await new Promise((r) => setTimeout(r, 0));
+      });
+      assert.equal(machineA.getCalls().length, 1);
+      assert.equal(machineA.getCalls()[0].statusCode, 202);
+      assert.equal(findButtonsByText(container, "确认直接复审")[0].disabled, false);
+
+      await act(async () => {
+        findButtonsByText(container, "确认直接复审")[0].click();
+        await new Promise((r) => setTimeout(r, 0));
+      });
+      assert.equal(machineA.getCalls().length, 2);
+      assert.equal(machineA.getCalls()[1].statusCode, 200);
+      assert.equal(machineA.getRun().status, "running");
+
+      // Scenario B: Pre-existing passed receipt on current gate allows direct confirm (200) without re-preparing
+      const preVerifiedRun = makeBotInterventionRun({
+        runId: "wf_preverified",
+        gateId: "gate-intervention-r3",
+        humanOnly: true,
+        botInterventions: [
+          {
+            gateId: "gate-intervention-r3",
+            round: 3,
+            triggers: ["persistent_blocker"],
+            openedAt: "2026-12-18T13:00:00.000Z",
+            verification: {
+              status: "passed",
+              files: [
+                {
+                  role: "frontend",
+                  path: "packages/web-chat/src/api.ts",
+                  sha256: "verified_pre_sha",
+                },
+              ],
+              checks: [
+                {
+                  role: "frontend",
+                  testFiles: ["packages/web-chat/src/utils/workflow-overview-model.test.ts"],
+                  passed: true,
+                  testsPassed: 10,
+                  checkedAt: "2026-12-18T13:01:00.000Z",
+                },
+              ],
+            },
+          },
+        ],
+      });
+      const machineB = createBotInterventionRunnerStateMachine(preVerifiedRun);
+      globalThis.fetch = createStrictWorkflowFetchMock({
+        onGate: (runId, body) => machineB.handleGate(runId, body),
+      });
+      const renderBSync = () => {
+        root!.render(
+          <WorkflowRunDetailBody
+            run={machineB.getRun()}
+            liveStageByKey={{}}
+            showOverviewHeader
+            onOpenStageSubRoom={() => {}}
+            onRefreshRuns={async () => {
+              renderBSync();
+            }}
+          />,
+        );
+      };
+      const renderB = async () => {
+        await act(async () => {
+          renderBSync();
+        });
+      };
+      await renderB();
+
+      await act(async () => {
+        findButtonsByText(container, "直接复审")[0].click();
+      });
+      assert.ok(
+        findElementByTestId(container, "bot-intervention-verification-receipt"),
+        "expected existing passed receipt immediately visible",
+      );
+      assert.equal(
+        findElementByTestId(container, "bot-intervention-prepare-form"),
+        null,
+        "prepare form should not render when valid receipt already exists",
+      );
+      await act(async () => {
+        setElementValue(
+          findElementsByTag(container, "textarea")[0],
+          "已核对现有通过回执，确认直接复审",
+        );
+      });
+      assert.equal(findButtonsByText(container, "确认直接复审")[0].disabled, false);
+      await act(async () => {
+        findButtonsByText(container, "确认直接复审")[0].click();
+        await new Promise((r) => setTimeout(r, 0));
+      });
+      assert.equal(machineB.getCalls().length, 1);
+      assert.equal(machineB.getCalls()[0].statusCode, 200);
+      assert.equal(machineB.getRun().status, "running");
+
+      // Scenario C: Receipt invalidation on disk (202 -> 409) disables confirm, surfaces invalidation alert & refreshes
+      const driftRun = makeBotInterventionRun({
+        runId: "wf_receipt_drift",
+        gateId: "gate-intervention-drift",
+        humanOnly: false,
+      });
+      const machineC = createBotInterventionRunnerStateMachine(driftRun);
+      let refreshC = 0;
+      globalThis.fetch = createStrictWorkflowFetchMock({
+        onGate: (runId, body) => machineC.handleGate(runId, body),
+      });
+      const renderCSync = () => {
+        root!.render(
+          <WorkflowRunDetailBody
+            run={machineC.getRun()}
+            liveStageByKey={{}}
+            showOverviewHeader
+            onOpenStageSubRoom={() => {}}
+            onRefreshRuns={async () => {
+              refreshC += 1;
+              renderCSync();
+            }}
+          />,
+        );
+      };
+      const renderC = async () => {
+        await act(async () => {
+          renderCSync();
+        });
+      };
+      await renderC();
+
+      await act(async () => {
+        findButtonsByText(container, "直接复审")[0].click();
+      });
+      await act(async () => {
+        setElementValue(findElementsByTag(container, "textarea")[0], "修复后再测回执失效场景");
+        setElementValue(findElementByAriaLabel(container, "替换端 #1")!, "frontend");
+        setElementValue(
+          findElementByAriaLabel(container, "替换文件路径 #1")!,
+          "packages/web-chat/src/api.ts",
+        );
+        setElementValue(findElementByAriaLabel(container, "原文本 #1")!, "oldKey");
+        setElementValue(findElementByAriaLabel(container, "替换后文本 #1")!, "newKey");
+        setElementValue(
+          findElementByAriaLabel(container, "前端定向测试文件")!,
+          "packages/web-chat/src/utils/workflow-overview-model.test.ts",
+        );
+      });
+      await act(async () => {
+        findButtonsByText(container, "应用替换并运行定向测试")[0].click();
+        await new Promise((r) => setTimeout(r, 0));
+      });
+      assert.equal(machineC.getCalls()[0].statusCode, 202);
+      assert.equal(findButtonsByText(container, "确认直接复审")[0].disabled, false);
+
+      // Simulate external file change invalidating verification digest before Step 2
+      machineC.setDiskDrifted(true);
+      await act(async () => {
+        findButtonsByText(container, "确认直接复审")[0].click();
+        await new Promise((r) => setTimeout(r, 0));
+      });
+      assert.equal(machineC.getCalls()[1].statusCode, 409);
+      assert.ok(refreshC >= 2, "409 on stale receipt must trigger refresh");
+      assert.ok(
+        findElementByTestId(container, "bot-intervention-receipt-invalidated"),
+        "expected receipt invalidation warning after 409",
+      );
+      assert.equal(
+        findButtonsByText(container, "确认直接复审")[0].disabled,
+        true,
+        "confirm button must be disabled after 409 receipt invalidation",
+      );
+
+      // Scenario D: Mid-flight gate switch during Step 1 — late 202 for old gateId MUST NOT enable new gate
+      const switchRun = makeBotInterventionRun({
+        runId: "wf_midflight_switch",
+        gateId: "gate-intervention-old",
+        humanOnly: false,
+      });
+      const machineD = createBotInterventionRunnerStateMachine(switchRun);
+      let resolveDelayedPrepare!: () => void;
+      globalThis.fetch = createStrictWorkflowFetchMock({
+        onGate: (runId, body) => {
+          const resp = machineD.handleGate(runId, body);
+          return new Promise<Response>((resolve) => {
+            resolveDelayedPrepare = () => resolve(resp);
+          });
+        },
+      });
+      const renderDSync = () => {
+        root!.render(
+          <WorkflowRunDetailBody
+            run={machineD.getRun()}
+            liveStageByKey={{}}
+            showOverviewHeader
+            onOpenStageSubRoom={() => {}}
+            onRefreshRuns={async () => {
+              renderDSync();
+            }}
+          />,
+        );
+      };
+      const renderD = async () => {
+        await act(async () => {
+          renderDSync();
+        });
+      };
+      await renderD();
+
+      await act(async () => {
+        findButtonsByText(container, "直接复审")[0].click();
+      });
+      await act(async () => {
+        setElementValue(findElementsByTag(container, "textarea")[0], "准备旧关口替换");
+        setElementValue(findElementByAriaLabel(container, "替换端 #1")!, "frontend");
+        setElementValue(
+          findElementByAriaLabel(container, "替换文件路径 #1")!,
+          "packages/web-chat/src/api.ts",
+        );
+        setElementValue(findElementByAriaLabel(container, "原文本 #1")!, "a");
+        setElementValue(findElementByAriaLabel(container, "替换后文本 #1")!, "b");
+        setElementValue(
+          findElementByAriaLabel(container, "前端定向测试文件")!,
+          "packages/web-chat/src/utils/workflow-overview-model.test.ts",
+        );
+      });
+      await act(async () => {
+        findButtonsByText(container, "应用替换并运行定向测试")[0].click();
+      });
+
+      // Switch to a brand-new reopened gate BEFORE the old Step-1 202 resolves
+      machineD.reopenHumanGate("gate-intervention-old-human");
+      await renderD();
+
+      // Now let the stale 202 from gate-intervention-old resolve
+      await act(async () => {
+        resolveDelayedPrepare();
+        await new Promise((r) => setTimeout(r, 0));
+      });
+
+      // Re-open re-review on the new gate: must NOT show receipt or allow confirm without preparing for new gate
+      await act(async () => {
+        findButtonsByText(container, "直接复审")[0].click();
+      });
+      assert.equal(
+        findElementByTestId(container, "bot-intervention-verification-receipt"),
+        null,
+        "stale 202 from previous gateId must never attach receipt to new gateId",
+      );
+      await act(async () => {
+        setElementValue(findElementsByTag(container, "textarea")[0], "新关口仅填文字");
+      });
+      assert.equal(
+        findButtonsByText(container, "确认直接复审")[0].disabled,
+        true,
+        "new gate must keep confirm disabled until prepared for new gateId",
+      );
+    } finally {
+      if (root) {
+        await act(async () => {
+          root!.unmount();
+        });
+      }
+      globalThis.fetch = origFetch;
+    }
+  });
+});
+
+test("WorkflowRunDetailBody pins rootCauseReport on humanOnly escalation, auto-expands history, handles {error} 400 and 409 refresh, and enforces reason on fix-all", async () => {
+  await withMiniDom(async (_doc, container) => {
+    const run = makeBotInterventionRun({
+      runId: "wf_bot_int_esc",
+      gateId: "gate-intervention-r4",
+      used: 3,
+      max: 3,
+      remaining: 0,
+      humanOnly: true,
+      triggers: ["quota_exhausted"],
+      rootCauseReport: "根因：后端 schema 严格校验字段名，需主人拍板是否保留旧字段兼容。",
+      escalationReasons: ["项目 bot 自主干预已达上限（3/3）"],
+      botInterventions: [
+        {
+          gateId: "gate-intervention-r2",
+          round: 2,
+          triggers: ["consecutive_regressions"],
+          openedAt: "2026-12-18T12:10:00.000Z",
+          decidedBy: "project-bot",
+          choice: "escalate",
+          diagnosis: "存在需求歧义，需主人确认兼容策略。",
+          escalatedToHuman: true,
+        },
+      ],
+    });
+
+    const gateCalls: Array<Record<string, unknown>> = [];
+    let nextResp: { status: number; body: Record<string, unknown> } = {
+      status: 400,
+      body: { error: "fix-all 需要提供具体根因与修复指示" },
+    };
+    let refreshCount = 0;
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = createStrictWorkflowFetchMock({
+      onGate: (_runId, body) => {
+        gateCalls.push(body);
+        return new Response(JSON.stringify(nextResp.body), {
+          status: nextResp.status,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+    });
+
+    let root: Root | null = null;
+    try {
+      root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root!.render(
+          <WorkflowRunDetailBody
+            run={run}
+            liveStageByKey={{}}
+            showOverviewHeader
+            onOpenStageSubRoom={() => {}}
+            onRefreshRuns={async () => {
+              refreshCount += 1;
+            }}
+          />,
+        );
+      });
+
+      // Pinned root cause report & auto-expanded intervention history
+      assert.ok(container.textContent.includes("项目 bot 根因诊断摘要（已升级主人）"));
+      assert.ok(container.textContent.includes("根因：后端 schema 严格校验字段名"));
+      assert.ok(container.textContent.includes("已用干预额度 3/3"));
+      assert.ok(
+        container.textContent.includes("存在需求歧义，需主人确认兼容策略"),
+        "expected intervention history auto-expanded on humanOnly escalation",
+      );
+
+      // Clicking fix-all on bot_intervention opens instruction input instead of firing blank POST
+      const fixAllBtn = findButtonsByText(container, "按全部问题再修一轮")[0];
+      assert.ok(fixAllBtn);
+      await act(async () => {
+        fixAllBtn.click();
+      });
+      assert.equal(gateCalls.length, 0, "fix-all on bot_intervention must ask for instruction first");
+
+      const textarea = findElementsByTag(container, "textarea")[0];
+      const submitBtn = findButtonsByText(container, "确认派发")[0];
+      assert.equal(submitBtn.disabled, true);
+
+      await act(async () => {
+        setElementValue(textarea, "后端与前端统一采用 cursor 字段，移除兼容分支");
+      });
+
+      // 400 with { error } format displays message, preserves draft, does NOT refresh
+      await act(async () => {
+        submitBtn.click();
+      });
+      assert.equal(gateCalls.length, 1);
+      assert.equal(refreshCount, 0);
+      assert.ok(container.textContent.includes("fix-all 需要提供具体根因与修复指示"));
+      assert.equal(textarea.value, "后端与前端统一采用 cursor 字段，移除兼容分支");
+
+      // 409 refreshes once and does not replay
+      nextResp = {
+        status: 409,
+        body: { ok: false, statusCode: 409, message: "关口已被其他操作关闭，请刷新" },
+      };
+      await act(async () => {
+        submitBtn.click();
+      });
+      assert.equal(gateCalls.length, 2);
+      assert.equal(refreshCount, 1);
+      assert.ok(container.textContent.includes("关口已被其他操作关闭，请刷新"));
+    } finally {
+      if (root) {
+        await act(async () => {
+          root!.unmount();
+        });
+      }
+      globalThis.fetch = origFetch;
+    }
+  });
+});
+
+test("WorkflowBoardTab and WorkflowOverviewStage differentiate quiet bot_intervention from humanOnly escalation and show final_review summary", async () => {
+  await withMiniDom(async (_doc, container) => {
+    const quietBotRun = makeBotInterventionRun({
+      runId: "wf_bi_quiet",
+      task: "静默诊断任务",
+      used: 0,
+      max: 3,
+      humanOnly: false,
+      triggers: ["stagnant"],
+      botInterventions: [],
+    });
+    const escalatedRun = makeBotInterventionRun({
+      runId: "wf_bi_escalated",
+      task: "熔断升级任务",
+      used: 3,
+      max: 3,
+      humanOnly: true,
+      triggers: ["quota_exhausted"],
+      rootCauseReport: "3 次自主干预后仍有回归，附完整轨迹待拍板。",
+    });
+    const finalRun = makeBotInterventionRun({
+      runId: "wf_bi_final",
+      task: "已收敛待总审任务",
+      status: "awaiting_final_review",
+      botInterventions: [
+        {
+          gateId: "gate-intervention-r2",
+          round: 2,
+          triggers: ["auto_round_threshold"],
+          openedAt: "2026-12-18T12:00:00.000Z",
+          decidedBy: "project-bot",
+          choice: "re-review",
+          diagnosis: "修复参数校验后独立审阅通过。",
+        },
+      ],
+    });
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ profiles: { active: "default", profiles: { default: {} } } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })) as typeof fetch;
+
+    let root: Root | null = null;
+    try {
+      // 1. WorkflowBoardTab switcher pills + empty intervention state
+      root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root!.render(
+          <WorkflowBoardTab
+            activeRoom={PROJECT_ROOM}
+            allRooms={[PROJECT_ROOM]}
+            workflowRuns={[quietBotRun, escalatedRun]}
+            liveStageByKey={{}}
+            onOpenStageSubRoom={() => {}}
+            onRefreshRuns={async () => {}}
+          />,
+        );
+      });
+      const quietSwitcher = findButtonsByText(container, "静默诊断任务")[0];
+      assert.ok(quietSwitcher);
+      assert.ok(quietSwitcher.textContent.includes("bot 干预 1/3"));
+
+      const escSwitcher = findButtonsByText(container, "熔断升级任务")[0];
+      assert.ok(escSwitcher);
+      assert.ok(escSwitcher.textContent.includes("干预·待接管"));
+
+      // 2. WorkflowOverviewStage non-red takeover button for quiet bot_intervention vs rose button for escalated
+      await act(async () => {
+        root!.render(
+          <WorkflowOverviewStage
+            workflowRuns={[quietBotRun, escalatedRun]}
+            liveStageByKey={{}}
+            rooms={[PROJECT_ROOM]}
+            onRefreshRuns={async () => {}}
+            onOpenProjectRoom={() => {}}
+            onOpenStageSubRoom={() => {}}
+          />,
+        );
+      });
+
+      assert.ok(container.textContent.includes("项目 bot 诊断干预中（第 1/3 次）"));
+      assert.ok(container.textContent.includes("3 次自主干预后仍有回归，附完整轨迹待拍板。"));
+      const takeoverBtn = findButtonsByText(container, "随时接管")[0];
+      assert.ok(takeoverBtn, "expected non-alarming takeover button for quiet bot_intervention");
+      assert.equal(
+        String(takeoverBtn.className || "").includes("bg-rose-600"),
+        false,
+        "quiet bot_intervention button must not use red rose-600 alert styling",
+      );
+
+      const inspectBtn = findButtonsByText(container, "查看根因并处理")[0];
+      assert.ok(inspectBtn, "expected escalated action button for humanOnly bot_intervention");
+      assert.ok(String(inspectBtn.className || "").includes("bg-rose-600"));
+
+      // Clicking takeover expands detail with empty intervention history accordion
+      await act(async () => {
+        takeoverBtn.click();
+      });
+      const emptyAccordionBtn = findButtonsByText(container, "项目 bot 干预记录 (0)")[0];
+      assert.ok(emptyAccordionBtn);
+      await act(async () => {
+        emptyAccordionBtn.click();
+      });
+      assert.ok(container.textContent.includes("尚无已落盘的历史干预轨迹"));
+
+      // 3. awaiting_final_review displays intervention summary notice
+      await act(async () => {
+        root!.render(
+          <WorkflowRunDetailBody
+            run={finalRun}
+            liveStageByKey={{}}
+            showOverviewHeader
+            onOpenStageSubRoom={() => {}}
+            onRefreshRuns={async () => {}}
+          />,
+        );
+      });
+      assert.ok(container.textContent.includes("本次运行包含 1 次项目 bot 干预记录"));
+    } finally {
+      if (root) {
+        await act(async () => {
+          root!.unmount();
+        });
+      }
+      globalThis.fetch = origFetch;
+    }
+  });
+});
+
+test("Strict API contract mock accepts new startWorkflowRun/answerWorkflowGate keys and rejects unknown or missing keys", async () => {
+  const capturedStart: Array<Record<string, unknown>> = [];
+  const capturedGate: Array<Record<string, unknown>> = [];
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = createStrictWorkflowFetchMock({
+    onStart: (body) => {
+      capturedStart.push(body);
+      return new Response(
+        JSON.stringify({ run: makeBotInterventionRun({ runId: "wf_strict_start" }), rooms: [] }),
+        { status: 201, headers: { "Content-Type": "application/json" } },
+      );
+    },
+    onGate: (_runId, body) => {
+      capturedGate.push(body);
+      return new Response(
+        JSON.stringify({ ok: true, statusCode: 200, message: "accepted" }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    },
+  });
+
+  try {
+    // 1. Valid startWorkflowRun payload with all 4 new 0912 options passes strict schema
+    const startRes = await api.startWorkflowRun({
+      projectRoomId: "room_proj_1",
+      projectRoot: "/home/martin/tedcub",
+      task: "验证串行返修与干预参数",
+      repairParallelMode: "serial_on_both",
+      sharedContractPaths: ["packages/shared", "packages/sop-kernel/src"],
+      botInterventionAfterRound: 2,
+      maxBotInterventions: 3,
+    });
+    assert.equal(startRes.run.runId, "wf_strict_start");
+    assert.equal(capturedStart.length, 1);
+    assert.equal(capturedStart[0].repairParallelMode, "serial_on_both");
+    assert.deepEqual(capturedStart[0].sharedContractPaths, [
+      "packages/shared",
+      "packages/sop-kernel/src",
+    ]);
+    assert.equal(capturedStart[0].botInterventionAfterRound, 2);
+    assert.equal(capturedStart[0].maxBotInterventions, 3);
+
+    // 2. Unknown key in startWorkflowRun fails with 400 (no silent parameter swallowing)
+    await assert.rejects(
+      () =>
+        api.startWorkflowRun({
+          projectRoomId: "room_proj_1",
+          projectRoot: "/home/martin/tedcub",
+          task: "错误键名测试",
+          ...({ offset: 10 } as Record<string, unknown>),
+        }),
+      (err: unknown) =>
+        err instanceof Error &&
+        err.message.includes("Unknown field rejected by strict schema: offset") &&
+        (err as { status?: number }).status === 400,
+    );
+
+    // 3. Valid answerWorkflowGate payload passes strict schema
+    const gateRes = await api.answerWorkflowGate("wf_strict_start", {
+      gateId: "gate-intervention-r2",
+      choice: "escalate",
+      decidedBy: "human",
+      reason: "测试 escalate 契约键名",
+    });
+    assert.equal(gateRes.ok, true);
+    assert.equal(capturedGate.length, 1);
+    assert.deepEqual(capturedGate[0], {
+      gateId: "gate-intervention-r2",
+      choice: "escalate",
+      decidedBy: "human",
+      reason: "测试 escalate 契约键名",
+    });
+
+    // 3b. Valid answerWorkflowGate payload with interventionEdits + interventionTests passes strict schema
+    const prepareGateRes = await api.answerWorkflowGate("wf_strict_start", {
+      gateId: "gate-intervention-r2",
+      choice: "re-review",
+      decidedBy: "human",
+      reason: "测试受控替换与定向测试契约键名",
+      interventionEdits: [
+        {
+          role: "frontend",
+          file: "packages/web-chat/src/api.ts",
+          before: "old",
+          after: "new",
+        },
+      ],
+      interventionTests: {
+        frontend: ["packages/web-chat/src/utils/workflow-overview-model.test.ts"],
+      },
+    });
+    assert.equal(prepareGateRes.ok, true);
+    assert.equal(capturedGate.length, 2);
+    assert.deepEqual(capturedGate[1].interventionEdits, [
+      {
+        role: "frontend",
+        file: "packages/web-chat/src/api.ts",
+        before: "old",
+        after: "new",
+      },
+    ]);
+    assert.deepEqual(capturedGate[1].interventionTests, {
+      frontend: ["packages/web-chat/src/utils/workflow-overview-model.test.ts"],
+    });
+
+    // 4. Missing required key or unknown key in answerWorkflowGate fails with 400
+    await assert.rejects(
+      () =>
+        api.answerWorkflowGate("wf_strict_start", {
+          gateId: "",
+          choice: "re-review",
+          reason: "缺少 gateId",
+        }),
+      (err: unknown) =>
+        err instanceof Error &&
+        err.message.includes("Missing required field: gateId") &&
+        (err as { status?: number }).status === 400,
+    );
+    await assert.rejects(
+      () =>
+        api.answerWorkflowGate("wf_strict_start", {
+          gateId: "gate-intervention-r2",
+          choice: "re-review",
+          reason: "携带非法未知键",
+          ...({ unexpectedField: true } as Record<string, unknown>),
+        }),
+      (err: unknown) =>
+        err instanceof Error &&
+        err.message.includes("Unknown field rejected by strict schema: unexpectedField") &&
+        (err as { status?: number }).status === 400,
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("validateInterventionPrepareInput allows .tsx/.jsx test suffixes while rejecting dangerous or non-test suffixes", () => {
+  const baseEdit = {
+    role: "frontend" as const,
+    file: "packages/web-chat/src/plugins/workflow-board/WorkflowRunDetailBody.tsx",
+    before: "oldLabel",
+    after: "newLabel",
+  };
+
+  const allowedFiles = [
+    "packages/web-chat/src/plugins/workflow-board/WorkflowRunDetailBody.test.tsx",
+    "packages/web-chat/src/plugins/workflow-board/WorkflowBoardTab.spec.tsx",
+    "packages/web-chat/src/components/WorkflowOverviewStage.test.jsx",
+    "packages/web-chat/src/components/WorkflowOverviewStage.spec.jsx",
+    "packages/web-chat/src/utils/workflow-overview-model.test.ts",
+    "packages/web-chat/src/utils/workflow-overview-model.spec.js",
+    "packages/web-chat/src/utils/workflow-overview-model.test.mts",
+    "packages/web-chat/src/utils/workflow-overview-model.spec.cjs",
+  ];
+
+  const validRes = validateInterventionPrepareInput({
+    edits: [baseEdit],
+    testsRaw: {
+      backend: "",
+      frontend: allowedFiles.join("\n"),
+    },
+    activeRoles: ["backend", "frontend"],
+  });
+  assert.equal(validRes.ok, true);
+  if (validRes.ok) {
+    assert.deepEqual(validRes.tests.frontend, allowedFiles);
+  }
+
+  const rejectedFiles = [
+    "packages/web-chat/src/plugins/workflow-board/WorkflowRunDetailBody.tsx",
+    "packages/web-chat/src/plugins/workflow-board/WorkflowRunDetailBody.jsx",
+    "packages/web-chat/src/plugins/workflow-board/run.test.sh",
+    "packages/web-chat/src/plugins/workflow-board/WorkflowRunDetailBody.test.tsx.bak",
+    "packages/web-chat/src/plugins/workflow-board/WorkflowRunDetailBody.test.mtsx",
+    "packages/web-chat/src/plugins/workflow-board/WorkflowRunDetailBody.test.tsx; rm -rf /",
+    "packages/web-chat/src/plugins/workflow-board/config.spec.json",
+  ];
+
+  for (const badFile of rejectedFiles) {
+    const res = validateInterventionPrepareInput({
+      edits: [baseEdit],
+      testsRaw: {
+        backend: "",
+        frontend: badFile,
+      },
+      activeRoles: ["backend", "frontend"],
+    });
+    assert.equal(res.ok, false, `expected suffix validator to reject: ${badFile}`);
+    if (!res.ok) {
+      assert.ok(
+        res.error.includes("定向测试文件无效") && res.error.includes("jsx/tsx"),
+        `unexpected error for ${badFile}: ${res.error}`,
+      );
+    }
+  }
 });

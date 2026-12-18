@@ -147,6 +147,76 @@ export {
   UNKNOWN_PERSONA_AVATAR,
   WORKFLOW_STAGE_MARKER,
 };
+export type WorkflowRepairParallelMode = "serial_on_both" | "parallel";
+
+export type WorkflowBotInterventionTrigger =
+  | "stagnant"
+  | "persistent_blocker"
+  | "consecutive_regressions"
+  | "auto_round_threshold"
+  | "manual_pause"
+  | "quota_exhausted"
+  | "security_overreach";
+
+export type WorkflowInterventionRole = "backend" | "frontend";
+
+export interface WorkflowInterventionEdit {
+  role: WorkflowInterventionRole;
+  file: string;
+  before: string;
+  after: string;
+}
+
+export interface WorkflowInterventionTests {
+  backend?: string[];
+  frontend?: string[];
+}
+
+export interface WorkflowBotInterventionVerification {
+  status: "running" | "passed" | "failed";
+  files: Array<{ role: WorkflowInterventionRole; path: string; sha256: string }>;
+  checks: Array<{
+    role: WorkflowInterventionRole;
+    testFiles: string[];
+    testFileDigests?: string[];
+    passed: boolean;
+    testsPassed: number;
+    checkedAt: string;
+  }>;
+}
+
+export interface WorkflowBotInterventionRecord {
+  gateId: string;
+  round: number;
+  triggers: WorkflowBotInterventionTrigger[];
+  openedAt: string;
+  resolvedAt?: string;
+  decidedBy?: WorkflowGateDecidedBy;
+  choice?: WorkflowGateChoice | "re-review" | "escalate";
+  reason?: string;
+  diagnosis?: string;
+  changedFiles?: {
+    backend: string[];
+    frontend: string[];
+  };
+  verification?: WorkflowBotInterventionVerification;
+  reviewResult?: {
+    round: number;
+    verdict: WorkflowReviewOutput["verdict"];
+    blockingCount: number;
+    summary: string;
+  };
+  escalatedToHuman?: boolean;
+}
+
+export interface WorkflowContractMirrorRecord {
+  round: number;
+  path: string;
+  status: "mirrored" | "skipped_dirty" | "skipped_unsafe";
+  sha256?: string;
+  reason?: string;
+}
+
 export type {
   FindingCategory,
   FindingOwner,
@@ -2931,6 +3001,10 @@ export const api = {
     maxBotAutoHandoffRetries?: number;
     maxBotAutoLongTaskContinues?: number;
     maxBotAutoHostReReviews?: number;
+    repairParallelMode?: WorkflowRepairParallelMode;
+    sharedContractPaths?: string[];
+    botInterventionAfterRound?: number;
+    maxBotInterventions?: number;
     skillMode?: "replace" | "append";
     skills?: Record<string, string[] | { available?: string[]; required?: string[] }>;
     skipFrontend?: boolean;
@@ -2948,10 +3022,12 @@ export const api = {
     runId: string,
     payload: {
       gateId: string;
-      choice: WorkflowGateChoice | "re-review";
+      choice: WorkflowGateChoice | "re-review" | "escalate";
       decidedBy?: WorkflowGateDecidedBy;
       reason?: string;
       switchModel?: WorkflowModelCandidate;
+      interventionEdits?: WorkflowInterventionEdit[];
+      interventionTests?: WorkflowInterventionTests;
     },
   ) =>
     jsonFetch<{ ok: boolean; statusCode?: number; message: string; run?: WorkflowRunState }>(

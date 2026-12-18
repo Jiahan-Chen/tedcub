@@ -48,11 +48,17 @@ import {
   HOST_VERIFICATION_READY_HINT_EN,
   HOST_VERIFICATION_READY_HINT_ZH,
   STAGE_META,
+  formatBotInterventionBadgeLabel,
+  formatBotInterventionTriggerLabel,
   formatDurationMs,
   formatRelativeTimestamp,
   getActiveLiveStagesForRun,
+  getBotInterventionQuota,
+  getGateInterventionTriggers,
+  getGateRootCauseReport,
   getHostVerificationQuota,
   getLatestReviewCounts,
+  isRunWaitingBotIntervention,
   isRunWaitingHostVerification,
   runStatusBadge,
   stageStatusVisual,
@@ -122,8 +128,16 @@ const WorkflowOverviewCard = React.memo(function WorkflowOverviewCard({
   const needsHuman = isWorkflowNeedsHuman(run);
   const isRunningOrAuto = isWorkflowRunningOrAutoGate(run);
   const waitingHostVerification = isRunWaitingHostVerification(run);
+  const waitingBotIntervention = isRunWaitingBotIntervention(run);
   const hostQuota = waitingHostVerification ? getHostVerificationQuota(run) : null;
-  const statusBadge = runStatusBadge(run.status);
+  const botInterventionQuota = waitingBotIntervention ? getBotInterventionQuota(run) : null;
+  const botInterventionTriggers = waitingBotIntervention
+    ? getGateInterventionTriggers(run.activeGate)
+    : [];
+  const botInterventionRootCause = waitingBotIntervention
+    ? getGateRootCauseReport(run.activeGate)
+    : null;
+  const statusBadge = runStatusBadge(run.status, run.activeGate);
   const stageRoundLabel = describeWorkflowCurrentStageAndRound(run, isZh);
   const { latestReview, p0Count, p1Count, p2Count } = getLatestReviewCounts(run);
   const activeLiveStages = getActiveLiveStagesForRun(run, liveStageByKey);
@@ -312,10 +326,12 @@ const WorkflowOverviewCard = React.memo(function WorkflowOverviewCard({
               <button
                 type="button"
                 onClick={() => onOpenSection(run.runId, "gate")}
-                className={`inline-flex h-7 items-center gap-1 rounded-lg px-2.5 text-[11px] font-medium text-white shadow-xs transition ${
+                className={`inline-flex h-7 items-center gap-1 rounded-lg px-2.5 text-[11px] font-medium shadow-xs transition ${
                   waitingHostVerification && !needsHuman
-                    ? "bg-indigo-600 hover:bg-indigo-700"
-                    : "bg-rose-600 hover:bg-rose-700"
+                    ? "bg-indigo-600 text-white hover:bg-indigo-700"
+                    : waitingBotIntervention && !needsHuman
+                      ? "border border-sky-300 bg-sky-50 text-sky-800 hover:bg-sky-100"
+                      : "bg-rose-600 text-white hover:bg-rose-700"
                 }`}
               >
                 <ShieldAlert className="h-3.5 w-3.5" />
@@ -323,9 +339,17 @@ const WorkflowOverviewCard = React.memo(function WorkflowOverviewCard({
                   ? isZh
                     ? "提交证据并复审"
                     : "Submit Evidence & Re-review"
-                  : isZh
-                    ? "处理关口"
-                    : "Resolve Gate"}
+                  : waitingBotIntervention
+                    ? needsHuman
+                      ? isZh
+                        ? "查看根因并处理"
+                        : "Inspect & Resolve"
+                      : isZh
+                        ? "随时接管"
+                        : "Take Over"
+                    : isZh
+                      ? "处理关口"
+                      : "Resolve Gate"}
               </button>
             )}
 
@@ -500,6 +524,55 @@ const WorkflowOverviewCard = React.memo(function WorkflowOverviewCard({
               {hostQuota.humanTakeover && (
                 <span className="rounded bg-rose-600 px-1.5 py-0.2 text-[10px] font-medium text-white">
                   {isZh ? "已由主人接管" : "Human Takeover"}
+                </span>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Bot Intervention Status & Root Cause Strip */}
+        {waitingBotIntervention && botInterventionQuota && (
+          <div
+            className={`mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[11px] ${
+              botInterventionQuota.humanTakeover
+                ? "border-rose-200/80 bg-rose-50/70 text-rose-800"
+                : "border-sky-200/80 bg-sky-50/70 text-sky-800"
+            }`}
+          >
+            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+              {botInterventionQuota.humanTakeover ? (
+                <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-rose-600" />
+              ) : (
+                <Activity className="h-3.5 w-3.5 shrink-0 animate-pulse text-sky-600" />
+              )}
+              <span className="min-w-0 truncate font-medium">
+                {botInterventionQuota.humanTakeover
+                  ? botInterventionRootCause ||
+                    run.activeGate?.reason ||
+                    formatBotInterventionBadgeLabel(botInterventionQuota, isZh)
+                  : formatBotInterventionBadgeLabel(botInterventionQuota, isZh)}
+              </span>
+              {!botInterventionQuota.humanTakeover && botInterventionTriggers.length > 0 && (
+                <span className="hidden truncate text-[10px] text-sky-700 sm:inline">
+                  · {botInterventionTriggers.map((tr) => formatBotInterventionTriggerLabel(tr, isZh)).join(" / ")}
+                </span>
+              )}
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5 text-[10.5px]">
+              {botInterventionQuota.humanTakeover ? (
+                <>
+                  <span className="font-mono">
+                    {isZh
+                      ? `已用 ${botInterventionQuota.used}/${botInterventionQuota.max}`
+                      : `used ${botInterventionQuota.used}/${botInterventionQuota.max}`}
+                  </span>
+                  <span className="rounded bg-rose-600 px-1.5 py-0.2 text-[10px] font-medium text-white">
+                    {isZh ? "已升级主人" : "Escalated"}
+                  </span>
+                </>
+              ) : (
+                <span className="text-[10px] text-sky-700">
+                  {isZh ? "静默处理中 · 可随时接管" : "Quiet · Takeover available"}
                 </span>
               )}
             </div>

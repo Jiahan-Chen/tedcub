@@ -164,6 +164,8 @@ import { QuotaMonitorStage } from "./components/QuotaMonitorStage";
 import { WorkflowOverviewStage } from "./components/WorkflowOverviewStage";
 import {
   computeWorkflowRailIndicator,
+  mergeWorkflowRunByRevision,
+  mergeWorkflowRunsSnapshotByRevision,
   mergeWorkflowStageLivePatch,
 } from "./utils/workflow-overview-model";
 import { notifyQuotaTurnFinished } from "./utils/quota-store";
@@ -1703,7 +1705,7 @@ export default function App() {
   const refreshWorkflowRunsStrict = useCallback(async () => {
     const res = await api.listWorkflowRuns();
     if (Array.isArray(res.runs)) {
-      setWorkflowRuns(res.runs);
+      setWorkflowRuns((prev) => mergeWorkflowRunsSnapshotByRevision(prev, res.runs));
     }
   }, []);
 
@@ -1727,17 +1729,11 @@ export default function App() {
     return api.subscribeWorkflowEvents({
       onEvent: (ev) => {
         if (ev.type === "workflow_snapshot") {
-          setWorkflowRuns(ev.runs);
+          setWorkflowRuns((prev) => mergeWorkflowRunsSnapshotByRevision(prev, ev.runs));
           return;
         }
         if (ev.type === "workflow_run_updated") {
-          setWorkflowRuns((prev) => {
-            const idx = prev.findIndex((r) => r.runId === ev.run.runId);
-            if (idx === -1) return [ev.run, ...prev];
-            const next = prev.slice();
-            next[idx] = ev.run;
-            return next;
-          });
+          setWorkflowRuns((prev) => mergeWorkflowRunByRevision(prev, ev.run));
           return;
         }
         if (ev.type === "workflow_stage_live") {

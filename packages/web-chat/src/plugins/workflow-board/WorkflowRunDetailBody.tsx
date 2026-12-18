@@ -18,6 +18,9 @@ import {
 import {
   api,
   type VirtualRoom,
+  type WorkflowBotInterventionVerification,
+  type WorkflowInterventionEdit,
+  type WorkflowInterventionRole,
   type WorkflowModelCandidate,
   type WorkflowRunState,
   type WorkflowStageId,
@@ -26,16 +29,28 @@ import {
   ACTIVE_WORKFLOW_STATUSES,
   HOST_VERIFICATION_READY_HINT_ZH,
   STAGE_META,
+  formatBotInterventionBadgeLabel,
+  formatBotInterventionTriggerLabel,
   formatDurationMs,
+  getActiveInterventionWorktreeRoles,
+  getBotInterventionQuota,
+  getBotInterventions,
   getGateAllowedChoices,
+  getGateInterventionTriggers,
+  getGateInterventionVerification,
+  getGateRootCauseReport,
   getHostVerificationQuota,
   getLatestReviewCounts,
+  isBotInterventionGate,
   isEnvironmentBlockerFinding,
   isHostVerificationGate,
+  isInterventionVerificationPassed,
+  isRunWaitingBotIntervention,
   isRunWaitingHostVerification,
   longTaskIsolationBadge,
   runStatusBadge,
   stageStatusVisual,
+  validateInterventionPrepareInput,
   type WorkflowGateChoiceCompat,
   type WorkflowStageLivePatch,
 } from "./workflow-view-helpers";
@@ -109,6 +124,17 @@ export function canSubmitForcedCleanup(
   return true;
 }
 
+interface PreparedInterventionReceipt {
+  runId: string;
+  gateId: string;
+  revision: number;
+  verification: WorkflowBotInterventionVerification;
+}
+
+function createEmptyInterventionEdit(role: WorkflowInterventionRole): WorkflowInterventionEdit {
+  return { role, file: "", before: "", after: "" };
+}
+
 export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
   run,
   liveStageByKey,
@@ -128,22 +154,87 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
   const activeGate = run.activeGate;
   const activeGateId = activeGate?.gateId ?? null;
   const isHostVerification = isHostVerificationGate(activeGate);
+  const isBotIntervention = isBotInterventionGate(activeGate);
   const isWaitingHostVerification = isRunWaitingHostVerification(run);
+  const isWaitingBotIntervention = isRunWaitingBotIntervention(run);
   const effectiveAllowedChoices = getGateAllowedChoices(activeGate);
-  const canReReview = isHostVerification && effectiveAllowedChoices.includes("re-review");
+  const canReReview =
+    (isHostVerification || isBotIntervention) && effectiveAllowedChoices.includes("re-review");
+  const autoOpenReReview = isHostVerification && canReReview;
   const hostQuota = isHostVerification ? getHostVerificationQuota(run) : null;
+  const botInterventionQuota = isBotIntervention ? getBotInterventionQuota(run) : null;
+  const botInterventions = getBotInterventions(run);
+  const interventionTriggers = isBotIntervention ? getGateInterventionTriggers(activeGate) : [];
+  const gateRootCauseReport = getGateRootCauseReport(activeGate);
+  const isCalmAutoGate =
+    (isHostVerification && !hostQuota?.humanTakeover) ||
+    (isBotIntervention && !botInterventionQuota?.humanTakeover);
+  const latestInterventionWithDiagnosis =
+    botInterventions.length > 0
+      ? [...botInterventions]
+          .reverse()
+          .find((rec) => Boolean(rec.diagnosis?.trim() || rec.reason?.trim())) || null
+      : null;
+  const showPinnedRootCause =
+    Boolean(activeGate) &&
+    ((isBotIntervention && Boolean(botInterventionQuota?.humanTakeover)) ||
+      (Boolean(activeGate?.humanOnly) && Boolean(gateRootCauseReport)));
+  const pinnedRootCauseText =
+    gateRootCauseReport ||
+    latestInterventionWithDiagnosis?.diagnosis?.trim() ||
+    latestInterventionWithDiagnosis?.reason?.trim() ||
+    (activeGate?.authority?.escalationReasons?.length
+      ? activeGate.authority.escalationReasons.join("；")
+      : activeGate?.reason || "");
+
+  const activeInterventionRoles = getActiveInterventionWorktreeRoles(run);
+  const defaultInterventionRole: WorkflowInterventionRole =
+    activeInterventionRoles[0] ?? "frontend";
+  const serverGateVerification = isBotIntervention
+    ? getGateInterventionVerification(run, activeGateId)
+    : null;
 
   // Gate & finalize inline prompt states
   const [pendingGateChoice, setPendingGateChoice] = useState<WorkflowGateChoiceCompat | null>(() =>
-    canReReview ? "re-review" : null,
+    autoOpenReReview ? "re-review" : null,
   );
   const [reReviewReason, setReReviewReason] = useState("");
   const [gateReason, setGateReason] = useState("");
+  const [interventionEdits, setInterventionEdits] = useState<WorkflowInterventionEdit[]>(() => [
+    createEmptyInterventionEdit(defaultInterventionRole),
+  ]);
+  const [interventionTestsRaw, setInterventionTestsRaw] = useState<
+    Record<WorkflowInterventionRole, string>
+  >({ backend: "", frontend: "" });
+  const [preparedReceipt, setPreparedReceipt] = useState<PreparedInterventionReceipt | null>(null);
+  const [receiptInvalidated, setReceiptInvalidated] = useState(false);
+  const [prepareNotice, setPrepareNotice] = useState<string | null>(null);
+
+  const localPreparedVerification =
+    preparedReceipt &&
+    preparedReceipt.runId === run.runId &&
+    preparedReceipt.gateId === activeGateId &&
+    preparedReceipt.revision >= (typeof run.revision === "number" ? run.revision : 0)
+      ? preparedReceipt.verification
+      : null;
+  const activeGateVerification = localPreparedVerification ?? serverGateVerification;
+  const hasPassedInterventionReceipt =
+    isBotIntervention &&
+    !receiptInvalidated &&
+    isInterventionVerificationPassed(activeGateVerification);
+  const isInterventionVerificationRunning =
+    isBotIntervention && activeGateVerification?.status === "running";
+  const touchedInterventionRoles: WorkflowInterventionRole[] = (
+    ["backend", "frontend"] as const
+  ).filter((role) => interventionEdits.some((edit) => edit.role === role));
   const [showRequestChanges, setShowRequestChanges] = useState(false);
   const [requestChangesText, setRequestChangesText] = useState("");
   const [cleanupConfirm, setCleanupConfirm] = useState<PendingCleanupConfirm | null>(null);
   const [expandedStageAttempts, setExpandedStageAttempts] = useState<Record<string, boolean>>({});
   const [showReviewHistory, setShowReviewHistory] = useState(false);
+  const [showBotInterventions, setShowBotInterventions] = useState(() =>
+    Boolean(isBotIntervention && botInterventionQuota?.humanTakeover && botInterventions.length > 0),
+  );
 
   const gateCardRef = useRef<HTMLDivElement | null>(null);
   const reReviewTextareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -182,14 +273,22 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
     submittingGateRef.current = false;
     preserveErrorFromGateKeyRef.current = null;
     setBusyAction(null);
-    setPendingGateChoice(canReReview ? "re-review" : null);
+    setPendingGateChoice(autoOpenReReview ? "re-review" : null);
     setReReviewReason("");
     setGateReason("");
+    setInterventionEdits([createEmptyInterventionEdit(defaultInterventionRole)]);
+    setInterventionTestsRaw({ backend: "", frontend: "" });
+    setPreparedReceipt(null);
+    setReceiptInvalidated(false);
+    setPrepareNotice(null);
     setShowRequestChanges(false);
     setRequestChangesText("");
     setCleanupConfirm(null);
     setActionError(null);
     setConfirmingStop(false);
+    setShowBotInterventions(
+      Boolean(isBotIntervention && botInterventionQuota?.humanTakeover && botInterventions.length > 0),
+    );
   }, [run.runId]);
 
   // Isolate gate form drafts and inflight busy state by runId + gateId
@@ -199,15 +298,27 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
     prevGateKeyRef.current = activeGateKey;
     submittingGateRef.current = false;
     setBusyAction((prev) => (prev?.startsWith("gate:") ? null : prev));
-    setPendingGateChoice(canReReview ? "re-review" : null);
+    setPendingGateChoice(autoOpenReReview ? "re-review" : null);
     setReReviewReason("");
     setGateReason("");
+    setInterventionEdits([createEmptyInterventionEdit(defaultInterventionRole)]);
+    setInterventionTestsRaw({ backend: "", frontend: "" });
+    setPreparedReceipt(null);
+    setReceiptInvalidated(false);
+    setPrepareNotice(null);
     if (preserveErrorFromGateKeyRef.current === prevKey) {
       preserveErrorFromGateKeyRef.current = null;
     } else {
       setActionError(null);
     }
-  }, [activeGateKey, canReReview]);
+  }, [activeGateKey, autoOpenReReview, defaultInterventionRole]);
+
+  // Auto-expand intervention history when an active intervention escalates to humanOnly
+  useEffect(() => {
+    if (isBotIntervention && botInterventionQuota?.humanTakeover && botInterventions.length > 0) {
+      setShowBotInterventions(true);
+    }
+  }, [isBotIntervention, botInterventionQuota?.humanTakeover, botInterventions.length]);
 
   useEffect(() => {
     if (!focusSection || focusSectionSeq <= 0) return;
@@ -216,7 +327,7 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
     if (target) {
       target.scrollIntoView({ behavior: "smooth", block: "nearest" });
     }
-    if (focusSection === "gate" && canReReview) {
+    if (focusSection === "gate" && autoOpenReReview) {
       setPendingGateChoice("re-review");
       if (reReviewTextareaRef.current) {
         reReviewTextareaRef.current.focus();
@@ -224,7 +335,7 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
         pendingFocusReReviewRef.current = true;
       }
     }
-  }, [focusSection, focusSectionSeq, canReReview]);
+  }, [focusSection, focusSectionSeq, autoOpenReReview]);
 
   useEffect(() => {
     if (pendingGateChoice === "re-review" && pendingFocusReReviewRef.current) {
@@ -241,6 +352,143 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
     [onNotice],
   );
 
+  const handlePrepareInterventionReReview = useCallback(async () => {
+    if (!run.activeGate || !isBotInterventionGate(run.activeGate)) return;
+    if (submittingGateRef.current) return;
+    const requestRunId = run.runId;
+    const requestGateId = run.activeGate.gateId;
+    const requestGateKey = `${requestRunId}:${requestGateId}`;
+    const trimmedReason = reReviewReason.trim();
+
+    if (!trimmedReason) {
+      setPendingGateChoice("re-review");
+      setActionError("请先填写根因诊断与改动说明，再执行受控替换与定向测试。");
+      if (reReviewTextareaRef.current) {
+        reReviewTextareaRef.current.focus();
+      } else {
+        pendingFocusReReviewRef.current = true;
+      }
+      return;
+    }
+
+    const validated = validateInterventionPrepareInput({
+      edits: interventionEdits,
+      testsRaw: interventionTestsRaw,
+      activeRoles: activeInterventionRoles,
+    });
+    if (!validated.ok) {
+      setActionError(validated.error);
+      return;
+    }
+
+    submittingGateRef.current = true;
+    preserveErrorFromGateKeyRef.current = null;
+    setBusyAction("gate:re-review-prepare");
+    setActionError(null);
+    setPrepareNotice(null);
+    try {
+      const res = await api.answerWorkflowGate(requestRunId, {
+        gateId: requestGateId,
+        choice: "re-review",
+        decidedBy: "human",
+        reason: trimmedReason,
+        interventionEdits: validated.edits,
+        interventionTests: validated.tests,
+      });
+      if (!isStillCurrentGate(requestRunId, requestGateId)) return;
+      if (!res.ok) {
+        setPreparedReceipt(null);
+        setActionError(res.message || "受控改动与定向测试准备失败");
+        if (res.statusCode === 403 || res.statusCode === 404 || res.statusCode === 409) {
+          preserveErrorFromGateKeyRef.current = requestGateKey;
+          try {
+            await onRefreshRuns();
+          } catch {
+            // Keep the backend error visible if refresh also fails.
+          }
+        }
+      } else if (res.statusCode === 202) {
+        const returnedRun = res.run;
+        const returnedGateId = returnedRun?.activeGate?.gateId ?? null;
+        const returnedVerification = returnedRun
+          ? getGateInterventionVerification(returnedRun, requestGateId)
+          : null;
+        if (
+          returnedRun &&
+          returnedGateId === requestGateId &&
+          isInterventionVerificationPassed(returnedVerification)
+        ) {
+          setPreparedReceipt({
+            runId: requestRunId,
+            gateId: requestGateId,
+            revision:
+              typeof returnedRun.revision === "number" ? returnedRun.revision : run.revision ?? 0,
+            verification: returnedVerification,
+          });
+          setReceiptInvalidated(false);
+          setPrepareNotice(
+            res.message || "定向测试已通过（202），请核对回执后点击「确认直接复审」提交。",
+          );
+          onNotice?.(res.message);
+        } else {
+          setPreparedReceipt(null);
+          setActionError(
+            returnedGateId && returnedGateId !== requestGateId
+              ? `当前关口已切换为 ${returnedGateId}，已忽略旧关口准备回执，请刷新后核对。`
+              : "服务端返回 202 但未包含当前关口已通过的定向测试回执，请刷新状态后核对。",
+          );
+          preserveErrorFromGateKeyRef.current = requestGateKey;
+        }
+        try {
+          await onRefreshRuns();
+        } catch {
+          // Keep the prepared receipt / status visible if refresh fails.
+        }
+      } else {
+        setPreparedReceipt(null);
+        setActionError(
+          res.message || "直接复审准备未返回 202 验证回执，请刷新当前关口状态后核对。",
+        );
+        preserveErrorFromGateKeyRef.current = requestGateKey;
+        try {
+          await onRefreshRuns();
+        } catch {
+          // Keep the error visible if refresh fails.
+        }
+      }
+    } catch (err) {
+      if (!isStillCurrentGate(requestRunId, requestGateId)) return;
+      setPreparedReceipt(null);
+      setActionError(err instanceof Error ? err.message : String(err));
+      const status =
+        err && typeof err === "object" && "status" in err
+          ? Number((err as { status?: unknown }).status)
+          : undefined;
+      if (status === 403 || status === 404 || status === 409) {
+        preserveErrorFromGateKeyRef.current = requestGateKey;
+        try {
+          await onRefreshRuns();
+        } catch {
+          // Keep the backend error visible if refresh also fails.
+        }
+      }
+    } finally {
+      if (isStillCurrentGate(requestRunId, requestGateId)) {
+        submittingGateRef.current = false;
+        setBusyAction(null);
+      }
+    }
+  }, [
+    run,
+    reReviewReason,
+    interventionEdits,
+    interventionTestsRaw,
+    activeInterventionRoles,
+    isStillCurrentGate,
+    onNotice,
+    onRefreshRuns,
+  ]);
+
   const handleGateSubmit = useCallback(
     async (
       choice: WorkflowGateChoiceCompat,
@@ -253,15 +501,25 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
       const requestGateId = run.activeGate.gateId;
       const requestGateKey = `${requestRunId}:${requestGateId}`;
       const trimmedReason = (reason || "").trim();
+      const interventionGate = isBotInterventionGate(run.activeGate);
+
+      if (choice === "summarize" && interventionGate) {
+        setActionError("干预关口禁止跳过独立审阅直接进入最终总结。");
+        return;
+      }
 
       if (choice === "re-review") {
-        if (!isHostVerificationGate(run.activeGate)) {
+        if (!isHostVerificationGate(run.activeGate) && !interventionGate) {
           setActionError("当前关口不支持直接复审。");
           return;
         }
         if (!trimmedReason) {
           setPendingGateChoice("re-review");
-          setActionError("请填写宿主机验证回执路径与摘要后再提交直接复审。");
+          setActionError(
+            interventionGate
+              ? "请填写根因诊断与改动说明后再提交直接复审。"
+              : "请填写宿主机验证回执路径与摘要后再提交直接复审。",
+          );
           if (reReviewTextareaRef.current) {
             reReviewTextareaRef.current.focus();
           } else {
@@ -269,12 +527,20 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
           }
           return;
         }
+        if (interventionGate && !hasPassedInterventionReceipt) {
+          setPendingGateChoice("re-review");
+          setActionError(
+            "直接复审需要当前关口已通过的受控替换与定向测试回执（202），禁止仅凭文字绕过验证；请先准备改动与测试，或改选定向返修。",
+          );
+          return;
+        }
       }
 
       if (
         (choice === "instruct-backend" ||
           choice === "instruct-frontend" ||
-          choice === "instruct-contract") &&
+          choice === "instruct-contract" ||
+          (choice === "fix-all" && interventionGate)) &&
         !trimmedReason
       ) {
         setPendingGateChoice(choice);
@@ -295,6 +561,11 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
         });
         if (!isStillCurrentGate(requestRunId, requestGateId)) return;
         if (!res.ok) {
+          if (interventionGate && choice === "re-review" && res.statusCode === 409) {
+            setPreparedReceipt(null);
+            setReceiptInvalidated(true);
+            setPrepareNotice(null);
+          }
           setActionError(res.message || "关口提交失败");
           if (res.statusCode === 403 || res.statusCode === 404 || res.statusCode === 409) {
             preserveErrorFromGateKeyRef.current = requestGateKey;
@@ -304,10 +575,16 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
               // Keep the backend error visible if refresh also fails.
             }
           }
+        } else if (interventionGate && choice === "re-review" && res.statusCode === 202) {
+          setPrepareNotice(res.message || "定向测试已通过（202），请再次确认直接复审。");
+          await onRefreshRuns();
         } else {
           setPendingGateChoice(null);
           setGateReason("");
           setReReviewReason("");
+          setPreparedReceipt(null);
+          setReceiptInvalidated(false);
+          setPrepareNotice(null);
           onNotice?.(res.message);
           await onRefreshRuns();
         }
@@ -318,6 +595,11 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
           err && typeof err === "object" && "status" in err
             ? Number((err as { status?: unknown }).status)
             : undefined;
+        if (interventionGate && choice === "re-review" && status === 409) {
+          setPreparedReceipt(null);
+          setReceiptInvalidated(true);
+          setPrepareNotice(null);
+        }
         if (status === 403 || status === 404 || status === 409) {
           preserveErrorFromGateKeyRef.current = requestGateKey;
           try {
@@ -333,7 +615,7 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
         }
       }
     },
-    [run, isStillCurrentGate, onNotice, onRefreshRuns],
+    [run, hasPassedInterventionReceipt, isStillCurrentGate, onNotice, onRefreshRuns],
   );
 
   const handlePauseRun = useCallback(async () => {
@@ -640,13 +922,24 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
                   {run.runId}
                 </span>
                 <span
-                  className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${runStatusBadge(run.status).className}`}
+                  className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${runStatusBadge(run.status, run.activeGate).className}`}
                 >
-                  {runStatusBadge(run.status).label}
+                  {runStatusBadge(run.status, run.activeGate).label}
                 </span>
                 {isWaitingHostVerification && (
                   <span className="rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[10px] font-medium text-indigo-700">
                     待宿主验证
+                  </span>
+                )}
+                {isWaitingBotIntervention && botInterventionQuota && (
+                  <span
+                    className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                      botInterventionQuota.humanTakeover
+                        ? "border-rose-200 bg-rose-50 text-rose-700"
+                        : "border-sky-200 bg-sky-50 text-sky-700"
+                    }`}
+                  >
+                    {formatBotInterventionBadgeLabel(botInterventionQuota, true)}
                   </span>
                 )}
                 <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] text-slate-600">
@@ -839,7 +1132,9 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
           className={`space-y-2.5 rounded-xl border-2 p-3 ${
             isHostVerification && !hostQuota?.humanTakeover
               ? "border-indigo-300 bg-indigo-50/50"
-              : "border-rose-300 bg-rose-50/60"
+              : isBotIntervention && !botInterventionQuota?.humanTakeover
+                ? "border-sky-300 bg-sky-50/50"
+                : "border-rose-300 bg-rose-50/60"
           }`}
         >
           <div className="flex items-center justify-between gap-2">
@@ -848,19 +1143,25 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
                 className={`h-4 w-4 ${
                   isHostVerification && !hostQuota?.humanTakeover
                     ? "text-indigo-600"
-                    : "text-rose-600"
+                    : isBotIntervention && !botInterventionQuota?.humanTakeover
+                      ? "text-sky-600"
+                      : "text-rose-600"
                 }`}
               />
               <span
                 className={`text-xs font-semibold ${
                   isHostVerification && !hostQuota?.humanTakeover
                     ? "text-indigo-950"
-                    : "text-rose-900"
+                    : isBotIntervention && !botInterventionQuota?.humanTakeover
+                      ? "text-sky-950"
+                      : "text-rose-900"
                 }`}
               >
                 {isHostVerification
                   ? `宿主机验证关口：${run.activeGate.gateId}`
-                  : `当前关口：${run.activeGate.gateId}`}
+                  : isBotIntervention
+                    ? `项目 bot 诊断干预关口：${run.activeGate.gateId}`
+                    : `当前关口：${run.activeGate.gateId}`}
               </span>
             </div>
             <span
@@ -869,20 +1170,55 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
                   ? hostQuota?.humanTakeover
                     ? "bg-rose-600 text-white"
                     : "bg-indigo-100 text-indigo-800"
-                  : run.activeGate.humanOnly
-                    ? "bg-rose-600 text-white"
-                    : "bg-amber-100 text-amber-800"
+                  : isBotIntervention && botInterventionQuota
+                    ? botInterventionQuota.humanTakeover
+                      ? "bg-rose-600 text-white"
+                      : "bg-sky-100 text-sky-800"
+                    : run.activeGate.humanOnly
+                      ? "bg-rose-600 text-white"
+                      : "bg-amber-100 text-amber-800"
               }`}
             >
               {isHostVerification
                 ? hostQuota?.humanTakeover
                   ? "已由主人接管"
                   : "项目 bot 可自主复审"
-                : run.activeGate.humanOnly
-                  ? "需主人拍板"
-                  : "项目 bot 自主判断中"}
+                : isBotIntervention && botInterventionQuota
+                  ? formatBotInterventionBadgeLabel(botInterventionQuota, true)
+                  : run.activeGate.humanOnly
+                    ? "需主人拍板"
+                    : "项目 bot 自主判断中"}
             </span>
           </div>
+
+          {showPinnedRootCause && (
+            <div
+              data-testid="bot-intervention-root-cause"
+              className="space-y-1.5 rounded-lg border border-rose-200 bg-white/95 p-2.5 text-xs text-rose-950"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <span className="font-semibold text-rose-800">
+                  项目 bot 根因诊断摘要（已升级主人）
+                </span>
+                {isBotIntervention && botInterventionQuota && (
+                  <span className="rounded bg-rose-100 px-1.5 py-0.5 font-mono text-[10px] font-medium text-rose-700">
+                    已用干预额度 {botInterventionQuota.used}/{botInterventionQuota.max}
+                  </span>
+                )}
+              </div>
+              {pinnedRootCauseText && (
+                <div className="max-h-40 overflow-y-auto whitespace-pre-wrap text-[11.5px] leading-relaxed text-slate-800">
+                  {pinnedRootCauseText}
+                </div>
+              )}
+              {run.activeGate.authority?.escalationReasons &&
+                run.activeGate.authority.escalationReasons.length > 0 && (
+                  <div className="text-[10.5px] text-rose-700">
+                    升级依据：{run.activeGate.authority.escalationReasons.join("；")}
+                  </div>
+                )}
+            </div>
+          )}
 
           {isHostVerification && (
             <div
@@ -900,19 +1236,26 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
             className={`text-xs ${
               isHostVerification && !hostQuota?.humanTakeover
                 ? "text-indigo-950"
-                : "text-rose-900"
+                : isBotIntervention && !botInterventionQuota?.humanTakeover
+                  ? "text-sky-950"
+                  : "text-rose-900"
             }`}
           >
             {run.activeGate.reason}
           </div>
 
-          {/* Phase 2 & Host Verification Governance Panel */}
-          {(isHostVerification || run.activeGate.evolution || run.activeGate.authority) && (
+          {/* Phase 2, Host Verification & Bot Intervention Governance Panel */}
+          {(isHostVerification ||
+            isBotIntervention ||
+            run.activeGate.evolution ||
+            run.activeGate.authority) && (
             <div
               className={`space-y-1 rounded-lg border bg-white/90 p-2 text-[11px] text-slate-700 ${
                 isHostVerification && !hostQuota?.humanTakeover
                   ? "border-indigo-200"
-                  : "border-rose-200"
+                  : isCalmAutoGate
+                    ? "border-sky-200"
+                    : "border-rose-200"
               }`}
             >
               {isHostVerification && hostQuota && (
@@ -946,6 +1289,50 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
                     )}
                 </div>
               )}
+              {isBotIntervention && botInterventionQuota && (
+                <div className="space-y-1 text-[10.5px] text-slate-700">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-medium text-slate-800">
+                      {botInterventionQuota.humanTakeover
+                        ? `项目 bot 自主干预：已用 ${botInterventionQuota.used}/${botInterventionQuota.max} 次`
+                        : `项目 bot 自主干预：第 ${botInterventionQuota.current}/${botInterventionQuota.max} 次（已用 ${botInterventionQuota.used}/${botInterventionQuota.max}，剩余 ${botInterventionQuota.remaining} 次）`}
+                    </span>
+                    <span
+                      className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                        botInterventionQuota.humanTakeover
+                          ? "bg-rose-100 text-rose-700"
+                          : "bg-sky-50 text-sky-700"
+                      }`}
+                    >
+                      {botInterventionQuota.humanTakeover
+                        ? interventionTriggers.includes("security_overreach")
+                          ? "安全越权已拦截，转主人接管"
+                          : botInterventionQuota.exhausted ||
+                              interventionTriggers.includes("quota_exhausted")
+                            ? "自主干预额度已耗尽，转主人接管"
+                            : "已升级主人接管"
+                        : "静默诊断中（不计入主人待办红点，可随时接管）"}
+                    </span>
+                  </div>
+                  {interventionTriggers.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1 text-[10px]">
+                      <span className="text-slate-500">触发条件：</span>
+                      {interventionTriggers.map((trig) => (
+                        <span
+                          key={trig}
+                          className={`rounded px-1.5 py-0.2 font-medium ${
+                            trig === "quota_exhausted" || trig === "security_overreach"
+                              ? "bg-rose-100 text-rose-700"
+                              : "bg-sky-100 text-sky-800"
+                          }`}
+                        >
+                          {formatBotInterventionTriggerLabel(trig, true)}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
               {run.activeGate.evolution && (
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-medium text-slate-800">
@@ -961,7 +1348,7 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
                   )}
                 </div>
               )}
-              {!isHostVerification && run.activeGate.authority && (
+              {!isHostVerification && !isBotIntervention && run.activeGate.authority && (
                 <div className="text-[10px] text-slate-600">
                   裁决权：{run.activeGate.authority.mustEscalateToHuman ? "主人专属" : "项目 bot 可自主"}
                   {typeof run.activeGate.authority.botAutoGateRoundsRemaining === "number" && (
@@ -1051,7 +1438,7 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
                 直接复审
               </button>
             )}
-            {effectiveAllowedChoices.includes("summarize") && (
+            {!isBotIntervention && effectiveAllowedChoices.includes("summarize") && (
               <button
                 type="button"
                 disabled={busyAction !== null}
@@ -1065,7 +1452,13 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
               <button
                 type="button"
                 disabled={busyAction !== null}
-                onClick={() => void handleGateSubmit("fix-all")}
+                onClick={() => {
+                  if (isBotIntervention) {
+                    setPendingGateChoice("fix-all");
+                  } else {
+                    void handleGateSubmit("fix-all");
+                  }
+                }}
                 className="rounded-lg border border-sky-300 bg-white px-2.5 py-1 text-[11px] font-medium text-sky-700 hover:bg-sky-50 disabled:opacity-50"
               >
                 按全部问题再修一轮
@@ -1144,12 +1537,14 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
           </div>
 
           {pendingGateChoice === "re-review" && canReReview && (
-            <div className="space-y-1.5 rounded-lg border border-indigo-200 bg-white p-2.5">
+            <div className="space-y-2 rounded-lg border border-indigo-200 bg-white p-2.5">
               <label
                 htmlFor={`host-evidence-${run.runId}-${run.activeGate.gateId}`}
                 className="block text-[11px] font-medium text-slate-800"
               >
-                宿主机验证回执路径与摘要（直接复审必填）：
+                {isBotIntervention
+                  ? "根因诊断与直接复审说明（必填）："
+                  : "宿主机验证回执路径与摘要（直接复审必填）："}
               </label>
               <textarea
                 id={`host-evidence-${run.runId}-${run.activeGate.gateId}`}
@@ -1160,14 +1555,278 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
                   preserveErrorFromGateKeyRef.current = null;
                   setReReviewReason(e.target.value);
                 }}
-                placeholder="填写宿主机已完成验证的回执路径、关键输出摘要与验收结论，将自动注入下一轮独立审阅..."
+                placeholder={
+                  isBotIntervention
+                    ? "写明已定位的根因、本次受控修改的意图与验收要点，将注入下一轮独立审阅..."
+                    : "填写宿主机已完成验证的回执路径、关键输出摘要与验收结论，将自动注入下一轮独立审阅..."
+                }
                 className="w-full rounded border border-slate-200 px-2 py-1.5 text-xs outline-none focus:border-indigo-400 focus:ring-1 focus:ring-indigo-400/30"
               />
+
+              {isBotIntervention && (
+                <div className="space-y-2">
+                  {hasPassedInterventionReceipt && activeGateVerification ? (
+                    <div
+                      data-testid="bot-intervention-verification-receipt"
+                      className="space-y-1.5 rounded-lg border border-emerald-200 bg-emerald-50/70 p-2 text-[11px] text-emerald-950"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <span className="font-semibold text-emerald-800">
+                          已取得当前关口定向验证回执（gate: {run.activeGate.gateId}）
+                        </span>
+                        <span className="rounded bg-emerald-100 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-800">
+                          passed · {activeGateVerification.files.length} 文件 /{" "}
+                          {activeGateVerification.checks.reduce(
+                            (sum, item) => sum + item.testsPassed,
+                            0,
+                          )}{" "}
+                          项测试通过
+                        </span>
+                      </div>
+                      {prepareNotice && (
+                        <div className="text-[10.5px] text-emerald-800">{prepareNotice}</div>
+                      )}
+                      <div className="space-y-0.5 rounded bg-white/85 px-2 py-1 font-mono text-[10px] text-slate-700">
+                        {activeGateVerification.files.map((file, idx) => (
+                          <div key={`${file.role}:${file.path}:${idx}`} className="break-all">
+                            [{file.role}] {file.path} ({file.sha256.slice(0, 10)})
+                          </div>
+                        ))}
+                        {activeGateVerification.checks.map((check, idx) => (
+                          <div key={`${check.role}:check:${idx}`} className="break-all text-emerald-800">
+                            测试 [{check.role}] {check.testFiles.join(", ")} · 通过{" "}
+                            {check.testsPassed} 项
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ) : isInterventionVerificationRunning ? (
+                    <div
+                      data-testid="bot-intervention-verification-running"
+                      className="flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50/70 px-2.5 py-1.5 text-[11px] text-sky-900"
+                    >
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-600" />
+                      <span>当前关口的定向测试正在执行中，请等待验证完成后再确认提交。</span>
+                    </div>
+                  ) : (
+                    <div
+                      data-testid="bot-intervention-prepare-form"
+                      className="space-y-2 rounded-lg border border-slate-200 bg-slate-50/70 p-2"
+                    >
+                      {receiptInvalidated && (
+                        <div
+                          data-testid="bot-intervention-receipt-invalidated"
+                          className="rounded border border-rose-200 bg-rose-50 px-2 py-1 text-[10.5px] text-rose-800"
+                        >
+                          当前关口回执已失效或工作区内容已变更，禁止直接提交复审。请核对最新状态或改选定向返修。
+                        </div>
+                      )}
+                      {activeGateVerification?.status === "failed" && (
+                        <div className="rounded border border-amber-200 bg-amber-50 px-2 py-1 text-[10.5px] text-amber-900">
+                          上一次定向测试未通过，受控替换已自动回滚。可调整替换内容与测试文件后重试，或改选定向返修。
+                        </div>
+                      )}
+                      {activeInterventionRoles.length === 0 ? (
+                        <div className="rounded border border-amber-200 bg-amber-50 px-2 py-1.5 text-[11px] text-amber-900">
+                          当前运行不存在活跃的隔离工作树，无法执行受控替换与定向测试。请选择「指示后端 / 指示前端 / 按全部问题再修一轮」等定向返修动作。
+                        </div>
+                      ) : !receiptInvalidated ? (
+                        <>
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <span className="text-[11px] font-medium text-slate-800">
+                              第一步：准备受控工作树替换与定向测试（返回 202 生成回执）
+                            </span>
+                            <button
+                              type="button"
+                              disabled={busyAction !== null || interventionEdits.length >= 8}
+                              onClick={() =>
+                                setInterventionEdits((prev) =>
+                                  prev.length >= 8
+                                    ? prev
+                                    : [...prev, createEmptyInterventionEdit(defaultInterventionRole)],
+                                )
+                              }
+                              className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[10px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                            >
+                              + 添加替换项（{interventionEdits.length}/8）
+                            </button>
+                          </div>
+
+                          <div className="space-y-2">
+                            {interventionEdits.map((edit, idx) => (
+                              <div
+                                key={idx}
+                                className="space-y-1.5 rounded border border-slate-200 bg-white p-2"
+                              >
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <select
+                                    aria-label={`替换端 #${idx + 1}`}
+                                    value={edit.role}
+                                    disabled={busyAction !== null}
+                                    onChange={(e) => {
+                                      const nextRole = e.target.value as WorkflowInterventionRole;
+                                      setInterventionEdits((prev) =>
+                                        prev.map((item, itemIdx) =>
+                                          itemIdx === idx ? { ...item, role: nextRole } : item,
+                                        ),
+                                      );
+                                    }}
+                                    className="rounded border border-slate-200 bg-white px-1.5 py-1 text-[11px] text-slate-800 outline-none focus:border-indigo-400"
+                                  >
+                                    {activeInterventionRoles.includes("backend") && (
+                                      <option value="backend">backend</option>
+                                    )}
+                                    {activeInterventionRoles.includes("frontend") && (
+                                      <option value="frontend">frontend</option>
+                                    )}
+                                  </select>
+                                  <input
+                                    type="text"
+                                    aria-label={`替换文件路径 #${idx + 1}`}
+                                    disabled={busyAction !== null}
+                                    value={edit.file}
+                                    onChange={(e) => {
+                                      const file = e.target.value;
+                                      setInterventionEdits((prev) =>
+                                        prev.map((item, itemIdx) =>
+                                          itemIdx === idx ? { ...item, file } : item,
+                                        ),
+                                      );
+                                    }}
+                                    placeholder="仓库相对路径，如 packages/web-chat/src/api.ts"
+                                    className="min-w-0 flex-1 rounded border border-slate-200 px-2 py-1 font-mono text-[11px] outline-none focus:border-indigo-400"
+                                  />
+                                  {interventionEdits.length > 1 && (
+                                    <button
+                                      type="button"
+                                      disabled={busyAction !== null}
+                                      onClick={() =>
+                                        setInterventionEdits((prev) =>
+                                          prev.filter((_, itemIdx) => itemIdx !== idx),
+                                        )
+                                      }
+                                      className="rounded border border-slate-200 px-1.5 py-0.5 text-[10px] text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+                                    >
+                                      移除
+                                    </button>
+                                  )}
+                                </div>
+                                <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                                  <textarea
+                                    aria-label={`原文本 #${idx + 1}`}
+                                    rows={2}
+                                    disabled={busyAction !== null}
+                                    value={edit.before}
+                                    onChange={(e) => {
+                                      const before = e.target.value;
+                                      setInterventionEdits((prev) =>
+                                        prev.map((item, itemIdx) =>
+                                          itemIdx === idx ? { ...item, before } : item,
+                                        ),
+                                      );
+                                    }}
+                                    placeholder="原文本（精确唯一匹配）"
+                                    className="w-full rounded border border-slate-200 px-2 py-1 font-mono text-[11px] outline-none focus:border-indigo-400"
+                                  />
+                                  <textarea
+                                    aria-label={`替换后文本 #${idx + 1}`}
+                                    rows={2}
+                                    disabled={busyAction !== null}
+                                    value={edit.after}
+                                    onChange={(e) => {
+                                      const after = e.target.value;
+                                      setInterventionEdits((prev) =>
+                                        prev.map((item, itemIdx) =>
+                                          itemIdx === idx ? { ...item, after } : item,
+                                        ),
+                                      );
+                                    }}
+                                    placeholder="替换后文本"
+                                    className="w-full rounded border border-slate-200 px-2 py-1 font-mono text-[11px] outline-none focus:border-indigo-400"
+                                  />
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+
+                          <div className="space-y-1.5">
+                            {touchedInterventionRoles.map((role) => (
+                              <div key={role} className="space-y-1">
+                                <label
+                                  htmlFor={`intervention-tests-${role}-${run.runId}-${activeGateId ?? ""}`}
+                                  className="block text-[10.5px] font-medium text-slate-700"
+                                >
+                                  {role === "backend" ? "后端" : "前端"}定向测试文件（1–8 个仓库内
+                                  .test/.spec 文件，每行或逗号分隔）：
+                                </label>
+                                <textarea
+                                  id={`intervention-tests-${role}-${run.runId}-${activeGateId ?? ""}`}
+                                  aria-label={
+                                    role === "backend" ? "后端定向测试文件" : "前端定向测试文件"
+                                  }
+                                  rows={2}
+                                  disabled={busyAction !== null}
+                                  value={interventionTestsRaw[role]}
+                                  onChange={(e) => {
+                                    const value = e.target.value;
+                                    setInterventionTestsRaw((prev) => ({ ...prev, [role]: value }));
+                                  }}
+                                  placeholder={
+                                    role === "backend"
+                                      ? "packages/server/src/workflow-runner.test.ts"
+                                      : "packages/web-chat/src/utils/workflow-overview-model.test.ts"
+                                  }
+                                  className="w-full rounded border border-slate-200 bg-white px-2 py-1 font-mono text-[11px] outline-none focus:border-indigo-400"
+                                />
+                              </div>
+                            ))}
+                          </div>
+
+                          <div className="flex justify-end">
+                            <button
+                              type="button"
+                              disabled={!reReviewReason.trim() || busyAction !== null}
+                              onClick={() => void handlePrepareInterventionReReview()}
+                              className="inline-flex items-center gap-1 rounded bg-sky-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-sky-700 disabled:opacity-50"
+                            >
+                              {busyAction === "gate:re-review-prepare" && (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              )}
+                              {busyAction === "gate:re-review-prepare"
+                                ? "执行受控替换与测试中..."
+                                : "应用替换并运行定向测试"}
+                            </button>
+                          </div>
+                        </>
+                      ) : null}
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-[10px] text-slate-500">
-                  将跳过开发返修，直接进入新一轮只读独立审阅。
+                  {isBotIntervention
+                    ? hasPassedInterventionReceipt
+                      ? "已核对当前关口有效回执，点击确认将跳过开发返修进入独立审阅。"
+                      : "两步协议：须先通过受控替换与定向测试（202）拿到当前关口回执，才能确认直接复审（200）。"
+                    : "将跳过开发返修，直接进入新一轮只读独立审阅。"}
                 </span>
                 <div className="flex items-center gap-1.5">
+                  {isBotIntervention && (
+                    <button
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={() => {
+                        setPendingGateChoice(null);
+                        setReReviewReason("");
+                        setPrepareNotice(null);
+                      }}
+                      className="rounded border border-slate-200 px-2 py-0.5 text-[11px] text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+                    >
+                      取消
+                    </button>
+                  )}
                   {reReviewReason.length > 0 && (
                     <button
                       type="button"
@@ -1180,7 +1839,11 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
                   )}
                   <button
                     type="button"
-                    disabled={!reReviewReason.trim() || busyAction !== null}
+                    disabled={
+                      !reReviewReason.trim() ||
+                      busyAction !== null ||
+                      (isBotIntervention && !hasPassedInterventionReceipt)
+                    }
                     onClick={() => void handleGateSubmit("re-review", reReviewReason)}
                     className="inline-flex items-center gap-1 rounded bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
                   >
@@ -1200,7 +1863,9 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
                 htmlFor={`gate-instruction-${run.runId}-${run.activeGate.gateId}`}
                 className="block text-[11px] font-medium text-slate-700"
               >
-                填写 {pendingGateChoice} 具体指示：
+                {isBotIntervention
+                  ? `填写 ${pendingGateChoice} 根因与修复指示（必填）：`
+                  : `填写 ${pendingGateChoice} 具体指示：`}
               </label>
               <textarea
                 id={`gate-instruction-${run.runId}-${run.activeGate.gateId}`}
@@ -1210,14 +1875,18 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
                   preserveErrorFromGateKeyRef.current = null;
                   setGateReason(e.target.value);
                 }}
-                placeholder="写明需要修改的具体位置与要求..."
+                placeholder={
+                  isBotIntervention
+                    ? "写明已确认的根因与需要对应端落实的具体修改要求..."
+                    : "写明需要修改的具体位置与要求..."
+                }
                 className="w-full rounded border border-slate-200 px-2 py-1 text-xs outline-none focus:border-emerald-400"
               />
               <div className="flex justify-end gap-1.5">
                 <button
                   type="button"
                   onClick={() => {
-                    setPendingGateChoice(canReReview ? "re-review" : null);
+                    setPendingGateChoice(autoOpenReReview ? "re-review" : null);
                     setGateReason("");
                   }}
                   className="rounded border border-slate-200 px-2 py-0.5 text-[11px] text-slate-600"
@@ -1233,6 +1902,125 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
                   确认派发
                 </button>
               </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Bot Intervention Trajectory Accordion */}
+      {(isBotIntervention || botInterventions.length > 0) && (
+        <div
+          data-testid="bot-intervention-history"
+          className="rounded-xl border border-slate-200 bg-white p-3"
+        >
+          <button
+            type="button"
+            aria-expanded={showBotInterventions}
+            onClick={() => setShowBotInterventions((v) => !v)}
+            className="flex w-full items-center justify-between text-xs font-semibold text-slate-700"
+          >
+            <span>项目 bot 干预记录 ({botInterventions.length})</span>
+            {showBotInterventions ? (
+              <ChevronDown className="h-3.5 w-3.5" />
+            ) : (
+              <ChevronRight className="h-3.5 w-3.5" />
+            )}
+          </button>
+          {showBotInterventions && (
+            <div className="mt-2 space-y-2">
+              {botInterventions.length === 0 ? (
+                <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50 px-2.5 py-2 text-[11px] text-slate-500">
+                  当前正由项目 bot 排查根因，尚无已落盘的历史干预轨迹。
+                </div>
+              ) : (
+                botInterventions.map((rec, idx) => (
+                  <div
+                    key={`${rec.gateId}-${rec.openedAt}-${idx}`}
+                    className="space-y-1.5 rounded-lg border border-slate-100 bg-slate-50 p-2 text-[11px]"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <span className="font-semibold text-slate-700">
+                        第 {rec.round} 轮 · {rec.gateId}
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1 text-[10px]">
+                        {rec.choice && (
+                          <span className="rounded bg-indigo-50 px-1.5 py-0.2 font-mono font-medium text-indigo-700">
+                            {rec.choice}
+                          </span>
+                        )}
+                        {rec.decidedBy && (
+                          <span className="rounded bg-slate-200/80 px-1.5 py-0.2 text-slate-600">
+                            {rec.decidedBy === "human" ? "主人接管" : "项目 bot"}
+                          </span>
+                        )}
+                        {rec.escalatedToHuman && (
+                          <span className="rounded bg-rose-100 px-1.5 py-0.2 font-medium text-rose-700">
+                            已升级主人
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    {rec.triggers.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1 text-[10px]">
+                        {rec.triggers.map((trig) => (
+                          <span
+                            key={trig}
+                            className="rounded bg-sky-100/80 px-1.5 py-0.2 text-sky-800"
+                          >
+                            {formatBotInterventionTriggerLabel(trig, true)}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {rec.diagnosis && (
+                      <div className="whitespace-pre-wrap text-slate-700">
+                        <span className="font-medium text-slate-800">诊断：</span>
+                        {rec.diagnosis}
+                      </div>
+                    )}
+                    {rec.reason && rec.reason !== rec.diagnosis && (
+                      <div className="whitespace-pre-wrap text-slate-600">
+                        <span className="font-medium text-slate-700">处置说明：</span>
+                        {rec.reason}
+                      </div>
+                    )}
+                    {rec.changedFiles &&
+                      (rec.changedFiles.backend.length > 0 ||
+                        rec.changedFiles.frontend.length > 0) && (
+                        <div className="space-y-0.5 rounded bg-white/80 px-2 py-1 font-mono text-[10px] text-slate-600">
+                          {rec.changedFiles.backend.length > 0 && (
+                            <div className="break-all">
+                              后端改动：{rec.changedFiles.backend.join(", ")}
+                            </div>
+                          )}
+                          {rec.changedFiles.frontend.length > 0 && (
+                            <div className="break-all">
+                              前端改动：{rec.changedFiles.frontend.join(", ")}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    {rec.verification && (
+                      <div className="rounded bg-white/80 px-2 py-1 font-mono text-[10px] text-slate-600">
+                        验证回执：{rec.verification.status} · {rec.verification.files.length} 个文件
+                        {rec.verification.checks.length > 0 &&
+                          ` · 通过 ${rec.verification.checks.reduce((sum, item) => sum + item.testsPassed, 0)} 项测试`}
+                      </div>
+                    )}
+                    {rec.reviewResult && (
+                      <div className="rounded border border-slate-200/80 bg-white px-2 py-1 text-[10.5px] text-slate-700">
+                        <span className="font-medium">
+                          复审第 {rec.reviewResult.round} 轮 · {rec.reviewResult.verdict}（阻断{" "}
+                          {rec.reviewResult.blockingCount}）
+                        </span>
+                        {rec.reviewResult.summary && (
+                          <span className="text-slate-600"> · {rec.reviewResult.summary}</span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ))
+              )}
             </div>
           )}
         </div>
@@ -1265,6 +2053,12 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
           {run.finalReview.summaryExcerpt && (
             <div className="max-h-36 overflow-y-auto whitespace-pre-wrap rounded-lg bg-white/90 p-2 text-[11px] text-slate-700">
               {run.finalReview.summaryExcerpt}
+            </div>
+          )}
+
+          {botInterventions.length > 0 && (
+            <div className="rounded-lg border border-sky-200 bg-sky-50/70 px-2.5 py-1.5 text-[11px] text-sky-900">
+              本次运行包含 {botInterventions.length} 次项目 bot 干预记录，可在上方「项目 bot 干预记录」展开复核完整轨迹。
             </div>
           )}
 
