@@ -988,6 +988,8 @@ export interface WorkflowLongTaskRecord {
   command: string;
   cwd: string;
   launchMode: "systemd-user" | "detached";
+  /** Missing on legacy records, which used bubblewrap. */
+  isolationMode?: "bwrap" | "host-native";
   unitName?: string;
   /** A dispatch with an uncertain outcome must verify this description before stopping its unit. */
   pendingUnitDescription?: string;

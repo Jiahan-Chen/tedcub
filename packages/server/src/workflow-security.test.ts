@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { ChildProcess, spawn } from "node:child_process";
+import { ChildProcess, execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import { setImmediate as tick, setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
 import { callTedcubTool, executeWorkflowTool, signTedcubMcpCaller, verifyTedcubMcpCaller } from "@chat-sop/harness-pi";
 import { SopKernel } from "@chat-sop/sop-kernel";
 import { Hono } from "hono";
@@ -167,7 +168,9 @@ test("host long-task paths apply sensitive-file policy relative to the verified 
   fs.writeFileSync(path.join(cwd, "README.md"), "ordinary");
   fs.writeFileSync(path.join(cwd, ".env.example"), "template");
   fs.symlinkSync(".env", path.join(cwd, "alias.txt"));
+  fs.symlinkSync(".env.missing", path.join(cwd, "dangling-env"));
   fs.symlinkSync("local config", path.join(cwd, "linked"));
+  fs.symlinkSync(dataDir, path.join(cwd, "control-link"));
   const kernel = new SopKernel({ dataDir, rolloverSoftTokenLimit: 12_000, rolloverWindowTurns: 6 });
   const parent = kernel.createRoom({ name: "Project bot", kind: "direct" });
   const launch = t.mock.fn<typeof launchWorkflowLongTask>(async (input) => ({
@@ -203,21 +206,277 @@ test("host long-task paths apply sensitive-file policy relative to the verified 
     ["cat", [path.join(cwd, ".env")]],
     ["cat .env"], ["cat ./.env"], ["cat<.env"],
     ["cat 'local config/.env.local'"], ["cat", ["local config/.env.local"]],
-    ["tool --env-file=linked/.env.local"], ["cat", ["alias.txt"]],
+    ["tool --env-file=linked/.env.local"], ["cat", ["alias.txt"]], ["touch dangling-env"],
+    ["ls ~/.ssh"], ["ls ~/.gnupg"], ["ls ~/.aws"], ["ls ~/.tedcub"],
+    ["ls", [dataDir]], ["ls control-link"], ["touch control-link/new-file"],
   ] as const;
   for (const [command, args] of denied) {
     await t.test(`${command} ${args?.join(" ") ?? ""}`, async () => {
       const before = launch.mock.callCount();
-      const response = await runTask(command, args ? [...args] : undefined);
+      const response = await host.startLongTask!({ runId, stage: "backend", callerRoomId: room,
+        cwd, command, args: args ? [...args] : undefined });
       assert.equal(launch.mock.callCount(), before, "denied target reached the executor");
       assert.equal(response.ok, false);
-      assert.match(response.text, /敏感保护规则/);
+      assert.equal(response.statusCode, 403);
+      assert.match(response.message, /敏感保护规则/);
     });
   }
   const before = launch.mock.callCount();
   const allowed = await runTask("cat", ["README.md", ".env.example"]);
   assert.equal(allowed.ok, true, allowed.text);
   assert.equal(launch.mock.callCount(), before + 1);
+});
+
+test("host-native managed tasks inherit host environment, persist isolation and stop cleanly", async (t) => {
+  const ps = promisify(execFile);
+  const liveProcesses = async () => (await ps("ps", ["-axo", "pid=,pgid=,stat="])).stdout
+    .trim().split("\n").map((row) => {
+      const [pid, group, state] = row.trim().split(/\s+/);
+      return { pid: Number(pid), group: Number(group), state };
+    })
+    // An orphan may remain in the table as a zombie until its new parent reaps it.
+    .filter(({ state }) => state && !state.startsWith("Z"));
+  const poll = async <T>(read: () => T | Promise<T>, ready: (value: T) => boolean): Promise<T> => {
+    const deadline = performance.now() + 3_000;
+    let value = await read();
+    while (!ready(value) && performance.now() < deadline) {
+      await delay(25);
+      value = await read();
+    }
+    return value;
+  };
+  const hasUserBus = await detectSystemdUser();
+  for (const launchMode of ["detached", "systemd-user"] as const) {
+    await t.test(launchMode, async (sub) => {
+      if (launchMode === "systemd-user" && !hasUserBus) return sub.skip("systemd user bus unavailable");
+      const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "tedcub-native-longtask-")));
+      const dataDir = path.join(root, "state");
+      const projectRoot = fs.mkdirSync(path.join(root, "project"), { recursive: true })!;
+      const runtime = process.env.XDG_RUNTIME_DIR ?? (hasUserBus ? `/run/user/${process.getuid?.()}` : root);
+      const kernel = new SopKernel({ dataDir, rolloverSoftTokenLimit: 12_000, rolloverWindowTurns: 6 });
+      const parent = kernel.createRoom({ name: "Native long task", kind: "direct" });
+      const secretNames = ["TEDCUB_MCP_SECRET", "TEDCUB_API_TOKEN", "TEDCUB_AUTH_TOKEN",
+        "TEDCUB_SESSION_ID", "TEDCUB_INTERNAL_KEY", "TEDCUB_SECRET_KEY", "LLM_API_KEY", "NINEROUTER_API_KEY"];
+      const secretValue = `synthetic-${launchMode}-credential`;
+      const runner = new WorkflowRunner({
+        kernel, dataDir, hubLessonsDir: null,
+        executeTurn: async ({ stage }) => ({ ok: true, text: stage === "review"
+          ? '```json:workflow-review\n{"verdict":"PASS","summary":"Clean","contractCheck":"OK","findings":[],"requiredChecks":[]}\n```'
+          : "fixture" }),
+        launchLongTask: (input) => launchWorkflowLongTask({ ...input, forceDetached: launchMode === "detached",
+          env: { ...process.env, XDG_RUNTIME_DIR: runtime, CUDA_TEDCUB_TEST: "fixture gpu toolchain",
+            ...Object.fromEntries(secretNames.map((name) => [name, secretValue])) },
+        }),
+      });
+      const { runId } = await runner.startRun({
+        projectRoomId: parent.id, projectRoot, useWorktree: false, hostAccess: true,
+        task: "Verify native long task lifecycle", skipFrontend: true,
+      });
+      const external = spawn("/bin/sleep", ["30"], { detached: true, stdio: "ignore" });
+      const taskGroups = new Set<number>();
+      sub.after(async () => {
+        try { await runner.stopRun(runId); } finally {
+          external.kill();
+          // Clean up this fixture even if a mutation leaves a finished task's worker running.
+          for (const { pid, group } of await liveProcesses()) {
+            if (!taskGroups.has(group)) continue;
+            try { process.kill(pid, "SIGKILL"); } catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+            }
+          }
+          runner.dispose();
+          kernel.dispose();
+          fs.rmSync(root, { recursive: true, force: true });
+        }
+      });
+      const settled = await runner.waitForSettled(runId, 5_000);
+      assert.ok(settled?.activeGate);
+      const backend = settled?.stages.backend.activeSubRoomId;
+      const review = settled?.stages.review.activeSubRoomId;
+      assert.ok(backend && review);
+      const host = runner.createToolHost();
+      assert.equal((await host.startLongTask!({ runId, stage: "backend", command: "true", callerRoomId: review })).statusCode, 403);
+      const hostDisk = process.platform === "linux" ? process.env.TEDCUB_TEST_HOST_MOUNTPOINT : undefined;
+
+      const command = [
+        "set -e",
+        'test -d "$XDG_RUNTIME_DIR"',
+        'test "$CUDA_TEDCUB_TEST" = "fixture gpu toolchain"',
+        ...secretNames.map((name) => `test -z "\${${name}+present}"`),
+        ...(launchMode === "systemd-user" ? ["systemctl --user show -p Version --value"] : []),
+        ...(process.platform === "linux" ? ["findmnt -n -o TARGET -T .", "readlink /proc/self/ns/mnt"] : []),
+        ...(hostDisk ? ['findmnt -n --mountpoint "$TEDCUB_TEST_HOST_MOUNTPOINT" -o TARGET'] : []),
+        'printf "%s\\n" "$XDG_RUNTIME_DIR"',
+        "trap '' HUP",
+      ].join("; ") + `; sleep 30 & printf 'native-ready:%s\\n' "$!"`;
+      const start = async (shellTail = "wait") => {
+        const response = await executeWorkflowTool(kernel, backend, {
+          action: "start_longtask", command: `${command}; ${shellTail}`,
+        }, host);
+        assert.equal(response.ok, true, response.text);
+        const task = runner.getRun(runId)?.longTasks?.at(-1);
+        assert.ok(task?.pid);
+        assert.equal(task.launchMode, launchMode);
+        assert.equal(task.isolationMode, "host-native");
+        const log = await poll(() => fs.readFileSync(task.logPath, "utf8"),
+          (value) => /native-ready:\d+\n|__TEDCUB_EXIT:/.test(value));
+        const worker = log.match(/^native-ready:(\d+)$/m);
+        assert.ok(worker, log);
+        const workerPid = Number(worker[1]);
+        const group = task.pid;
+        taskGroups.add(group);
+        const members = (await liveProcesses()).filter((proc) => proc.group === group).map(({ pid }) => pid);
+        assert.ok(members.includes(group) && members.includes(workerPid) && group !== workerPid,
+          "the shell and background worker must be alive in the same process group");
+        assert.ok(log.split("\n").includes(runtime), log);
+        if (process.platform === "linux") {
+          assert.ok(log.includes(fs.readlinkSync("/proc/self/ns/mnt")), log);
+        }
+        if (hostDisk) assert.ok(log.split("\n").includes(hostDisk), log);
+        assert.ok(!log.includes(secretValue));
+        const meta = fs.readFileSync(task.metaPath, "utf8");
+        assert.equal(JSON.parse(meta).isolationMode, "host-native");
+        assert.ok(!meta.includes(secretValue));
+        const store = new WorkflowRunStore(dataDir);
+        assert.equal(store.loadRun(settled.projectSlug, runId)?.longTasks?.at(-1)?.isolationMode, "host-native");
+        assert.ok(!fs.readFileSync(store.getRunFilePath(settled.projectSlug, runId), "utf8").includes(secretValue));
+        assert.match((await host.listLongTasks!(runId)).summary, /isolation=host-native/);
+        return { taskId: task.taskId, shellPid: task.pid, workerPid, group, logPath: task.logPath };
+      };
+      const assertReclaimed = async ({ shellPid, workerPid, group }: Awaited<ReturnType<typeof start>>, action: string) => {
+        const remaining = await poll(async () => (await liveProcesses()).filter((proc) =>
+          proc.pid === shellPid || proc.pid === workerPid || proc.group === group), (members) => members.length === 0);
+        assert.deepEqual(remaining, [], `${action} left live processes (shell=${shellPid}, worker=${workerPid}, group=${group})`);
+        taskGroups.delete(group);
+        assert.ok((await liveProcesses()).some(({ pid }) => pid === external.pid), "external process must remain alive");
+      };
+
+      if (launchMode === "detached") {
+        const exited = await start("while [ ! -f release-shell ]; do sleep 0.05; done; exit 0");
+        fs.writeFileSync(path.join(projectRoot, "release-shell"), "");
+        const log = await poll(() => fs.readFileSync(exited.logPath, "utf8"),
+          (value) => value.includes("__TEDCUB_EXIT:0__"));
+        assert.match(log, /__TEDCUB_EXIT:0__/, "wrapper must record the shell's normal exit");
+        await assertReclaimed(exited, "shell exit");
+      }
+
+      const task = await start();
+      assert.equal((await host.stopLongTask!({ runId, taskId: task.taskId, callerRoomId: review })).statusCode, 403);
+      const stopped = await executeWorkflowTool(kernel, backend, { action: "stop_longtask", taskId: task.taskId }, host);
+      assert.equal(stopped.ok, true, stopped.text);
+      await assertReclaimed(task, "stop_longtask");
+
+      const second = await start();
+      const stoppedAtGate = await runner.answerGate({
+        runId, gateId: settled.activeGate.gateId, choice: "stop", decidedBy: "human",
+      });
+      assert.equal(stoppedAtGate.ok, true, stoppedAtGate.message);
+      assert.equal(runner.getRun(runId)?.longTasks?.at(-1)?.status, "stopped");
+      await assertReclaimed(second, "gate stop");
+    });
+  }
+});
+
+test("host-native systemd dispatch supplies client environment by name and filters manager credentials", async (t) => {
+  if (process.platform !== "linux") return t.skip("systemd dispatch only runs on Linux");
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "tedcub-native-systemd-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  for (const name of ["systemctl", "systemd-run"]) fs.writeFileSync(path.join(root, name), "", { mode: 0o700 });
+  const clientSecrets = {
+    TEDCUB_MCP_SECRET: "synthetic-client-mcp-secret",
+    LLM_API_KEY: "synthetic-client-llm-secret",
+    NINEROUTER_API_KEY: "synthetic-client-ninerouter-secret",
+  };
+  const managerSecrets = {
+    TEDCUB_AUTH_TOKEN: "synthetic-manager-auth-secret",
+    LLM_API_KEY: "synthetic-manager-llm-secret",
+    NINEROUTER_API_KEY: "synthetic-manager-ninerouter-secret",
+  };
+  const env = {
+    PATH: `${root}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+    HOME: root, XDG_RUNTIME_DIR: root,
+    DBUS_SESSION_BUS_ADDRESS: "unix:path=/fixture-bus", CONDA_PREFIX: "/fixture env",
+    ...clientSecrets,
+  };
+  const prototype = ChildProcess.prototype as ChildProcess & {
+    spawn(options: { file: string; args: string[]; envPairs: string[] }): number;
+  };
+  const originalSpawn = prototype.spawn;
+  let wrapperExit: Promise<number | null> | undefined;
+  const forwardedCredentials: string[] = [];
+  const inheritedClientCredentials: string[] = [];
+  let leakedValueInArgs = false;
+  t.mock.method(prototype, "spawn", function (this: ChildProcess, options: Parameters<typeof originalSpawn>[0]) {
+    const name = path.basename(options.file);
+    if (name !== "systemctl" && name !== "systemd-run") return originalSpawn.call(this, options);
+    this.stdout = new PassThrough();
+    this.stderr = new PassThrough();
+    queueMicrotask(() => {
+      if (name === "systemd-run") {
+        const vars = options.args.filter((arg) => arg.startsWith("--setenv=")).map((arg) => arg.slice(9));
+        assert.ok(vars.includes("PATH") && vars.includes("CONDA_PREFIX") && vars.includes("DBUS_SESSION_BUS_ADDRESS"));
+        assert.ok(vars.every((variable) => !variable.includes("=")));
+        const clientEnv = Object.fromEntries(options.envPairs.map((pair) => {
+          const equals = pair.indexOf("=");
+          return [pair.slice(0, equals), pair.slice(equals + 1)];
+        }));
+        forwardedCredentials.push(...Object.keys(clientSecrets).filter((key) => vars.includes(key)));
+        inheritedClientCredentials.push(...Object.keys(clientSecrets).filter((key) => Object.hasOwn(clientEnv, key)));
+        leakedValueInArgs = Object.values(clientSecrets).some((value) => options.args.some((arg) => arg.includes(value)));
+        const [file, ...args] = options.args.slice(-3);
+        const wrapper = spawn(file!, args, { cwd: root, stdio: "ignore", env: {
+          ...managerSecrets, ...Object.fromEntries(vars.map((variable) => [variable, clientEnv[variable]])),
+        } });
+        wrapperExit = new Promise<number | null>((resolve, reject) => {
+          wrapper.once("error", reject);
+          wrapper.once("exit", resolve);
+        });
+      }
+      if (name === "systemctl") this.stdout!.push("fixture\n");
+      this.stdout!.push(null);
+      this.stderr!.push(null);
+      this.emit("close", 0, null);
+    });
+    return 0;
+  });
+  const dataDir = path.join(root, "state");
+  const projectRoot = fs.mkdirSync(path.join(root, "project"), { recursive: true })!;
+  const kernel = new SopKernel({ dataDir, rolloverSoftTokenLimit: 12_000, rolloverWindowTurns: 6 });
+  const runner = new WorkflowRunner({
+    kernel, dataDir, hubLessonsDir: null,
+    executeTurn: async () => ({ ok: true, text: "fixture" }),
+    launchLongTask: (input) => launchWorkflowLongTask({ ...input, env }),
+  });
+  t.after(() => { runner.dispose(); kernel.dispose(); });
+  const run = await runner.startRun({
+    projectRoomId: kernel.createRoom({ name: "Systemd long task", kind: "direct" }).id,
+    projectRoot, task: "Verify native environment transfer", hostAccess: true,
+    skipFrontend: true, useWorktree: false, gateMode: "human",
+  });
+  await runner.waitForSettled(run.runId, 5_000);
+  const command = [
+    'test "$CONDA_PREFIX" = "/fixture env"',
+    'test "$DBUS_SESSION_BUS_ADDRESS" = "unix:path=/fixture-bus"',
+    ...Object.keys({ ...clientSecrets, ...managerSecrets }).map((name) => `test -z "\${${name}+present}"`),
+  ].join(" && ");
+  const result = await runner.launchLongTask({ runId: run.runId, stage: "backend", command });
+  assert.ok(result.ok && result.task, result.message);
+  const { task } = result;
+  assert.equal(task.launchMode, "systemd-user");
+  assert.equal(task.isolationMode, "host-native");
+  assert.ok(wrapperExit);
+  assert.equal(await wrapperExit, 0, "the business process inherited a credential or missed required host environment");
+  assert.deepEqual(forwardedCredentials, []);
+  assert.deepEqual(inheritedClientCredentials, []);
+  assert.equal(leakedValueInArgs, false);
+  assert.equal((await probeWorkflowLongTask(task)).status, "done");
+  const ledgerPath = new WorkflowRunStore(dataDir).getRunFilePath(run.projectSlug, run.runId);
+  for (const file of [task.metaPath, task.logPath, ledgerPath]) {
+    const content = fs.readFileSync(file, "utf8");
+    for (const value of [...Object.values(clientSecrets), ...Object.values(managerSecrets)]) {
+      assert.ok(!content.includes(value), `credential persisted in ${path.basename(file)}`);
+    }
+  }
 });
 
 test("direct long-task writes never reach the runner", async () => {
@@ -393,6 +652,8 @@ test("systemd long-task launches isolate same-label jobs and only clean confirme
   const second = await start();
   assert.ok(first.ok && first.task?.unitName, first.message);
   assert.ok(second.ok && second.task?.unitName, second.message);
+  assert.equal(first.task.isolationMode, "bwrap");
+  assert.equal(JSON.parse(fs.readFileSync(first.task.metaPath, "utf8")).isolationMode, "bwrap");
   firstTask = first.task;
   const firstUnit = first.task.unitName;
   assert.equal(first.task.taskId.slice(0, 24), second.task.taskId.slice(0, 24));

@@ -256,7 +256,7 @@ function validateExtraAllowedDirectories(input: unknown): string[] {
   }))];
 }
 
-function isDevelopmentStage(stage: WorkflowStageId): boolean {
+function isDevelopmentStage(stage: WorkflowStageId): stage is "backend" | "frontend" {
   return stage === "backend" || stage === "frontend";
 }
 
@@ -3200,7 +3200,7 @@ export class WorkflowRunner {
     return { ok: true, cwd, writableRoots, controlDirectory };
   }
 
-  /** Phase 2: Launches an isolated workflow long task (`systemd-run --user` when available, else detached). */
+  /** Launches a managed workflow long task (`systemd-run --user` when available, else detached). */
   async launchLongTask(input: {
     runId: string;
     stage: WorkflowStageId;
@@ -3248,6 +3248,19 @@ export class WorkflowRunner {
     const configured = this.deps.engine?.authManager.getPolicy() ?? policy;
     const deniedPaths = [...new Set([...DEFAULT_DENIED_PATHS, ...configured.deniedPaths])];
     const targetPaths = resolveLongTaskTargets(cwdCheck.cwd, baseCmd, input.args);
+    const hostNative = isDevelopmentStage(input.stage) && run.options.hostAccess === true &&
+      preset === "full-auto" && process.env.TEDCUB_LONG_TASK_HOST_NATIVE !== "0";
+    if (hostNative) {
+      // The default stage worktree sits inside ~/.tedcub. Keep only that worktree accessible here.
+      const stageWorktree = run.worktrees[input.stage]?.path;
+      const tedcubDirectory = path.join(os.homedir(), ".tedcub");
+      const tedcubRoots = resolveLongTaskTargets(tedcubDirectory, "", [tedcubDirectory]);
+      if (targetPaths.some((target) => isPathInside(target, cwdCheck.controlDirectory) ||
+        (tedcubRoots.some((root) => isPathInside(target, root)) &&
+          !(stageWorktree && isPathInside(target, stageWorktree))))) {
+        return { ok: false, statusCode: 403, message: "路径命中敏感保护规则（Tedcub 控制目录）" };
+      }
+    }
     const deniedPath = createDeniedPathMatcher(deniedPaths);
     for (const target of targetPaths) {
       const denied = deniedPath(target);
@@ -3286,7 +3299,7 @@ export class WorkflowRunner {
           cwd: cwdCheck.cwd,
           runDir,
           access: {
-            preset, writableRoots: cwdCheck.writableRoots, controlDirectory: cwdCheck.controlDirectory, deniedPaths,
+            preset, writableRoots: cwdCheck.writableRoots, controlDirectory: cwdCheck.controlDirectory, deniedPaths, hostNative,
           },
           forceDetached: input.forceDetached,
           signal: controller.signal,
@@ -3334,7 +3347,7 @@ export class WorkflowRunner {
       return {
         ok: true,
         statusCode: 201,
-        message: `已在隔离环境（${task.launchMode}${task.unitName ? ` / ${task.unitName}` : ""}）启动长任务 ${task.taskId}（cwd=${task.cwd}，log=${task.logPath}）。`,
+        message: `已启动受管长任务 ${task.taskId}（${task.isolationMode ?? "bwrap"} / ${task.launchMode}${task.unitName ? ` / ${task.unitName}` : ""}，cwd=${task.cwd}，log=${task.logPath}）。`,
         task: structuredClone(task),
         run: structuredClone(run),
       };
@@ -3752,7 +3765,7 @@ export class WorkflowRunner {
         const summary = res.tasks
           .map(
             (t) =>
-              `- ${t.taskId} [${t.status}] stage=${t.stage} mode=${t.launchMode}${t.unitName ? ` unit=${t.unitName}` : ""} pid=${t.pid ?? "-"} exit=${t.exitCode ?? "-"} owned=${t.ownedByRun} log=${t.logPath}${t.summary ? ` (${t.summary})` : ""}`,
+              `- ${t.taskId} [${t.status}] stage=${t.stage} mode=${t.launchMode} isolation=${t.isolationMode ?? "bwrap"}${t.unitName ? ` unit=${t.unitName}` : ""} pid=${t.pid ?? "-"} exit=${t.exitCode ?? "-"} owned=${t.ownedByRun} log=${t.logPath}${t.summary ? ` (${t.summary})` : ""}`,
           )
           .join("\n");
         return { ok: true, statusCode: 200, summary, tasks: res.tasks };

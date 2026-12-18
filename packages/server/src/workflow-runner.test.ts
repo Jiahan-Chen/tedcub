@@ -1622,6 +1622,12 @@ test("Codex MCP approval is scoped to the exact server, tool and preset", () => 
 });
 
 test("workflow host permissions are persisted and scoped to each stage", async (t) => {
+  const previousFuse = process.env.TEDCUB_LONG_TASK_HOST_NATIVE;
+  delete process.env.TEDCUB_LONG_TASK_HOST_NATIVE;
+  t.after(() => {
+    if (previousFuse === undefined) delete process.env.TEDCUB_LONG_TASK_HOST_NATIVE;
+    else process.env.TEDCUB_LONG_TASK_HOST_NATIVE = previousFuse;
+  });
   const root = fs.realpathSync(makeTempDir("tedcub-wf-host-permissions-"));
   const kernel = makeKernel(path.join(root, "state"));
   const projectRoot = fs.mkdirSync(path.join(root, "project"), { recursive: true })!;
@@ -1646,6 +1652,7 @@ test("workflow host permissions are persisted and scoped to each stage", async (
       return {
         taskId: "host-test", runId: input.runId, stage: input.stage, command: input.command, cwd: input.cwd,
         launchMode: "detached", logPath, metaPath: path.join(input.runDir, "mock-host-task.json"),
+        isolationMode: input.access.hostNative ? "host-native" : "bwrap",
         status: "done", exitCode: 0, ownedByRun: true, startedAt: new Date().toISOString(),
       };
     },
@@ -1760,6 +1767,7 @@ test("workflow host permissions are persisted and scoped to each stage", async (
       assert.deepEqual(lastLaunch.access.writableRoots, [projectRoot, extra]);
       assert.equal(lastLaunch.access.controlDirectory, dataDir);
       assert.ok(lastLaunch.access.deniedPaths?.includes("**/.env"));
+      assert.equal(lastLaunch.access.hostNative, hostAccess);
       if (hostAccess) {
         assert.equal(lastLaunch.access.preset, "full-auto");
         assert.equal(launched.statusCode, 201);
@@ -1778,6 +1786,17 @@ test("workflow host permissions are persisted and scoped to each stage", async (
       }
       const afterTask = parseYaml(fs.readFileSync(store.getRunFilePath(finished.projectSlug, runId), "utf8")) as WorkflowRunState;
       assert.equal(afterTask.longTasks?.[0]?.cwd, hostAccess ? child : undefined);
+    }
+    if (!extras.length || hostAccess) {
+      if (hostAccess) process.env.TEDCUB_LONG_TASK_HOST_NATIVE = "0";
+      try {
+        const launchResult = await runner.launchLongTask({ runId, stage: "frontend", command: "pwd" });
+        assert.equal(launchAttempts.at(-1)?.access.hostNative, false);
+        assert.equal(launchResult.statusCode, hostAccess ? 201 : 503);
+        assert.equal(launchResult.task?.isolationMode, hostAccess ? "bwrap" : undefined);
+      } finally {
+        delete process.env.TEDCUB_LONG_TASK_HOST_NATIVE;
+      }
     }
     if (index === 1) {
       const backendId = finished.stages.backend.activeSubRoomId!;
@@ -1807,6 +1826,48 @@ test("workflow host permissions are persisted and scoped to each stage", async (
   ]) {
     await assert.rejects(runner.startRun({ ...input, extraAllowedDirectories: [invalid] }), /extraAllowedDirectories/);
   }
+});
+
+test("host-native path policy allows only the owning worktree inside the Tedcub home", async (t) => {
+  const root = fs.realpathSync(makeTempDir("tedcub-wf-host-worktree-"));
+  const home = fs.mkdirSync(path.join(root, "home"), { recursive: true })!;
+  t.mock.method(os, "homedir", () => home);
+  const projectRoot = path.join(root, "project");
+  const dataDir = path.join(root, "state");
+  const kernel = makeKernel(dataDir);
+  const projectRoomId = kernel.createRoom({ name: "Host worktree", kind: "direct" }).id;
+  const launch = t.mock.fn<typeof launchWorkflowLongTask>(async (input) => ({
+    taskId: "host-worktree", runId: input.runId, stage: input.stage, command: input.command, cwd: input.cwd,
+    logPath: path.join(input.runDir, "fixture.log"), metaPath: path.join(input.runDir, "fixture.json"),
+    launchMode: "detached", isolationMode: "host-native", status: "done", ownedByRun: true, startedAt: new Date().toISOString(),
+  }));
+  const runner = new WorkflowRunner({
+    kernel, dataDir, hubLessonsDir: null, launchLongTask: launch,
+    executeTurn: async () => ({ ok: true, text: "fixture" }),
+  });
+  t.after(() => {
+    runner.dispose();
+    kernel.dispose();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  await initSandboxGitRepo(projectRoot);
+  const noSkills = { required: [], available: [] };
+  const { runId } = await runner.startRun({
+    projectRoomId, projectRoot, hostAccess: true, useWorktree: true, gateMode: "human", task: "Test scoped host worktrees",
+    skillMode: "replace", skills: { research: noSkills, backend: noSkills, frontend: noSkills, review: noSkills, summary: noSkills },
+  });
+  const run = await runner.waitForSettled(runId, 5_000);
+  const backend = run?.worktrees.backend?.path;
+  const frontend = run?.worktrees.frontend?.path;
+  assert.ok(backend && frontend);
+  assert.ok(backend.startsWith(path.join(home, ".tedcub", "worktrees") + path.sep));
+  const start = (command: string, args: string[] = []) => runner.launchLongTask({ runId, stage: "backend", command, args });
+  assert.equal((await start("ls", [path.join(backend, "backend")])).statusCode, 201);
+  fs.symlinkSync(frontend, path.join(backend, "other-stage"));
+  assert.equal((await start("ls", [frontend])).statusCode, 403);
+  assert.equal((await start("touch other-stage/would-be-new")).statusCode, 403);
+  assert.equal(launch.mock.callCount(), 1);
+  assert.equal(launch.mock.calls[0]?.arguments[0].access.hostNative, true);
 });
 
 const hostEvidenceFinding = {
