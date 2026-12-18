@@ -27,6 +27,12 @@ export interface FixedRouteRule {
   toRoomId: string;
 }
 
+export interface CreatedEmployeeDefaultLlm {
+  mode: string;
+  model: string;
+  effort?: string;
+}
+
 export interface WorkspaceGovernanceConfig {
   /** Daily auto-approved dispatch budget per manager (0 = disabled; exceeding triggers one-shot daily unlock card). */
   dispatchDailyBudget: number;
@@ -34,6 +40,8 @@ export interface WorkspaceGovernanceConfig {
   defaultManagerMode: ManagerDispatchMode;
   /** Default permission preset for new employees created by a manager via tedcub_workspace.create. */
   createdEmployeeDefaultPreset: CreatedEmployeePresetPolicy;
+  /** Initial model for new Bot rooms. Null follows the global selection. */
+  createdEmployeeDefaultLlm?: CreatedEmployeeDefaultLlm | null;
   /** One-way whitelist for wakes into manager rooms (validated as a strict DAG). */
   fixedRoutes?: FixedRouteRule[];
 }
@@ -56,6 +64,10 @@ export interface HarnessAuthPolicy {
   governance?: WorkspaceGovernanceConfig;
   updatedAt: string;
 }
+
+export type HarnessAuthPolicyPatch = Omit<Partial<HarnessAuthPolicy>, "governance"> & {
+  governance?: Partial<WorkspaceGovernanceConfig>;
+};
 
 export type PermissionSource = "harness-pi" | "agy-acp" | "mcp" | "external-agent";
 

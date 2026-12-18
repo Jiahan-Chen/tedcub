@@ -6953,8 +6953,14 @@ export class ChatSopEngine {
     };
 
     try {
-      const effectiveLlmOverride =
-        options?.llmOverride ?? (!directRoom.preferredLlm ? groupRoom.preferredLlm as { mode?: EngineMode; model?: string } | undefined : undefined);
+      const groupLlm = groupRoom.preferredLlm;
+      const groupMode = groupLlm?.mode as EngineMode | undefined;
+      // Inherited preferences must pass the same availability check as room preferences.
+      const inheritedLlm = !directRoom.preferredLlm && groupLlm && groupMode
+        && (this.moduleConfigs[groupMode]?.enabled || groupMode === this.llmConfig.mode)
+        ? { ...groupLlm, mode: groupMode }
+        : undefined;
+      const effectiveLlmOverride = options?.llmOverride ?? inheritedLlm;
 
       const directResult = await this.sendMessage(
         directRoom.id,

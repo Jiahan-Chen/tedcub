@@ -25,6 +25,7 @@ export * from "./codex-app-server-client.js";
 export * from "./external-cli.js";
 export * from "./summary.js";
 export * from "./room-auth.js";
+export * from "./room-llm.js";
 export * from "./channel-health.js";
 export * from "./context-plugins/index.js";
 export * from "./engine.js";

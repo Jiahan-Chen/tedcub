@@ -19,6 +19,7 @@ export interface WorkspaceHostDeps {
   emitRoomUpdated: (room: VirtualRoom) => void;
   emitRoomDeleted?: (roomId: string) => void;
   emitRoomMessagesUpdated?: (roomId: string, room?: VirtualRoom) => void;
+  supportsRoomLlmEffort?: WorkspaceHost["supportsRoomLlmEffort"];
 }
 
 export function resolveDailyBudget(engine: ChatSopEngine): number {
@@ -107,6 +108,8 @@ export function createWorkspaceHost(deps: WorkspaceHostDeps): WorkspaceHost {
     dailyBudget: () => resolveDailyBudget(engine),
     createdEmployeeDefaultPreset: () =>
       engine.authManager.getPolicy().governance?.createdEmployeeDefaultPreset ?? "inherit",
+    createdEmployeeDefaultLlm: () => engine.authManager.getPolicy().governance?.createdEmployeeDefaultLlm ?? null,
+    supportsRoomLlmEffort: deps.supportsRoomLlmEffort,
     fixedRoutes: () => engine.authManager.getPolicy().governance?.fixedRoutes ?? [],
   };
 }

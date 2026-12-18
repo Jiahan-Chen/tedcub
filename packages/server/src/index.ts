@@ -31,7 +31,8 @@ import {
 import {
   normalizeWorkspaceGovernance,
   type ApprovalDecision,
-  type HarnessAuthPolicy,
+  PolicyPersistenceError,
+  type HarnessAuthPolicyPatch,
   type PermissionProfilePreset,
 } from "@chat-sop/harness-auth";
 import {
@@ -46,7 +47,10 @@ import {
   hasDispatchDailyOverrideToday,
   IosSimulatorPluginManager,
   isManagerRoom,
+  parseRoomLlmPreference,
   processGuard,
+  providerSupportsRoomEffort,
+  publicLlmSelection,
   resourceGate,
   stopAllManagedServicesSync,
   type CoreCapabilityId,
@@ -62,6 +66,7 @@ import {
   createInflightTurnHooks,
   reconcileInterruptedTurns,
 } from "./inflight-recovery.js";
+import { mountRoomCreationRoutes } from "./room-creation.js";
 import { createWorkspaceHost } from "./workspace-host.js";
 import { SchedulerRunner } from "./scheduler-runner.js";
 import { SleepGuard, type GlobalSleepGuardMode } from "./sleep-guard.js";
@@ -301,16 +306,8 @@ engine.setOnCompletedTurn(({ mode, model }) => {
   }
 });
 
-function publicLlmSelection<T extends { mode: string; model: string; effort?: ThinkingEffort }>(selection: T): T {
-  if (selection.mode !== "gemini-cli") return selection;
-  const legacy = splitAgyModel(selection.model);
-  return { ...selection, model: legacy.model, effort: selection.effort ?? legacy.effort };
-}
-
 function effortSupported(mode: EngineMode, model: string, effort: ThinkingEffort, baseUrl?: string): boolean {
-  if (mode === "claude-cli" && !["low", "medium", "high", "xhigh", "max"].includes(effort)) return false;
-  if (mode === "gemini-cli" && !["low", "medium", "high", "xhigh"].includes(effort)) return false;
-  if (!["gemini-cli", "claude-cli", "codex-cli", "openai-compatible"].includes(mode)) return false;
+  if (!providerSupportsRoomEffort(mode, effort)) return false;
   const advertised = llmCatalog.peek(mode, model, baseUrl, true);
   return !advertised || advertised.effortLevels.includes(effort);
 }
@@ -1274,22 +1271,7 @@ app.post("/api/personas/:id/contacts", async (c) => {
   }
 });
 
-app.post("/api/personas/:id/open-direct", async (c) => {
-  const personaId = c.req.param("id");
-  const body = (await c.req.json().catch(() => ({}))) as {
-    observeOnly?: boolean;
-    groupRoomId?: string;
-  };
-  try {
-    const res = kernel.openDirectChatForPersona(personaId, {
-      observeOnly: Boolean(body?.observeOnly),
-      groupRoomId: typeof body?.groupRoomId === "string" ? body.groupRoomId : undefined,
-    });
-    return c.json({ ...res, personas: kernel.listPersonas() });
-  } catch (err) {
-    return c.json({ error: (err as Error).message }, 404);
-  }
-});
+mountRoomCreationRoutes(app, { kernel, authManager: engine.authManager, emitRoomUpdated, effortSupported });
 
 app.post("/api/personas/:id/unfollow", (c) => {
   const personaId = c.req.param("id");
@@ -2081,47 +2063,6 @@ app.get("/api/dataset/query", (c) => {
 
 app.get("/api/rooms", (c) => listRoomsResponse(c, kernel, publicRoom));
 
-app.post("/api/rooms", async (c) => {
-  const body = await c.req.json();
-  const room = kernel.createRoom({
-    name: String(body.name || "新建群聊"),
-    description: body.description ? String(body.description) : undefined,
-    icon: body.icon ? String(body.icon) : undefined,
-    goal: body.goal ? String(body.goal) : undefined,
-    activeSopName: body.activeSopName ? String(body.activeSopName) : undefined,
-    authState: {
-      preset: engine.authManager.getPolicy().preset,
-      autoBindFocusDir: true,
-      updatedAt: new Date().toISOString(),
-    },
-  });
-  emitRoomUpdated(room);
-  return c.json({ room }, 201);
-});
-
-app.post("/api/groups", async (c) => {
-  const body = await c.req.json();
-  const personaIds = Array.isArray(body.personaIds) ? body.personaIds.map(String) : [];
-  try {
-    const room = kernel.createGroupFromPersonas({
-      name: typeof body.name === "string" ? body.name : undefined,
-      icon: typeof body.icon === "string" ? body.icon : undefined,
-      goal: typeof body.goal === "string" ? body.goal : undefined,
-      leadPersonaId: typeof body.leadPersonaId === "string" ? body.leadPersonaId : undefined,
-      personaIds,
-      authState: {
-        preset: engine.authManager.getPolicy().preset,
-        autoBindFocusDir: true,
-        updatedAt: new Date().toISOString(),
-      },
-    });
-    emitRoomUpdated(room);
-    return c.json({ room, rooms: kernel.listRooms() }, 201);
-  } catch (err) {
-    return c.json({ error: (err as Error).message }, 400);
-  }
-});
-
 app.get("/api/rooms/active-turns", (c) => {
   c.header("Cache-Control", "no-store");
   return c.json({
@@ -2757,23 +2698,12 @@ app.patch("/api/rooms/:id", async (c) => {
   if (!body || typeof body !== "object" || Array.isArray(body)) return c.json({ error: "Invalid JSON object" }, 400);
   const existing = kernel.getRoom(roomId);
   if (!existing) return c.json({ error: "Room not found" }, 404);
-  const selection = body.preferredLlm;
-  let preferredLlm: VirtualRoom["preferredLlm"] | null;
-  if (selection === null) preferredLlm = null;
-  else if (selection !== undefined) {
-    const mode = normalizeEngineMode(selection?.mode);
-    const model = typeof selection?.model === "string" ? selection.model.trim() : "";
-    if (mode !== selection?.mode || !model || model.length > 200) {
-      return c.json({ error: "Invalid preferredLlm.mode or preferredLlm.model" }, 400);
-    }
-    const effort = selection.effort;
-    if (effort !== undefined && effort !== null && (!isThinkingEffort(effort) || !effortSupported(mode, model, effort))) {
-      return c.json({ error: "Invalid preferredLlm.effort" }, 400);
-    }
+  const selection = parseRoomLlmPreference(body.preferredLlm, effortSupported);
+  if ("error" in selection) return c.json({ error: selection.error }, 400);
+  const preferredLlm = selection.preference;
+  if (preferredLlm && preferredLlm.effort === undefined && body.preferredLlm.effort === undefined) {
     const previous = existing.preferredLlm && publicLlmSelection(existing.preferredLlm);
-    preferredLlm = publicLlmSelection({ mode, model, effort: effort ?? undefined });
-    if (effort === null) preferredLlm.effort = undefined;
-    if (effort === undefined && preferredLlm.effort === undefined && previous?.mode === mode && previous.model === preferredLlm.model) {
+    if (previous?.mode === preferredLlm.mode && previous.model === preferredLlm.model) {
       preferredLlm.effort = previous.effort;
     }
   }
@@ -3792,6 +3722,7 @@ workspaceHost = createWorkspaceHost({
   emitRoomUpdated,
   emitRoomDeleted,
   emitRoomMessagesUpdated,
+  supportsRoomLlmEffort: effortSupported,
 });
 engine.setWorkspaceHost(workspaceHost);
 
@@ -4823,13 +4754,13 @@ app.get("/api/auth/policy", (c) => {
 });
 
 app.put("/api/auth/policy", async (c) => {
-  const body = (await c.req.json()) as Partial<HarnessAuthPolicy> & {
+  const body = (await c.req.json()) as HarnessAuthPolicyPatch & {
     applyPresetOnly?: PermissionProfilePreset;
   };
   try {
     const policy = body.applyPresetOnly
-      ? engine.authManager.applyPreset(body.applyPresetOnly)
-      : engine.authManager.updatePolicy(body);
+      ? engine.authManager.applyPreset(body.applyPresetOnly, { requirePersistence: true })
+      : engine.authManager.updatePolicy(body, { requirePersistence: true });
     return c.json({
       policy,
       managers: buildManagersGovernanceSnapshot(),
@@ -4837,6 +4768,7 @@ app.put("/api/auth/policy", async (c) => {
       audit: engine.authManager.getAuditLog(30),
     });
   } catch (err) {
+    if (err instanceof PolicyPersistenceError) return c.json({ error: err.message }, 500);
     return c.json({ error: (err as Error).message || "Invalid policy update" }, 400);
   }
 });

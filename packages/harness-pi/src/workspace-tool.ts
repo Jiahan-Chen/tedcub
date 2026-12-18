@@ -1,4 +1,4 @@
-import type { CreatedEmployeePresetPolicy, FixedRouteRule } from "@chat-sop/harness-auth";
+import type { CreatedEmployeeDefaultLlm, CreatedEmployeePresetPolicy, FixedRouteRule } from "@chat-sop/harness-auth";
 import {
   isPrimaryVisibleRoom,
   type Persona,
@@ -17,6 +17,7 @@ import {
   tierOfRoom,
 } from "./room-access.js";
 import type { McpToolDefinition } from "./mcp-bridge.js";
+import { parseRoomLlmPreference, resolveCreatedEmployeeLlm } from "./room-llm.js";
 
 /**
  * `tedcub_workspace` — the manager's (主管) single tool for running the company:
@@ -57,6 +58,8 @@ export interface WorkspaceHost {
   dailyBudget(): number;
   /** Optional default permission preset for employees created by managers ("inherit" = follow global default). */
   createdEmployeeDefaultPreset?(): CreatedEmployeePresetPolicy;
+  createdEmployeeDefaultLlm?(): CreatedEmployeeDefaultLlm | null;
+  supportsRoomLlmEffort?: Parameters<typeof parseRoomLlmPreference>[1];
   /** Optional controlled one-way manager-to-manager fixed route whitelist from global governance policy. */
   fixedRoutes?(): FixedRouteRule[];
   /** Optional max fixed-route hop threshold (defaults to 3). */
@@ -75,6 +78,7 @@ export interface WorkspaceToolParams {
   name?: string;
   role?: string;
   bio?: string;
+  preferredLlm?: CreatedEmployeeDefaultLlm | null;
   op?: string;
   value?: string;
 }
@@ -110,6 +114,17 @@ export const TEDCUB_WORKSPACE_TOOL: McpToolDefinition = {
       name: { type: "string", description: "create 的搭档名字，如「林书瑶 · 文案策划」" },
       role: { type: "string", description: "create 的职责（12 字内）" },
       bio: { type: "string", description: "create 的简介/分工边界" },
+      preferredLlm: {
+        description: "create 的初始模型。省略使用治理默认值，null 跟随全局默认。",
+        anyOf: [
+          {
+            type: "object",
+            properties: { mode: { type: "string" }, model: { type: "string" }, effort: { type: "string" } },
+            required: ["mode", "model"],
+          },
+          { type: "null" },
+        ],
+      },
       op: { type: "string", enum: ["pin", "unpin", "rename"] },
       value: { type: "string", description: "rename 的新名字" },
     },
@@ -841,7 +856,12 @@ export async function executeWorkspaceTool(
   if (action === "create") {
     const name = String(params.name || "").trim();
     if (!name) return fail("create 需要 name。");
+    const selection = parseRoomLlmPreference(params.preferredLlm, host.supportsRoomLlmEffort);
+    if ("error" in selection) return fail(selection.error);
     const doCreate = (): ToolRes => {
+      const preferredLlm = selection.preference === undefined
+        ? resolveCreatedEmployeeLlm(host.createdEmployeeDefaultLlm?.())
+        : selection.preference ?? undefined;
       const persona = kernel.createPersona({
         name,
         role: params.role?.trim() || undefined,
@@ -850,7 +870,7 @@ export async function executeWorkspaceTool(
           ? `你是${name}。${params.role ? `职责：${params.role.trim()}。` : ""}分工边界：${params.bio.trim()}`
           : undefined,
       });
-      const { room } = kernel.openDirectChatForPersona(persona.id);
+      const { room } = kernel.openDirectChatForPersona(persona.id, { preferredLlm });
       const nowIso = new Date().toISOString();
       // New hires are ALWAYS 员工: no supervisor pointer until first dispatch.
       const empPreset = host.createdEmployeeDefaultPreset?.();
@@ -865,7 +885,10 @@ export async function executeWorkspaceTool(
           : {}),
       });
       host.afterRoomMutation?.(room.id, "created");
-      return ok(`已新建员工「${persona.name}」（房间 id=${room.id}）。可用 dispatch 给 TA 派活。`);
+      const modelLabel = preferredLlm
+        ? `${preferredLlm.mode} / ${preferredLlm.model}${preferredLlm.effort ? `（${preferredLlm.effort}）` : ""}`
+        : "跟随全局默认";
+      return ok(`已新建员工「${persona.name}」（房间 id=${room.id}），初始模型：${modelLabel}。可用 dispatch 给 TA 派活。`);
     };
     if (askMode) {
       void host
