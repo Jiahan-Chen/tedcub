@@ -34,7 +34,11 @@ import {
   computeWorkflowOverviewCounts,
   describeWorkflowCurrentStageAndRound,
   filterWorkflowRuns,
+  formatConvergenceFuseProgress,
+  formatConvergenceFuseReason,
   formatWorkflowTimeBucketLabel,
+  getWorkflowBotSignoff,
+  getWorkflowConvergenceFuseInfo,
   groupWorkflowRunsByProject,
   groupWorkflowRunsByTime,
   isWorkflowNeedsHuman,
@@ -131,6 +135,9 @@ const WorkflowOverviewCard = React.memo(function WorkflowOverviewCard({
   const waitingBotIntervention = isRunWaitingBotIntervention(run);
   const hostQuota = waitingHostVerification ? getHostVerificationQuota(run) : null;
   const botInterventionQuota = waitingBotIntervention ? getBotInterventionQuota(run) : null;
+  const convergenceFuse = getWorkflowConvergenceFuseInfo(run);
+  const isFuseTriggered = convergenceFuse.triggered && !needsHuman;
+  const botSignoff = getWorkflowBotSignoff(run);
   const botInterventionTriggers = waitingBotIntervention
     ? getGateInterventionTriggers(run.activeGate)
     : [];
@@ -500,8 +507,52 @@ const WorkflowOverviewCard = React.memo(function WorkflowOverviewCard({
           })}
         </div>
 
+        {/* Convergence Fuse Neutral Status Strip (no human red-dot, takeover available) */}
+        {isFuseTriggered && (
+          <div
+            data-testid="overview-convergence-fuse-strip"
+            className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-300 bg-slate-50/90 px-2.5 py-1.5 text-[11px] text-slate-700"
+          >
+            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+              <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+              <span className="font-medium text-slate-800">
+                {isZh ? "防烧光收口审查中" : "Convergence Fuse Review"}
+              </span>
+              <span className="truncate text-[10.5px] text-slate-600">
+                · {formatConvergenceFuseReason(convergenceFuse.reason, isZh)}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5 text-[10px]">
+              <span className="font-mono text-slate-600">
+                {formatConvergenceFuseProgress(convergenceFuse, isZh)}
+              </span>
+              <span className="text-slate-500">
+                {isZh ? "不打扰 · 可随时接管" : "Quiet · Takeover available"}
+              </span>
+            </div>
+          </div>
+        )}
+
+        {/* Pinned Bot Signoff Preview on Final Review Card */}
+        {run.status === "awaiting_final_review" && botSignoff && (
+          <div
+            data-testid="overview-bot-signoff-strip"
+            className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200/80 bg-emerald-50/60 px-2.5 py-1.5 text-[11px] text-emerald-900"
+          >
+            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+              <span className="shrink-0 font-semibold text-emerald-800">
+                {isZh ? "项目 Bot 自主把关审查结论：" : "Bot Signoff:"}
+              </span>
+              <span className="min-w-0 truncate text-slate-700">{botSignoff.summary}</span>
+            </div>
+            <span className="shrink-0 font-mono text-[10px] text-emerald-700">
+              {isZh ? `第 ${botSignoff.round} 轮` : `R${botSignoff.round}`}
+            </span>
+          </div>
+        )}
+
         {/* Host Verification Dedicated Hint Strip */}
-        {waitingHostVerification && hostQuota && (
+        {!isFuseTriggered && waitingHostVerification && hostQuota && (
           <div
             className={`mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[11px] ${
               hostQuota.humanTakeover
@@ -531,7 +582,7 @@ const WorkflowOverviewCard = React.memo(function WorkflowOverviewCard({
         )}
 
         {/* Bot Intervention Status & Root Cause Strip */}
-        {waitingBotIntervention && botInterventionQuota && (
+        {!isFuseTriggered && waitingBotIntervention && botInterventionQuota && (
           <div
             className={`mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[11px] ${
               botInterventionQuota.humanTakeover

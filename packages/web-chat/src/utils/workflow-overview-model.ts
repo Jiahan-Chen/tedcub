@@ -64,6 +64,152 @@ export interface WorkflowTimeGroup {
   runningCount: number;
 }
 
+export const DEFAULT_MAX_TOTAL_REPAIR_ROUNDS = 15;
+export const DEFAULT_MAX_CONSECUTIVE_STAGNANT_BOT_INTERVENTIONS = 5;
+
+export interface WorkflowBotSignoffCompat {
+  decidedAt: string;
+  round: number;
+  gateId: string;
+  summary: string;
+}
+
+export interface WorkflowConvergenceFuseInfo {
+  totalRepairRounds: number;
+  maxTotalRepairRounds: number;
+  consecutiveStagnantBotInterventions: number;
+  maxConsecutiveStagnantBotInterventions: number;
+  triggered: boolean;
+  reason: string | null;
+  fuseSoftRetries: number;
+  humanOnly: boolean;
+}
+
+type WorkflowRunOptionsCompat = {
+  maxTotalRepairRounds?: unknown;
+  maxConsecutiveStagnantBotInterventions?: unknown;
+  maxBotInterventions?: unknown;
+};
+
+type WorkflowOperationalCountersCompat = {
+  consecutiveStagnantBotInterventions?: unknown;
+  botInterventionsUsed?: unknown;
+};
+
+type WorkflowGateAuthorityCompat = {
+  mustEscalateToHuman?: boolean;
+  convergenceFuseTriggered?: boolean;
+  convergenceFuseReason?: string;
+  fuseSoftRetries?: unknown;
+  allowedBotChoices?: unknown;
+  botInterventionsUsed?: unknown;
+  maxBotInterventions?: unknown;
+};
+
+function normalizeNonNegativeIntField(val: unknown): number | null {
+  if (typeof val !== "number" || !Number.isFinite(val) || val < 0) {
+    return null;
+  }
+  return Math.floor(val);
+}
+
+function normalizePositiveIntField(val: unknown): number | null {
+  if (typeof val !== "number" || !Number.isFinite(val) || val < 1) {
+    return null;
+  }
+  return Math.floor(val);
+}
+
+export function getWorkflowConvergenceFuseInfo(
+  run: WorkflowRunState,
+): WorkflowConvergenceFuseInfo {
+  const options = run.options as WorkflowRunOptionsCompat | undefined;
+  const counters = run.operationalCounters as WorkflowOperationalCountersCompat | undefined;
+  const authority = run.activeGate?.authority as WorkflowGateAuthorityCompat | undefined;
+
+  const maxTotalRepairRounds =
+    normalizePositiveIntField(options?.maxTotalRepairRounds) ??
+    DEFAULT_MAX_TOTAL_REPAIR_ROUNDS;
+  const maxConsecutiveStagnantBotInterventions =
+    normalizePositiveIntField(options?.maxConsecutiveStagnantBotInterventions) ??
+    DEFAULT_MAX_CONSECUTIVE_STAGNANT_BOT_INTERVENTIONS;
+  const totalRepairRounds = normalizeNonNegativeIntField(run.currentRound) ?? 0;
+  const consecutiveStagnantBotInterventions =
+    normalizeNonNegativeIntField(counters?.consecutiveStagnantBotInterventions) ?? 0;
+  const triggered = Boolean(
+    run.status === "waiting_gate" && authority?.convergenceFuseTriggered,
+  );
+  const reason =
+    typeof authority?.convergenceFuseReason === "string" &&
+    authority.convergenceFuseReason.trim()
+      ? authority.convergenceFuseReason.trim()
+      : null;
+  const fuseSoftRetries = normalizeNonNegativeIntField(authority?.fuseSoftRetries) ?? 0;
+  const humanOnly = Boolean(run.activeGate?.humanOnly);
+
+  return {
+    totalRepairRounds,
+    maxTotalRepairRounds,
+    consecutiveStagnantBotInterventions,
+    maxConsecutiveStagnantBotInterventions,
+    triggered,
+    reason,
+    fuseSoftRetries,
+    humanOnly,
+  };
+}
+
+export function formatConvergenceFuseProgress(
+  info: WorkflowConvergenceFuseInfo,
+  isZh: boolean = true,
+): string {
+  return isZh
+    ? `累计返修 ${info.totalRepairRounds}/${info.maxTotalRepairRounds} 轮 · 连续无进展干预 ${info.consecutiveStagnantBotInterventions}/${info.maxConsecutiveStagnantBotInterventions} 次`
+    : `Repair ${info.totalRepairRounds}/${info.maxTotalRepairRounds} · Stagnant interventions ${info.consecutiveStagnantBotInterventions}/${info.maxConsecutiveStagnantBotInterventions}`;
+}
+
+export function formatConvergenceFuseReason(
+  reason: string | null | undefined,
+  isZh: boolean = true,
+): string {
+  switch (reason) {
+    case "max_total_repair_rounds":
+      return isZh ? "已达累计返修上限" : "Max total repair rounds reached";
+    case "max_consecutive_stagnant_bot_interventions":
+      return isZh
+        ? "已达连续无进展干预上限"
+        : "Max consecutive stagnant bot interventions reached";
+    default:
+      return (
+        reason?.trim() ||
+        (isZh ? "已触发防烧光收敛保险丝" : "Convergence fuse triggered")
+      );
+  }
+}
+
+export function getWorkflowBotSignoff(
+  run: WorkflowRunState,
+): WorkflowBotSignoffCompat | null {
+  const raw = (
+    run.finalReview as
+      | (WorkflowRunState["finalReview"] & { botSignoff?: unknown })
+      | undefined
+  )?.botSignoff;
+  if (!raw || typeof raw !== "object") return null;
+  const candidate = raw as Partial<WorkflowBotSignoffCompat>;
+  const summary = typeof candidate.summary === "string" ? candidate.summary.trim() : "";
+  if (!summary) return null;
+  return {
+    decidedAt: typeof candidate.decidedAt === "string" ? candidate.decidedAt : "",
+    round:
+      typeof candidate.round === "number" && Number.isFinite(candidate.round)
+        ? Math.floor(candidate.round)
+        : 0,
+    gateId: typeof candidate.gateId === "string" ? candidate.gateId : "",
+    summary,
+  };
+}
+
 export const WORKFLOW_STAGE_ORDER: readonly WorkflowStageId[] = [
   "research",
   "backend",
@@ -445,10 +591,19 @@ export function describeWorkflowCurrentStageAndRound(
 
   if (run.status === "awaiting_final_review") {
     const roundsDone = Math.max(run.currentRound, run.reviews.length);
+    const hasBotSignoff = Boolean(getWorkflowBotSignoff(run));
     if (roundsDone > 0) {
+      if (hasBotSignoff) {
+        return isZh
+          ? `待提交前总审 · Bot 已把关 · 共 ${roundsDone} 轮`
+          : `Final Review · Bot Signed Off · ${roundsDone} round${roundsDone > 1 ? "s" : ""}`;
+      }
       return isZh
         ? `待提交前总审 · 共 ${roundsDone} 轮`
         : `Final Review · ${roundsDone} round${roundsDone > 1 ? "s" : ""}`;
+    }
+    if (hasBotSignoff) {
+      return isZh ? "待提交前总审 · Bot 已把关" : "Final Review · Bot Signed Off";
     }
     return isZh ? "待提交前总审" : "Final Review";
   }
@@ -464,36 +619,33 @@ export function describeWorkflowCurrentStageAndRound(
   }
 
   if (run.status === "waiting_gate") {
+    const fuseInfo = getWorkflowConvergenceFuseInfo(run);
     const gateKind = run.activeGate?.gateKind as
       | (WorkflowGateKind | "host_verification" | "bot_intervention")
       | undefined;
+    const authority = run.activeGate?.authority as WorkflowGateAuthorityCompat | undefined;
+    const isHumanOnly = Boolean(run.activeGate?.humanOnly || authority?.mustEscalateToHuman);
+
+    if (fuseInfo.triggered && !isHumanOnly) {
+      return isZh
+        ? `防烧光收口审查中 · ${formatConvergenceFuseProgress(fuseInfo, true)}`
+        : `Convergence Fuse Review · ${formatConvergenceFuseProgress(fuseInfo, false)}`;
+    }
     if (gateKind === "host_verification") {
       const hostLabel = isZh ? "待宿主验证" : "Host Verification";
       return `${hostLabel} · ${roundPart}`;
     }
     if (gateKind === "bot_intervention") {
-      const authority = run.activeGate?.authority as
-        | {
-            mustEscalateToHuman?: boolean;
-            botInterventionsUsed?: number;
-            maxBotInterventions?: number;
-          }
-        | undefined;
-      const counters = run.operationalCounters as
-        | { botInterventionsUsed?: number }
-        | undefined;
-      const options = run.options as { maxBotInterventions?: number } | undefined;
-      const rawMax = authority?.maxBotInterventions ?? options?.maxBotInterventions;
+      const counters = run.operationalCounters as WorkflowOperationalCountersCompat | undefined;
+      const options = run.options as WorkflowRunOptionsCompat | undefined;
       const max =
-        typeof rawMax === "number" && Number.isFinite(rawMax) && rawMax >= 0
-          ? Math.floor(rawMax)
-          : 3;
-      const rawUsed = authority?.botInterventionsUsed ?? counters?.botInterventionsUsed;
+        normalizeNonNegativeIntField(authority?.maxBotInterventions) ??
+        normalizeNonNegativeIntField(options?.maxBotInterventions) ??
+        5;
       const used =
-        typeof rawUsed === "number" && Number.isFinite(rawUsed) && rawUsed >= 0
-          ? Math.floor(rawUsed)
-          : 0;
-      const isHumanOnly = Boolean(run.activeGate?.humanOnly || authority?.mustEscalateToHuman);
+        normalizeNonNegativeIntField(authority?.botInterventionsUsed) ??
+        normalizeNonNegativeIntField(counters?.botInterventionsUsed) ??
+        0;
       if (isHumanOnly) {
         const escalatedLabel = isZh
           ? `干预已升级主人（已用 ${used}/${max} 次）`
@@ -507,10 +659,16 @@ export function describeWorkflowCurrentStageAndRound(
             ? `项目 bot 诊断干预中（第 ${current}/${max} 次）`
             : `Bot Intervening (${current}/${max})`
           : isZh
-            ? "项目 bot 诊断干预中"
-            : "Bot Intervening";
+            ? "项目 Bot 自主把关"
+            : "Project Bot Autonomy";
       return `${botLabel} · ${roundPart}`;
     }
+    if (isHumanOnly) {
+      return isZh ? `待主人处理 · ${roundPart}` : `Awaiting Human · ${roundPart}`;
+    }
+    return isZh
+      ? `项目 Bot 自主把关 · ${formatConvergenceFuseProgress(fuseInfo, true)}`
+      : `Project Bot Autonomy · ${formatConvergenceFuseProgress(fuseInfo, false)}`;
   }
 
   let stageLabel = "";
@@ -535,9 +693,12 @@ export function describeWorkflowCurrentStageAndRound(
     case "review":
       stageLabel = isZh ? "独立审阅" : "Independent Review";
       break;
-    case "repair":
-      stageLabel = isZh ? "定向返修" : "Targeted Repair";
-      break;
+    case "repair": {
+      const fuseInfo = getWorkflowConvergenceFuseInfo(run);
+      return isZh
+        ? `定向返修 · ${formatConvergenceFuseProgress(fuseInfo, true)}`
+        : `Targeted Repair · ${formatConvergenceFuseProgress(fuseInfo, false)}`;
+    }
     case "summary":
       stageLabel = isZh ? "提交前总结" : "Pre-Commit Summary";
       break;
@@ -548,8 +709,6 @@ export function describeWorkflowCurrentStageAndRound(
         stageLabel = isZh ? "已停止" : "Stopped";
       } else if (run.status === "failed") {
         stageLabel = isZh ? "执行失败" : "Failed";
-      } else if (run.status === "waiting_gate") {
-        stageLabel = isZh ? "关口等待" : "Waiting Gate";
       } else {
         stageLabel = isZh ? "准备中" : "Pending";
       }

@@ -1329,13 +1329,19 @@ test("WorkflowRunDetailBody isolates evidence draft and async responses by runId
   });
 });
 
-test("Ordinary review gates keep fix-all and never render host_verification hint or re-review", async () => {
+test("Ordinary review gates follow server allowedChoices for fix-all/re-review and never render host_verification hint", async () => {
   await withMiniDom(async (_doc, container) => {
-    const ordinaryRun = makeHostVerificationRun({
+    const ordinaryWithReReview = makeHostVerificationRun({
       runId: "wf_norm_1",
       gateId: "gate-r1",
       gateKind: "review",
       allowedChoices: ["fix-all", "re-review", "summarize", "stop"],
+    });
+    const ordinaryWithoutReReview = makeHostVerificationRun({
+      runId: "wf_norm_2",
+      gateId: "gate-r2",
+      gateKind: "review",
+      allowedChoices: ["fix-all", "summarize", "stop"],
     });
 
     let root: Root | null = null;
@@ -1344,7 +1350,7 @@ test("Ordinary review gates keep fix-all and never render host_verification hint
       await act(async () => {
         root!.render(
           <WorkflowRunDetailBody
-            run={ordinaryRun}
+            run={ordinaryWithReReview}
             liveStageByKey={{}}
             showOverviewHeader
             onOpenStageSubRoom={() => {}}
@@ -1358,6 +1364,19 @@ test("Ordinary review gates keep fix-all and never render host_verification hint
         false,
       );
       assert.equal(findButtonsByText(container, "按全部问题再修一轮").length, 1);
+      assert.equal(findButtonsByText(container, "直接复审").length, 1);
+
+      await act(async () => {
+        root!.render(
+          <WorkflowRunDetailBody
+            run={ordinaryWithoutReReview}
+            liveStageByKey={{}}
+            showOverviewHeader
+            onOpenStageSubRoom={() => {}}
+            onRefreshRuns={async () => {}}
+          />,
+        );
+      });
       assert.equal(findButtonsByText(container, "直接复审").length, 0);
     } finally {
       if (root) {
@@ -1956,6 +1975,8 @@ function createStrictWorkflowFetchMock(handlers: {
     "sharedContractPaths",
     "botInterventionAfterRound",
     "maxBotInterventions",
+    "maxTotalRepairRounds",
+    "maxConsecutiveStagnantBotInterventions",
     "skillMode",
     "skills",
     "skipFrontend",
@@ -2277,7 +2298,7 @@ function createBotInterventionRunnerStateMachine(initialRun: WorkflowRunState) {
   };
 }
 
-test("WorkflowRunDetailBody renders auto bot_intervention badge, collapsible records, suppresses summarize, and enforces two-step 202->200 re-review takeover", async () => {
+test("WorkflowRunDetailBody renders auto bot_intervention badge, collapsible records, respects server summarize, and enforces two-step 202->200 re-review takeover", async () => {
   await withMiniDom(async (_doc, container) => {
     const initialRun = makeBotInterventionRun({
       used: 1,
@@ -2319,10 +2340,10 @@ test("WorkflowRunDetailBody renders auto bot_intervention badge, collapsible rec
       ],
     });
 
-    // Helper unit assertions
+    // Helper unit assertions (1322: frontend follows server allowedChoices rather than stripping summarize)
     const allowed = getGateAllowedChoices(initialRun.activeGate);
     assert.ok(allowed.includes("re-review"), "bot_intervention must allow re-review");
-    assert.equal(allowed.includes("summarize"), false, "bot_intervention must forbid summarize");
+    assert.equal(allowed.includes("summarize"), true, "bot_intervention follows server allowedChoices for summarize");
     const quota = getBotInterventionQuota(initialRun);
     assert.equal(quota.current, 2);
     assert.equal(
@@ -2382,11 +2403,11 @@ test("WorkflowRunDetailBody renders auto bot_intervention badge, collapsible rec
       assert.ok(container.textContent.includes("连续停滞"));
       assert.ok(container.textContent.includes("同位久修未消"));
 
-      // Must NEVER render summarize even when malformed allowedChoices includes it
+      // Renders summarize when server allowedChoices includes it (1322 contract)
       assert.equal(
         findButtonsByText(container, "进入最终总结").length,
-        0,
-        "bot_intervention must never render summarize button",
+        1,
+        "bot_intervention renders summarize when server allows it",
       );
 
       // Collapsible bot intervention records accordion starts collapsed for non-humanOnly
@@ -3334,4 +3355,550 @@ test("validateInterventionPrepareInput allows .tsx/.jsx test suffixes while reje
       );
     }
   }
+});
+
+test("Proposal 1322 D01: convergence fuse uses neutral badge, reads custom thresholds, preserves takeover buttons, and surfaces 409 fingerprint/fuse errors", async () => {
+  await withMiniDom(async (_doc, container) => {
+    const fuseRun: WorkflowRunState = {
+      ...makeCleanableRun("wf_fuse_ui_1", "防烧光收口测试任务", "2026-12-18T14:20:00.000Z"),
+      projectRoomId: PROJECT_ROOM.id,
+      status: "waiting_gate",
+      currentStage: "review",
+      currentRound: 12,
+      options: {
+        useWorktree: true,
+        maxRounds: 5,
+        gateMode: "bot-auto",
+        skipFrontend: false,
+        skipBackend: false,
+        ...({
+          maxTotalRepairRounds: 12,
+          maxConsecutiveStagnantBotInterventions: 4,
+        } as Record<string, unknown>),
+      } as WorkflowRunState["options"],
+      operationalCounters: {
+        consecutiveStagnantBotInterventions: 2,
+      } as unknown as WorkflowRunState["operationalCounters"],
+      activeGate: {
+        gateId: "gate-r12",
+        gateKind: "review",
+        round: 12,
+        reason: "累计返修达到 12 轮，进入防烧光收口审查。",
+        summary: "已触发防烧光收敛保险丝",
+        blockingCount: 1,
+        noteCount: 0,
+        recommendedChoice: "summarize",
+        allowedChoices: ["fix-all", "re-review", "summarize", "stop"],
+        humanOnly: false,
+        openedAt: "2026-12-18T14:20:00.000Z",
+        authority: {
+          gateMode: "bot-auto",
+          authority: "project-bot",
+          mustEscalateToHuman: false,
+          escalationReasons: [],
+          allowedBotChoices: ["summarize", "stop", "escalate"],
+          ...({
+            convergenceFuseTriggered: true,
+            convergenceFuseReason: "max_total_repair_rounds",
+            fuseSoftRetries: 1,
+          } as Record<string, unknown>),
+        } as unknown as NonNullable<WorkflowRunState["activeGate"]>["authority"],
+      },
+    };
+
+    let refreshCount = 0;
+    const gateCalls: Array<Record<string, unknown>> = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = createStrictWorkflowFetchMock({
+      onGate: (_runId, body) => {
+        gateCalls.push(body);
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            statusCode: 409,
+            message: "检测到工作区指纹变化，禁止跳过独立审阅直接 summarize，请先执行 re-review。",
+          }),
+          { status: 409, headers: { "Content-Type": "application/json" } },
+        );
+      },
+    });
+
+    let root: Root | null = null;
+    try {
+      root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root!.render(
+          <WorkflowRunDetailBody
+            run={fuseRun}
+            liveStageByKey={{}}
+            showOverviewHeader
+            onOpenStageSubRoom={() => {}}
+            onRefreshRuns={async () => {
+              refreshCount += 1;
+            }}
+          />,
+        );
+      });
+
+      const statusBadge = findElementByTestId(container, "active-gate-status-badge");
+      assert.ok(statusBadge, "expected active gate status badge");
+      assert.ok(statusBadge.textContent.includes("防烧光收口审查中"));
+      assert.equal(
+        String(statusBadge.className || "").includes("bg-rose-600"),
+        false,
+        "convergence fuse badge must be neutral, not red rose-600",
+      );
+
+      const fuseBanner = findElementByTestId(container, "convergence-fuse-banner");
+      assert.ok(fuseBanner, "expected convergence fuse banner");
+      assert.ok(fuseBanner.textContent.includes("累计返修 12/12 轮 · 连续无进展干预 2/4 次"));
+      assert.ok(fuseBanner.textContent.includes("已触发 1 次非法续修 409 自纠拦截"));
+
+      // Human takeover buttons remain available even when fuse is triggered
+      const summarizeBtn = findButtonsByText(container, "进入最终总结")[0];
+      assert.ok(summarizeBtn, "expected summarize takeover button");
+      assert.ok(findButtonsByText(container, "直接复审")[0], "expected re-review button");
+      assert.ok(findButtonsByText(container, "停止并保留现场")[0], "expected stop button");
+
+      // Submitting summarize on 409 surfaces server message in alert and refreshes
+      await act(async () => {
+        summarizeBtn.click();
+      });
+      assert.equal(gateCalls.length, 1);
+      assert.equal(gateCalls[0].choice, "summarize");
+      assert.equal(refreshCount, 1);
+      assert.ok(
+        container.textContent.includes("检测到工作区指纹变化"),
+        "409 fingerprint error must remain visible after refresh",
+      );
+
+      // WorkflowBoardTab switcher shows neutral fuse badge, and WorkflowOverviewStage shows neutral fuse strip
+      await act(async () => {
+        root!.render(
+          <WorkflowBoardTab
+            activeRoom={PROJECT_ROOM}
+            allRooms={[PROJECT_ROOM]}
+            workflowRuns={[fuseRun]}
+            liveStageByKey={{}}
+            onOpenStageSubRoom={() => {}}
+            onRefreshRuns={async () => {}}
+          />,
+        );
+      });
+      assert.ok(container.textContent.includes("防烧光收口"));
+
+      await act(async () => {
+        root!.render(
+          <WorkflowOverviewStage
+            workflowRuns={[fuseRun]}
+            liveStageByKey={{}}
+            rooms={[PROJECT_ROOM]}
+            onRefreshRuns={async () => {}}
+            onOpenProjectRoom={() => {}}
+            onOpenStageSubRoom={() => {}}
+          />,
+        );
+      });
+      const overviewFuseStrip = findElementByTestId(container, "overview-convergence-fuse-strip");
+      assert.ok(overviewFuseStrip, "expected neutral overview convergence fuse strip");
+      assert.ok(overviewFuseStrip.textContent.includes("防烧光收口审查中"));
+      assert.ok(overviewFuseStrip.textContent.includes("累计返修 12/12 轮 · 连续无进展干预 2/4 次"));
+    } finally {
+      globalThis.fetch = origFetch;
+      if (root) {
+        await act(async () => {
+          root!.unmount();
+        });
+      }
+    }
+  });
+});
+
+test("Proposal 1322 D02: finalReview.botSignoff is pinned at top of awaiting_final_review, omitted on legacy runs, and cleared after request_changes", async () => {
+  await withMiniDom(async (_doc, container) => {
+    const signedSummary =
+      "已逐条核对核心功能验收与 29 项回归单测，剩余 1 项为宿主机外部依赖验证限制，已记录风险。";
+    const signedRun: WorkflowRunState = {
+      ...makeCleanableRun("wf_signoff_1", "签署总审任务", "2026-12-18T14:40:00.000Z"),
+      projectRoomId: PROJECT_ROOM.id,
+      status: "awaiting_final_review",
+      currentStage: "summary",
+      currentRound: 7,
+      finalReview: {
+        summarySubRoomId: null,
+        overlappingFiles: [],
+        finalizedBy: null,
+        finalizedAt: null,
+        summaryExcerpt: "主线改动汇总摘要文本",
+        ...({
+          botSignoff: {
+            decidedAt: "2026-12-18T14:40:00.000Z",
+            round: 7,
+            gateId: "gate-r7",
+            summary: signedSummary,
+          },
+        } as Record<string, unknown>),
+      } as WorkflowRunState["finalReview"],
+    };
+
+    const clearedOrLegacyRun: WorkflowRunState = {
+      ...makeCleanableRun("wf_signoff_1", "签署总审任务", "2026-12-18T14:45:00.000Z"),
+      projectRoomId: PROJECT_ROOM.id,
+      status: "awaiting_final_review",
+      currentStage: "summary",
+      currentRound: 8,
+      finalReview: {
+        summarySubRoomId: null,
+        overlappingFiles: [],
+        finalizedBy: null,
+        finalizedAt: null,
+        summaryExcerpt: "追加返修后的新摘要",
+      },
+    };
+
+    let root: Root | null = null;
+    try {
+      root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root!.render(
+          <WorkflowRunDetailBody
+            run={signedRun}
+            liveStageByKey={{}}
+            showOverviewHeader
+            onOpenStageSubRoom={() => {}}
+            onRefreshRuns={async () => {}}
+          />,
+        );
+      });
+
+      const signoffCard = findElementByTestId(container, "final-review-bot-signoff");
+      assert.ok(signoffCard, "expected pinned botSignoff card on awaiting_final_review");
+      assert.ok(signoffCard.textContent.includes("项目 Bot 自主把关审查结论"));
+      assert.ok(signoffCard.textContent.includes("第 7 轮 · gate-r7"));
+      assert.ok(signoffCard.textContent.includes(signedSummary));
+      assert.ok(
+        container.textContent.indexOf(signedSummary) <
+          container.textContent.indexOf("主线改动汇总摘要文本"),
+        "botSignoff card must be pinned above summaryExcerpt",
+      );
+
+      // Overview card also previews botSignoff
+      await act(async () => {
+        root!.render(
+          <WorkflowOverviewStage
+            workflowRuns={[signedRun]}
+            liveStageByKey={{}}
+            rooms={[PROJECT_ROOM]}
+            onRefreshRuns={async () => {}}
+            onOpenProjectRoom={() => {}}
+            onOpenStageSubRoom={() => {}}
+          />,
+        );
+      });
+      const overviewSignoff = findElementByTestId(container, "overview-bot-signoff-strip");
+      assert.ok(overviewSignoff, "expected overview botSignoff strip");
+      assert.ok(overviewSignoff.textContent.includes(signedSummary));
+
+      // After request_changes (or on legacy run without botSignoff), no blank signoff card renders
+      await act(async () => {
+        root!.render(
+          <WorkflowRunDetailBody
+            run={clearedOrLegacyRun}
+            liveStageByKey={{}}
+            showOverviewHeader
+            onOpenStageSubRoom={() => {}}
+            onRefreshRuns={async () => {}}
+          />,
+        );
+      });
+      assert.equal(
+        findElementByTestId(container, "final-review-bot-signoff"),
+        null,
+        "legacy or post-request_changes run without botSignoff must not render blank signoff card",
+      );
+    } finally {
+      if (root) {
+        await act(async () => {
+          root!.unmount();
+        });
+      }
+    }
+  });
+});
+
+test("Proposal 1322 start form validates and submits maxTotalRepairRounds and maxConsecutiveStagnantBotInterventions", async () => {
+  await withMiniDom(async (_doc, container) => {
+    const startPayloads: Array<Record<string, unknown>> = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = createStrictWorkflowFetchMock({
+      onStart: (body) => {
+        startPayloads.push(body);
+        return new Response(
+          JSON.stringify({
+            run: {
+              ...makeCleanableRun("wf_started_1322", String(body.task || ""), "2026-12-18T14:50:00.000Z"),
+              projectRoomId: PROJECT_ROOM.id,
+            },
+          }),
+          { status: 201, headers: { "Content-Type": "application/json" } },
+        );
+      },
+    });
+
+    let root: Root | null = null;
+    try {
+      root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root!.render(
+          <WorkflowBoardTab
+            activeRoom={PROJECT_ROOM}
+            allRooms={[PROJECT_ROOM]}
+            workflowRuns={[]}
+            liveStageByKey={{}}
+            onOpenStageSubRoom={() => {}}
+            onRefreshRuns={async () => {}}
+          />,
+        );
+      });
+
+      const openFormBtn = findButtonsByText(container, "新草案")[0];
+      assert.ok(openFormBtn);
+      await act(async () => {
+        openFormBtn.click();
+      });
+
+      const taskTextarea = findElementsByTag(container, "textarea")[0];
+      const inputs = findElementsByTag(container, "input");
+      const rootInput = inputs.find((el) => el.type === "text");
+      const totalFuseInput = findElementByAriaLabel(container, "累计返修保险丝");
+      const stagnantFuseInput = findElementByAriaLabel(container, "连续无进展干预保险丝");
+      assert.ok(rootInput && taskTextarea && totalFuseInput && stagnantFuseInput);
+
+      await act(async () => {
+        setElementValue(rootInput, "/home/martin/tedcub");
+        setElementValue(taskTextarea, "实施防烧光保险丝测试任务");
+        setElementValue(totalFuseInput, "0");
+      });
+
+      const launchBtn = findButtonsByText(container, "立即启动")[0];
+      assert.ok(launchBtn);
+      await act(async () => {
+        launchBtn.click();
+      });
+      assert.equal(startPayloads.length, 0, "invalid fuse threshold must block submit");
+      assert.ok(container.textContent.includes("累计返修保险丝上限须为 1–50 的整数"));
+
+      await act(async () => {
+        setElementValue(totalFuseInput, "18");
+        setElementValue(stagnantFuseInput, "4");
+      });
+      await act(async () => {
+        launchBtn.click();
+      });
+
+      assert.equal(startPayloads.length, 1);
+      assert.equal(startPayloads[0].maxTotalRepairRounds, 18);
+      assert.equal(startPayloads[0].maxConsecutiveStagnantBotInterventions, 4);
+    } finally {
+      globalThis.fetch = origFetch;
+      if (root) {
+        await act(async () => {
+          root!.unmount();
+        });
+      }
+    }
+  });
+});
+
+test("Proposal 1322 repair: bot_intervention summarize requires non-empty reason, preserves input on 400, succeeds on valid reason, while ordinary review summarizes directly", async () => {
+  await withMiniDom(async (_doc, container) => {
+    const interventionRun = makeBotInterventionRun({
+      runId: "wf_bi_sum_1",
+      gateId: "gate-intervention-r3",
+      humanOnly: false,
+      allowedChoices: ["instruct-backend", "fix-all", "re-review", "summarize", "stop"],
+    });
+    const ordinaryReviewRun = makeHostVerificationRun({
+      runId: "wf_rev_sum_1",
+      gateId: "gate-r3",
+      gateKind: "review",
+      humanOnly: false,
+      allowedChoices: ["fix-all", "summarize", "stop"],
+    });
+
+    const gateCalls: Array<{ runId: string; body: Record<string, unknown> }> = [];
+    const notices: string[] = [];
+    let refreshCount = 0;
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = createStrictWorkflowFetchMock({
+      onGate: (runId, body) => {
+        gateCalls.push({ runId, body });
+        const reason = typeof body.reason === "string" ? body.reason.trim() : "";
+        if (runId === "wf_bi_sum_1") {
+          if (!reason) {
+            return new Response(
+              JSON.stringify({ error: "干预关口除 stop 外必须填写诊断或处理理由。" }),
+              { status: 400, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          if (reason.length < 20) {
+            return new Response(
+              JSON.stringify({ error: "请补充不少于 20 字的收口验收与风险说明。" }),
+              { status: 400, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              statusCode: 200,
+              message: "已记录干预收口理由并进入最终总结",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            statusCode: 200,
+            message: "普通审阅关口已进入最终总结",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      },
+    });
+
+    let root: Root | null = null;
+    try {
+      root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root!.render(
+          <WorkflowRunDetailBody
+            run={interventionRun}
+            liveStageByKey={{}}
+            showOverviewHeader
+            onOpenStageSubRoom={() => {}}
+            onNotice={(msg) => notices.push(msg)}
+            onRefreshRuns={async () => {
+              refreshCount += 1;
+            }}
+          />,
+        );
+      });
+
+      // 1. Clicking summarize on bot_intervention opens reason input instead of sending blank POST
+      const summarizeBtn = findButtonsByText(container, "进入最终总结")[0];
+      assert.ok(summarizeBtn, "expected summarize button on bot_intervention gate");
+      await act(async () => {
+        summarizeBtn.click();
+      });
+      assert.equal(
+        gateCalls.length,
+        0,
+        "bot_intervention summarize must not submit empty reason directly",
+      );
+      assert.ok(container.textContent.includes("填写干预收口与进入最终总结理由（必填）"));
+
+      const reasonTextarea = findElementsByTag(container, "textarea")[0];
+      const confirmBtn = findButtonsByText(container, "确认进入总结")[0];
+      assert.ok(reasonTextarea && confirmBtn);
+      assert.equal(confirmBtn.disabled, true, "confirm button must stay disabled for empty input");
+
+      // Whitespace-only input must still block submission
+      await act(async () => {
+        setElementValue(reasonTextarea, "   \n  ");
+      });
+      assert.equal(confirmBtn.disabled, true, "whitespace-only reason must remain disabled");
+      await act(async () => {
+        confirmBtn.click();
+      });
+      assert.equal(gateCalls.length, 0);
+
+      // 2. Server 400 displays error and preserves typed reason without triggering refresh
+      const shortReason = "理由过短";
+      await act(async () => {
+        setElementValue(reasonTextarea, shortReason);
+      });
+      assert.equal(confirmBtn.disabled, false);
+      await act(async () => {
+        confirmBtn.click();
+      });
+      assert.equal(gateCalls.length, 1);
+      assert.deepEqual(gateCalls[0].body, {
+        gateId: "gate-intervention-r3",
+        choice: "summarize",
+        decidedBy: "human",
+        reason: shortReason,
+      });
+      assert.equal(refreshCount, 0, "400 must not refresh away user draft");
+      assert.ok(container.textContent.includes("请补充不少于 20 字的收口验收与风险说明"));
+      assert.equal(
+        findElementsByTag(container, "textarea")[0]?.value,
+        shortReason,
+        "400 must preserve user input in reason textarea",
+      );
+
+      // 3. Valid reason succeeds (200), clears panel, notifies and refreshes
+      const validReason =
+        "已核对历轮独立审阅与前端单测全部通过，剩余问题已确认为环境外部限制，准予进入最终总结。";
+      await act(async () => {
+        setElementValue(findElementsByTag(container, "textarea")[0], validReason);
+      });
+      await act(async () => {
+        findButtonsByText(container, "确认进入总结")[0].click();
+      });
+      assert.equal(gateCalls.length, 2);
+      assert.deepEqual(gateCalls[1].body, {
+        gateId: "gate-intervention-r3",
+        choice: "summarize",
+        decidedBy: "human",
+        reason: validReason,
+      });
+      assert.equal(refreshCount, 1);
+      assert.equal(notices[0], "已记录干预收口理由并进入最终总结");
+      assert.equal(
+        findButtonsByText(container, "确认进入总结").length,
+        0,
+        "reason panel should close after successful submit",
+      );
+
+      // 4. Ordinary review gate keeps direct human summarize without requiring reason panel
+      await act(async () => {
+        root!.render(
+          <WorkflowRunDetailBody
+            run={ordinaryReviewRun}
+            liveStageByKey={{}}
+            showOverviewHeader
+            onOpenStageSubRoom={() => {}}
+            onNotice={(msg) => notices.push(msg)}
+            onRefreshRuns={async () => {
+              refreshCount += 1;
+            }}
+          />,
+        );
+      });
+      const ordinarySummarizeBtn = findButtonsByText(container, "进入最终总结")[0];
+      assert.ok(ordinarySummarizeBtn);
+      await act(async () => {
+        ordinarySummarizeBtn.click();
+      });
+      assert.equal(gateCalls.length, 3);
+      assert.deepEqual(gateCalls[2], {
+        runId: "wf_rev_sum_1",
+        body: {
+          gateId: "gate-r3",
+          choice: "summarize",
+          decidedBy: "human",
+        },
+      });
+      assert.equal(refreshCount, 2);
+    } finally {
+      globalThis.fetch = origFetch;
+      if (root) {
+        await act(async () => {
+          root!.unmount();
+        });
+      }
+    }
+  });
 });

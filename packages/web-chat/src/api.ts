@@ -217,6 +217,20 @@ export interface WorkflowContractMirrorRecord {
   reason?: string;
 }
 
+export interface WorkflowFinalReviewBotSignoff {
+  decidedAt: string;
+  round: number;
+  gateId: string;
+  summary: string;
+}
+
+export interface WorkflowGateAnswerResponse {
+  ok: boolean;
+  statusCode?: number;
+  message: string;
+  run?: WorkflowRunState;
+}
+
 export type {
   FindingCategory,
   FindingOwner,
@@ -3005,6 +3019,8 @@ export const api = {
     sharedContractPaths?: string[];
     botInterventionAfterRound?: number;
     maxBotInterventions?: number;
+    maxTotalRepairRounds?: number;
+    maxConsecutiveStagnantBotInterventions?: number;
     skillMode?: "replace" | "append";
     skills?: Record<string, string[] | { available?: string[]; required?: string[] }>;
     skipFrontend?: boolean;
@@ -3030,7 +3046,7 @@ export const api = {
       interventionTests?: WorkflowInterventionTests;
     },
   ) =>
-    jsonFetch<{ ok: boolean; statusCode?: number; message: string; run?: WorkflowRunState }>(
+    jsonFetch<WorkflowGateAnswerResponse>(
       `/api/workflows/runs/${encodeURIComponent(runId)}/gate`,
       {
         method: "POST",

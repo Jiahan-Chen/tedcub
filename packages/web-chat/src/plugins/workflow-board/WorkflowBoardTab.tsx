@@ -10,9 +10,13 @@ import {
 import { compareWorkflowRuns, isWorkflowNeedsHuman } from "../../utils/workflow-overview-model";
 import {
   ACTIVE_WORKFLOW_STATUSES,
+  DEFAULT_MAX_CONSECUTIVE_STAGNANT_BOT_INTERVENTIONS,
+  DEFAULT_MAX_TOTAL_REPAIR_ROUNDS,
   HOST_VERIFICATION_READY_HINT_ZH,
   formatBotInterventionBadgeLabel,
+  formatConvergenceFuseProgress,
   getBotInterventionQuota,
+  getWorkflowConvergenceFuseInfo,
   isRunWaitingBotIntervention,
   isRunWaitingHostVerification,
   runStatusBadge,
@@ -80,6 +84,13 @@ export const WorkflowBoardTab: React.FC<{
   const [formUseWorktree, setFormUseWorktree] = useState(true);
   const [formGateMode, setFormGateMode] = useState<"bot-auto" | "human">("bot-auto");
   const [formMaxRounds, setFormMaxRounds] = useState(5);
+  const [formMaxTotalRepairRounds, setFormMaxTotalRepairRounds] = useState(
+    DEFAULT_MAX_TOTAL_REPAIR_ROUNDS,
+  );
+  const [
+    formMaxConsecutiveStagnantBotInterventions,
+    setFormMaxConsecutiveStagnantBotInterventions,
+  ] = useState(DEFAULT_MAX_CONSECUTIVE_STAGNANT_BOT_INTERVENTIONS);
   const [formSkipBackend, setFormSkipBackend] = useState(false);
   const [formSkipFrontend, setFormSkipFrontend] = useState(false);
 
@@ -131,6 +142,22 @@ export const WorkflowBoardTab: React.FC<{
       setStartError("请填写项目物理路径和研发任务描述。");
       return;
     }
+    if (
+      !Number.isInteger(formMaxTotalRepairRounds) ||
+      formMaxTotalRepairRounds < 1 ||
+      formMaxTotalRepairRounds > 50
+    ) {
+      setStartError("累计返修保险丝上限须为 1–50 的整数。");
+      return;
+    }
+    if (
+      !Number.isInteger(formMaxConsecutiveStagnantBotInterventions) ||
+      formMaxConsecutiveStagnantBotInterventions < 1 ||
+      formMaxConsecutiveStagnantBotInterventions > 20
+    ) {
+      setStartError("连续无进展干预保险丝上限须为 1–20 的整数。");
+      return;
+    }
     setStarting(true);
     setStartError(null);
     try {
@@ -143,6 +170,8 @@ export const WorkflowBoardTab: React.FC<{
         useWorktree: formUseWorktree,
         gateMode: formGateMode,
         maxRounds: formMaxRounds,
+        maxTotalRepairRounds: formMaxTotalRepairRounds,
+        maxConsecutiveStagnantBotInterventions: formMaxConsecutiveStagnantBotInterventions,
         skipBackend: formSkipBackend,
         skipFrontend: formSkipFrontend,
       });
@@ -167,6 +196,8 @@ export const WorkflowBoardTab: React.FC<{
     formUseWorktree,
     formGateMode,
     formMaxRounds,
+    formMaxTotalRepairRounds,
+    formMaxConsecutiveStagnantBotInterventions,
     formSkipBackend,
     formSkipFrontend,
     onRoomsUpdated,
@@ -227,16 +258,21 @@ export const WorkflowBoardTab: React.FC<{
               const botInterventionQuota = waitingBotIntervention
                 ? getBotInterventionQuota(run)
                 : null;
+              const convergenceFuse = getWorkflowConvergenceFuseInfo(run);
+              const isFuseTriggered = convergenceFuse.triggered && !needsHuman;
+              const isAutoBotGate = run.status === "waiting_gate" && !needsHuman;
               return (
                 <button
                   key={run.runId}
                   type="button"
                   title={
-                    waitingHost
-                      ? HOST_VERIFICATION_READY_HINT_ZH
-                      : waitingBotIntervention && botInterventionQuota
-                        ? formatBotInterventionBadgeLabel(botInterventionQuota, true)
-                        : run.task
+                    isFuseTriggered
+                      ? `防烧光收口审查中 · ${formatConvergenceFuseProgress(convergenceFuse, true)}`
+                      : waitingHost
+                        ? HOST_VERIFICATION_READY_HINT_ZH
+                        : waitingBotIntervention && botInterventionQuota
+                          ? formatBotInterventionBadgeLabel(botInterventionQuota, true)
+                          : run.task
                   }
                   onClick={() => setSelectedRunId(run.runId)}
                   className={`flex shrink-0 items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] transition-colors ${
@@ -249,14 +285,21 @@ export const WorkflowBoardTab: React.FC<{
                     className={`h-2 w-2 rounded-full ${
                       needsHuman
                         ? "animate-pulse bg-rose-500"
-                        : run.status === "running" || (waitingBotIntervention && !needsHuman)
-                          ? "animate-pulse bg-sky-500"
-                          : "bg-amber-400"
+                        : isFuseTriggered
+                          ? "bg-slate-400"
+                          : run.status === "running" || isAutoBotGate
+                            ? "animate-pulse bg-sky-500"
+                            : "bg-amber-400"
                     }`}
                   />
                   <span className="font-mono text-[10px]">#{run.runId.slice(-4)}</span>
                   <span className="max-w-[110px] truncate">{run.task}</span>
-                  {waitingHost && (
+                  {isFuseTriggered && (
+                    <span className="rounded bg-slate-200 px-1 py-0.2 text-[9.5px] font-medium text-slate-700">
+                      防烧光收口
+                    </span>
+                  )}
+                  {!isFuseTriggered && waitingHost && (
                     <span
                       className={`rounded px-1 py-0.2 text-[9.5px] font-medium ${
                         needsHuman
@@ -267,7 +310,7 @@ export const WorkflowBoardTab: React.FC<{
                       {needsHuman ? "宿主验证·接管" : "待宿主验证"}
                     </span>
                   )}
-                  {waitingBotIntervention && botInterventionQuota && (
+                  {!isFuseTriggered && waitingBotIntervention && botInterventionQuota && (
                     <span
                       className={`rounded px-1 py-0.2 text-[9.5px] font-medium ${
                         needsHuman
@@ -279,9 +322,23 @@ export const WorkflowBoardTab: React.FC<{
                         ? "干预·待接管"
                         : botInterventionQuota.max > 0 && !botInterventionQuota.exhausted
                           ? `bot 干预 ${botInterventionQuota.current}/${botInterventionQuota.max}`
-                          : "bot 干预中"}
+                          : "Bot 自主把关"}
                     </span>
                   )}
+                  {!isFuseTriggered &&
+                    !waitingHost &&
+                    !waitingBotIntervention &&
+                    run.status === "waiting_gate" && (
+                      <span
+                        className={`rounded px-1 py-0.2 text-[9.5px] font-medium ${
+                          needsHuman
+                            ? "bg-rose-100 text-rose-700"
+                            : "bg-sky-100 text-sky-700"
+                        }`}
+                      >
+                        {needsHuman ? "待主人处理" : "Bot 自主把关"}
+                      </span>
+                    )}
                 </button>
               );
             })}
@@ -301,7 +358,7 @@ export const WorkflowBoardTab: React.FC<{
                 <option value="">历史记录 ({historyRuns.length})</option>
                 {historyRuns.map((r) => (
                   <option key={r.runId} value={r.runId}>
-                    [{runStatusBadge(r.status).label}] #{r.runId.slice(-4)} {r.task.slice(0, 22)}
+                    [{runStatusBadge(r.status, r.activeGate).label}] #{r.runId.slice(-4)} {r.task.slice(0, 22)}
                   </option>
                 ))}
               </select>
@@ -370,10 +427,15 @@ export const WorkflowBoardTab: React.FC<{
                   onChange={(e) => setFormGateMode(e.target.value as "bot-auto" | "human")}
                   className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs"
                 >
-                  <option value="bot-auto">bot-auto（常规自主）</option>
-                  <option value="human">human（仅主人拍板）</option>
+                  <option value="bot-auto">bot-auto（项目 Bot 全权中间把关 + 保险丝）</option>
+                  <option value="human">human（每轮关口均由主人拍板）</option>
                 </select>
               </div>
+            </div>
+            <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-2.5 py-1.5 text-[10.5px] text-slate-600">
+              {formGateMode === "bot-auto"
+                ? "bot-auto 模式下项目 Bot 全权处理常规中间关口；触及保险丝时静默收口审查，仅最终总审、工作区冲突、候选全挂或主动升级提醒主人。"
+                : "human 模式保持原有行为：每个中间关口与最终总审均需主人亲自拍板。"}
             </div>
             <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-600">
               <label className="flex items-center gap-1">
@@ -401,13 +463,40 @@ export const WorkflowBoardTab: React.FC<{
                 跳过前端
               </label>
               <label className="flex items-center gap-1">
-                返修上限
+                自动返修检查点
                 <input
                   type="number"
+                  aria-label="自动返修检查点"
                   min={0}
-                  max={10}
+                  max={20}
                   value={formMaxRounds}
                   onChange={(e) => setFormMaxRounds(Math.max(0, Number(e.target.value) || 0))}
+                  className="w-12 rounded border border-slate-200 px-1.5 py-0.5 text-center text-xs"
+                />
+              </label>
+              <label className="flex items-center gap-1">
+                累计返修保险丝
+                <input
+                  type="number"
+                  aria-label="累计返修保险丝"
+                  min={1}
+                  max={50}
+                  value={formMaxTotalRepairRounds}
+                  onChange={(e) => setFormMaxTotalRepairRounds(Number(e.target.value))}
+                  className="w-12 rounded border border-slate-200 px-1.5 py-0.5 text-center text-xs"
+                />
+              </label>
+              <label className="flex items-center gap-1">
+                连续无进展干预保险丝
+                <input
+                  type="number"
+                  aria-label="连续无进展干预保险丝"
+                  min={1}
+                  max={20}
+                  value={formMaxConsecutiveStagnantBotInterventions}
+                  onChange={(e) =>
+                    setFormMaxConsecutiveStagnantBotInterventions(Number(e.target.value))
+                  }
                   className="w-12 rounded border border-slate-200 px-1.5 py-0.5 text-center text-xs"
                 />
               </label>
