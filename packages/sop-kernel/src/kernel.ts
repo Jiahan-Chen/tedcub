@@ -1710,7 +1710,7 @@ export class SopKernel {
   ensureDirectRoomForPersona(
     personaId: string,
     parentGroupId?: string,
-    options?: { repackIfUnsetOnly?: boolean; skipRepack?: boolean },
+    options?: { repackIfUnsetOnly?: boolean; skipRepack?: boolean; preferredLlm?: VirtualRoom["preferredLlm"] },
   ): VirtualRoom {
     const persona = this.getPersona(personaId);
     if (!persona) throw new Error(`Persona not found: ${personaId}`);
@@ -1775,6 +1775,7 @@ export class SopKernel {
       id: makeId("room"),
       kind: "direct",
       primaryPersonaId: persona.id,
+      ...(options?.preferredLlm ? { preferredLlm: { ...options.preferredLlm } } : {}),
       parentGroupId,
       pinned: false,
       archived: false,
@@ -2018,6 +2019,7 @@ export class SopKernel {
     goal?: string;
     leadPersonaId?: string;
     authState?: RoomAuthState;
+    preferredLlm?: VirtualRoom["preferredLlm"];
   }): VirtualRoom {
     const uniqueIds = Array.from(new Set(input.personaIds.filter(Boolean)));
     const allPersonas = this.storage.loadPersonas();
@@ -2049,6 +2051,7 @@ export class SopKernel {
       id: makeId("room"),
       kind: "group",
       ...(explicitLead ? { primaryPersonaId: explicitLead } : {}),
+      ...(input.preferredLlm ? { preferredLlm: { ...input.preferredLlm } } : {}),
       pinned: false,
       archived: false,
       preventSleep: false,
@@ -2864,6 +2867,7 @@ export class SopKernel {
     kind?: "direct" | "group";
     personas?: Persona[];
     authState?: RoomAuthState;
+    preferredLlm?: VirtualRoom["preferredLlm"];
   }): VirtualRoom {
     const now = new Date().toISOString();
     const segId = "seg_001";
@@ -2886,6 +2890,7 @@ export class SopKernel {
     const room: VirtualRoom = {
       id: makeId("room"),
       kind: input.kind || "group",
+      ...(input.preferredLlm ? { preferredLlm: { ...input.preferredLlm } } : {}),
       pinned: false,
       preventSleep: false,
       ...(input.authState ? { authState: structuredClone(input.authState) } : {}),
@@ -4976,13 +4981,14 @@ export class SopKernel {
    */
   openDirectChatForPersona(
     personaId: string,
-    options?: { observeOnly?: boolean; groupRoomId?: string },
+    options?: { observeOnly?: boolean; groupRoomId?: string; preferredLlm?: VirtualRoom["preferredLlm"] },
   ): { room: VirtualRoom; rooms: VirtualRoom[] } {
     if (options?.observeOnly) {
       const targetGroupId = options.groupRoomId;
       const room = this.ensureDirectRoomForPersona(personaId, targetGroupId, {
         repackIfUnsetOnly: true,
         skipRepack: !targetGroupId,
+        preferredLlm: options.preferredLlm,
       });
       let dirty = false;
       let unarchived = false;
@@ -5010,7 +5016,10 @@ export class SopKernel {
       return { room, rooms: this.storage.listRooms() };
     }
 
-    const room = this.ensureDirectRoomForPersona(personaId, undefined, { skipRepack: true });
+    const room = this.ensureDirectRoomForPersona(personaId, undefined, {
+      skipRepack: true,
+      preferredLlm: options?.preferredLlm,
+    });
     let dirty = false;
     let unarchived = false;
     if (room.archived) {

@@ -4,6 +4,7 @@ import path from "node:path";
 import { FIXED_ROUTE_ANY_USER } from "./types.js";
 import type {
   CommandRule,
+  CreatedEmployeeDefaultLlm,
   CreatedEmployeePresetPolicy,
   FixedRouteRule,
   HarnessAuthPolicy,
@@ -17,12 +18,13 @@ import type {
 
 export { FIXED_ROUTE_ANY_USER } from "./types.js";
 
-export const DEFAULT_WORKSPACE_GOVERNANCE: WorkspaceGovernanceConfig = {
+export const DEFAULT_WORKSPACE_GOVERNANCE = {
   dispatchDailyBudget: 30,
   defaultManagerMode: "allow",
   createdEmployeeDefaultPreset: "inherit",
+  createdEmployeeDefaultLlm: { mode: "openai-compatible", model: "xiaomi/mimo-v2.6-pro" },
   fixedRoutes: [],
-};
+} satisfies WorkspaceGovernanceConfig;
 
 export function validateFixedRoutesDag(
   raw: unknown,
@@ -116,6 +118,19 @@ export function normalizeFixedRoutes(raw: unknown): FixedRouteRule[] {
   return checked.routes;
 }
 
+function normalizeCreatedEmployeeDefaultLlm(raw: unknown): CreatedEmployeeDefaultLlm | null | undefined {
+  if (raw === null) return null;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const { mode, model, effort } = raw as Record<string, unknown>;
+  if (typeof mode !== "string" || !mode.trim() || typeof model !== "string" || !model.trim()) return undefined;
+  if (effort !== undefined && typeof effort !== "string") return undefined;
+  return {
+    mode: mode.trim(),
+    model: model.trim(),
+    ...(effort?.trim() ? { effort: effort.trim() } : {}),
+  };
+}
+
 export function normalizeWorkspaceGovernance(
   input?: Partial<WorkspaceGovernanceConfig> | null,
   fallback: WorkspaceGovernanceConfig = DEFAULT_WORKSPACE_GOVERNANCE,
@@ -141,10 +156,15 @@ export function normalizeWorkspaceGovernance(
     input && Object.prototype.hasOwnProperty.call(input, "fixedRoutes") && input.fixedRoutes !== undefined
       ? normalizeFixedRoutes(input.fixedRoutes)
       : normalizeFixedRoutes(fallback.fixedRoutes ?? []);
+  const model = normalizeCreatedEmployeeDefaultLlm(input?.createdEmployeeDefaultLlm);
+  const fallbackModel = fallback.createdEmployeeDefaultLlm === undefined
+    ? DEFAULT_WORKSPACE_GOVERNANCE.createdEmployeeDefaultLlm
+    : fallback.createdEmployeeDefaultLlm;
   return {
     dispatchDailyBudget,
     defaultManagerMode,
     createdEmployeeDefaultPreset,
+    createdEmployeeDefaultLlm: model === undefined ? (fallbackModel && { ...fallbackModel }) : model,
     fixedRoutes,
   };
 }
@@ -241,7 +261,7 @@ export function createPresetPolicy(
       },
       commandRules: [...DEFAULT_SAFE_COMMAND_RULES],
       deniedPaths: [...DEFAULT_DENIED_PATHS],
-      governance: { ...DEFAULT_WORKSPACE_GOVERNANCE, fixedRoutes: [] },
+      governance: normalizeWorkspaceGovernance(),
       updatedAt: now,
     };
   }
@@ -264,7 +284,7 @@ export function createPresetPolicy(
       },
       commandRules: DEFAULT_SAFE_COMMAND_RULES.filter((r) => r.action === "deny"),
       deniedPaths: [...DEFAULT_DENIED_PATHS],
-      governance: { ...DEFAULT_WORKSPACE_GOVERNANCE, fixedRoutes: [] },
+      governance: normalizeWorkspaceGovernance(),
       updatedAt: now,
     };
   }
@@ -287,7 +307,7 @@ export function createPresetPolicy(
     },
     commandRules: [...DEFAULT_SAFE_COMMAND_RULES],
     deniedPaths: [...DEFAULT_DENIED_PATHS],
-    governance: { ...DEFAULT_WORKSPACE_GOVERNANCE, fixedRoutes: [] },
+    governance: normalizeWorkspaceGovernance(),
     updatedAt: now,
   };
 }

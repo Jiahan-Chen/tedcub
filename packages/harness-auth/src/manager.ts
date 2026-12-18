@@ -13,6 +13,7 @@ import type {
   AuthAuditEntry,
   AuthorizationResult,
   HarnessAuthPolicy,
+  HarnessAuthPolicyPatch,
   PendingApprovalRequest,
   PermissionCheckInput,
   PermissionProfilePreset,
@@ -66,6 +67,13 @@ export interface HarnessAuthManagerOptions {
   resolveRoomAuth?: RoomAuthResolver;
   /** Optional persistence hook when user clicks allow_session / allow_always inside a specific room. */
   onRoomAuthGrant?: RoomAuthGrantHandler;
+}
+
+export class PolicyPersistenceError extends Error {
+  constructor(cause: unknown) {
+    super("Could not save permissions policy", { cause });
+    this.name = "PolicyPersistenceError";
+  }
 }
 
 /**
@@ -147,12 +155,19 @@ export class HarnessAuthManager {
     return fresh;
   }
 
-  private savePolicy(next: HarnessAuthPolicy): void {
+  private savePolicy(next: HarnessAuthPolicy, requirePersistence = false): void {
+    const temporaryPath = `${this.policyFilePath}.${crypto.randomUUID()}.tmp`;
     try {
       fs.mkdirSync(path.dirname(this.policyFilePath), { recursive: true });
-      fs.writeFileSync(this.policyFilePath, `${JSON.stringify(next, null, 2)}\n`, "utf-8");
-    } catch {
-      // Ignore write failures in read-only test contexts
+      fs.writeFileSync(temporaryPath, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+      fs.renameSync(temporaryPath, this.policyFilePath);
+    } catch (err) {
+      try {
+        fs.rmSync(temporaryPath, { force: true });
+      } catch {
+        // Preserve the original write error.
+      }
+      if (requirePersistence) throw new PolicyPersistenceError(err);
     }
   }
 
@@ -187,15 +202,15 @@ export class HarnessAuthManager {
     return this.getPolicy();
   }
 
-  applyPreset(preset: PermissionProfilePreset): HarnessAuthPolicy {
+  applyPreset(preset: PermissionProfilePreset, options?: { requirePersistence?: boolean }): HarnessAuthPolicy {
     const next = createPresetPolicy(preset, this.policy.allowedDirectories);
     next.governance = normalizeWorkspaceGovernance(this.policy.governance);
+    this.savePolicy(next, options?.requirePersistence);
     this.policy = next;
-    this.savePolicy(next);
     return this.getPolicy();
   }
 
-  updatePolicy(patch: Partial<HarnessAuthPolicy>): HarnessAuthPolicy {
+  updatePolicy(patch: HarnessAuthPolicyPatch, options?: { requirePersistence?: boolean }): HarnessAuthPolicy {
     const prevGovernance = normalizeWorkspaceGovernance(this.policy.governance);
     const base = patch.preset && patch.preset !== this.policy.preset
       ? createPresetPolicy(patch.preset, patch.allowedDirectories ?? this.policy.allowedDirectories)
@@ -216,8 +231,8 @@ export class HarnessAuthManager {
       governance: normalizeWorkspaceGovernance(patch.governance, prevGovernance),
       updatedAt: new Date().toISOString(),
     };
+    this.savePolicy(next, options?.requirePersistence);
     this.policy = next;
-    this.savePolicy(next);
     return this.getPolicy();
   }
 
