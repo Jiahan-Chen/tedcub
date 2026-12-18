@@ -375,7 +375,9 @@ function MessageAttachments({
     <div className={`mb-2 flex flex-wrap gap-2 ${isUser ? "justify-end" : "justify-start"}`}>
       {attachments.map((att) => {
         const targetPath = att.localPath || att.url;
-        const cleanName = getCleanFileName(targetPath || att.name, att.name);
+        const cleanName = getCleanFileName(targetPath || att.name, att.name, {
+          alreadyNormalized: Boolean(att.localPath),
+        });
         if (att.kind === "folder") {
           return (
             <button
@@ -400,7 +402,10 @@ function MessageAttachments({
         }
         const imageSrc =
           att.kind === "image"
-            ? att.url || (att.localPath ? resolveInlineImageUrl(att.localPath) : "")
+            ? att.url ||
+              (att.localPath
+                ? resolveInlineImageUrl(att.localPath, { alreadyNormalized: true })
+                : "")
             : "";
         return att.kind === "image" && imageSrc ? (
           <div
@@ -1005,11 +1010,14 @@ const ChatMessageList = React.memo(function ChatMessageList({
                           }`}
                         >
                           {stepOnlyArtifacts.slice(0, 6).map((art) => {
-                            const cleanName = getCleanFileName(art.path, art.label);
+                            const cleanName = getCleanFileName(art.path, art.label, {
+                              alreadyNormalized: true,
+                            });
                             return (
                               <InlineFileLink
                                 key={art.path}
                                 targetPath={art.path}
+                                alreadyNormalized
                                 label={cleanName}
                                 onOpenArtifact={onOpenArtifact}
                               />

@@ -5,7 +5,12 @@ import rehypeHighlight from "rehype-highlight";
 import rehypeRaw from "rehype-raw";
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import { Check, Copy, ExternalLink, FileImage } from "lucide-react";
-import { isLikelyLocalFilePath, normalizeArtifactPath } from "../plugins/artifact-extractor";
+import {
+  hasLocalPathPrefix,
+  isLikelyLocalFilePath,
+  normalizeArtifactPath,
+} from "../plugins/artifact-extractor";
+import { shellBridge } from "../shell-bridge";
 import {
   InlineArtifactImage,
   InlineFileLink,
@@ -13,26 +18,29 @@ import {
   resolveImageSrcSet,
   resolveInlineImageUrl,
   resolveRelativeLocalPath,
-  rewriteBareLocalPathsForDisplay,
+  splitTextWithBareLocalPaths,
 } from "../utils/file-link";
 import { splitStreamTokens } from "../utils/streaming-motion";
 
 const InTableContext = React.createContext(false);
 const InLinkContext = React.createContext(false);
+const InPreContext = React.createContext(false);
+
+function isAllowedApiAssetUrl(url: string): boolean {
+  return (
+    url.startsWith("/api/uploads/") ||
+    url === "/api/artifacts/raw" ||
+    url.startsWith("/api/artifacts/raw?") ||
+    url.startsWith("/api/artifacts/raw#")
+  );
+}
 
 function safeMarkdownUrlTransform(url: string): string {
   const trimmed = (url || "").trim();
   if (
     trimmed.startsWith("file://") ||
-    trimmed.startsWith("/api/uploads/") ||
-    trimmed.startsWith("/api/artifacts/raw") ||
-    trimmed.startsWith("~/")
-  ) {
-    return trimmed;
-  }
-  if (
-    trimmed.startsWith("/") &&
-    !trimmed.startsWith("//") &&
+    isAllowedApiAssetUrl(trimmed) ||
+    hasLocalPathPrefix(trimmed) ||
     isLikelyLocalFilePath(trimmed)
   ) {
     return trimmed;
@@ -282,7 +290,84 @@ function splitStreamingMarkdownBlocks(markdown: string): string[] {
   return blocks.length > 0 ? blocks : [markdown];
 }
 
+const BARE_PATH_HAST_SKIP_TAGS = new Set([
+  "a",
+  "button",
+  "code",
+  "img",
+  "input",
+  "kbd",
+  "math",
+  "option",
+  "pre",
+  "samp",
+  "script",
+  "select",
+  "style",
+  "svg",
+  "textarea",
+  "var",
+]);
+
+/**
+ * Converts bare local file paths inside HAST prose text nodes only, after HTML
+ * parsing/sanitization when `allowHtml` is enabled. Skipping `a`, `code`, `pre`,
+ * and non-prose ancestors ensures neither fenced/indented/inline code nor HTML
+ * anchors like `<a href="...">/home/u/a.md</a>` are mutated.
+ */
+function rehypeBareLocalPaths() {
+  return (tree: HastNodeLike) => {
+    const visit = (node: HastNodeLike) => {
+      if (!node.children || node.children.length === 0) return;
+      if (
+        node.type === "element" &&
+        node.tagName &&
+        BARE_PATH_HAST_SKIP_TAGS.has(node.tagName.toLowerCase())
+      ) {
+        return;
+      }
+
+      const nextChildren: HastNodeLike[] = [];
+      let changed = false;
+
+      for (const child of node.children) {
+        if (child.type === "text" && typeof child.value === "string") {
+          const tokens = splitTextWithBareLocalPaths(child.value);
+          if (tokens) {
+            changed = true;
+            for (const token of tokens) {
+              if (token.type === "link" && token.href) {
+                nextChildren.push({
+                  type: "element",
+                  tagName: "a",
+                  properties: { href: token.href },
+                  children: [{ type: "text", value: token.value }],
+                });
+              } else if (token.value) {
+                nextChildren.push({ type: "text", value: token.value });
+              }
+            }
+            continue;
+          }
+        }
+        visit(child);
+        nextChildren.push(child);
+      }
+
+      if (changed) {
+        node.children = nextChildren;
+      }
+    };
+
+    visit(tree);
+  };
+}
+
 const STATIC_REHYPE_PLUGINS = [[rehypeHighlight, { detect: false, ignoreMissing: true }]] as never;
+const STATIC_REHYPE_PLUGINS_WITH_LOCAL_PATHS = [
+  rehypeBareLocalPaths,
+  [rehypeHighlight, { detect: false, ignoreMissing: true }],
+] as never;
 
 interface MdastNodeLike {
   type: string;
@@ -406,7 +491,18 @@ const DOC_REHYPE_PLUGINS = [
   [rehypeSanitize, DOC_SANITIZE_SCHEMA],
   [rehypeHighlight, { detect: false, ignoreMissing: true }],
 ] as never;
+const DOC_REHYPE_PLUGINS_WITH_LOCAL_PATHS = [
+  rehypeRaw,
+  [rehypeSanitize, DOC_SANITIZE_SCHEMA],
+  rehypeBareLocalPaths,
+  [rehypeHighlight, { detect: false, ignoreMissing: true }],
+] as never;
 const STREAMING_REHYPE_PLUGINS = [
+  [rehypeHighlight, { detect: false, ignoreMissing: true }],
+  rehypeStreamTokenFade,
+] as never;
+const STREAMING_REHYPE_PLUGINS_WITH_LOCAL_PATHS = [
+  rehypeBareLocalPaths,
   [rehypeHighlight, { detect: false, ignoreMissing: true }],
   rehypeStreamTokenFade,
 ] as never;
@@ -419,7 +515,7 @@ function MarkdownTableCell({
   const isProseCell =
     plain.length >= 22 &&
     /\s|[\u4e00-\u9fff]/.test(plain) &&
-    !/^(https?:\/\/|file:\/\/|\/Users\/|~\/)/i.test(plain);
+    !(/^(https?:\/\/|file:\/\/)/i.test(plain) || hasLocalPathPrefix(plain));
 
   return (
     <td
@@ -444,14 +540,18 @@ function MarkdownCode({
   onOpenArtifact?: (path: string, label?: string) => void;
 }) {
   const inTable = useContext(InTableContext);
+  const inPre = useContext(InPreContext);
+  const inLink = useContext(InLinkContext);
   const rawStr = String(children).trim();
-  const isBlock = Boolean(className) || String(children).includes("\n");
+  const isBlock = inPre || Boolean(className) || String(children).includes("\n");
   if (!isBlock) {
-    if (isLikelyLocalFilePath(rawStr)) {
-      if (isImageFilePath(rawStr)) {
+    if (!inLink && isLikelyLocalFilePath(rawStr)) {
+      const normalizedPath = normalizeArtifactPath(rawStr);
+      if (isImageFilePath(normalizedPath)) {
         return (
           <InlineArtifactImage
-            targetPath={rawStr}
+            targetPath={normalizedPath}
+            alreadyNormalized
             inTable={inTable}
             onDark={onDark}
             onOpenArtifact={onOpenArtifact}
@@ -461,7 +561,8 @@ function MarkdownCode({
       if (onOpenArtifact) {
         return (
           <InlineFileLink
-            targetPath={rawStr}
+            targetPath={normalizedPath}
+            alreadyNormalized
             onDark={onDark}
             onOpenArtifact={onOpenArtifact}
           />
@@ -507,11 +608,17 @@ function DocumentImage({
 }) {
   const inLink = useContext(InLinkContext);
   const [loadError, setLoadError] = useState(false);
-  const resolvedSrc = resolveInlineImageUrl(src);
-  const isExternal =
-    /^(https?:|data:image\/|blob:)/i.test(src) ||
-    /^(https?:|data:image\/|blob:)/i.test(resolvedSrc);
-  const normLocal = isExternal ? "" : normalizeArtifactPath(src);
+  const trimmedSrc = (src || "").trim();
+  const isExternal = /^(https?:|data:image\/|blob:)/i.test(trimmedSrc);
+  const isApiAsset = isAllowedApiAssetUrl(trimmedSrc);
+  const normLocal = isExternal
+    ? ""
+    : isApiAsset
+      ? trimmedSrc
+      : normalizeArtifactPath(trimmedSrc);
+  const resolvedSrc = isExternal || isApiAsset
+    ? trimmedSrc
+    : resolveInlineImageUrl(normLocal, { alreadyNormalized: true });
 
   if (!resolvedSrc) return null;
 
@@ -520,6 +627,7 @@ function DocumentImage({
       return (
         <InlineFileLink
           targetPath={normLocal}
+          alreadyNormalized
           label={alt || undefined}
           onOpenArtifact={onOpenArtifact}
         />
@@ -580,6 +688,8 @@ function MarkdownLink({
       rawHref &&
       !rawHref.startsWith("#") &&
       !rawHref.startsWith("//") &&
+      !rawHref.startsWith("/") &&
+      !rawHref.startsWith("~/") &&
       !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawHref) &&
       resolvedHref.startsWith("/"),
   );
@@ -587,9 +697,12 @@ function MarkdownLink({
   if (!containsImage) {
     const localHref =
       resolvedHref && (isLikelyLocalFilePath(resolvedHref) || isRelativeLocalFromDoc)
-        ? resolvedHref.split("#")[0]
+        ? normalizeArtifactPath(resolvedHref.split("#")[0])
         : "";
-    const localLabel = !localHref && isLikelyLocalFilePath(labelText) ? labelText : "";
+    const localLabel =
+      !resolvedHref && isLikelyLocalFilePath(labelText)
+        ? normalizeArtifactPath(labelText)
+        : "";
     const localTarget = localHref || localLabel;
 
     if (localTarget) {
@@ -597,6 +710,7 @@ function MarkdownLink({
         return (
           <InlineArtifactImage
             targetPath={localTarget}
+            alreadyNormalized
             label={localHref ? labelText : undefined}
             inTable={inTable}
             onDark={onDark}
@@ -608,6 +722,7 @@ function MarkdownLink({
         return (
           <InlineFileLink
             targetPath={localTarget}
+            alreadyNormalized
             label={localHref ? labelText : undefined}
             onDark={onDark}
             onOpenArtifact={onOpenArtifact}
@@ -618,27 +733,66 @@ function MarkdownLink({
   }
 
   const isHashOnly = rawHref.startsWith("#");
+  const isExternalHttpUrl = /^https?:\/\//i.test(resolvedHref);
+  const isAllowedAssetHref = isAllowedApiAssetUrl(resolvedHref);
+  const isSingleSlashRootPath =
+    resolvedHref.startsWith("/") && !resolvedHref.startsWith("//");
+  const normalizedHref = resolvedHref
+    ? normalizeArtifactPath(resolvedHref.split("#")[0])
+    : "";
+  const isLocalPathTarget = Boolean(
+    normalizedHref &&
+      (hasLocalPathPrefix(normalizedHref) ||
+        resolvedHref.startsWith("file://") ||
+        isRelativeLocalFromDoc),
+  );
   const isLocalImageLink = Boolean(
     containsImage &&
       onOpenArtifact &&
       resolvedHref &&
       (isLikelyLocalFilePath(resolvedHref) ||
         isRelativeLocalFromDoc ||
-        (/^https?:\/\//i.test(resolvedHref) && isImageFilePath(resolvedHref)) ||
+        (isExternalHttpUrl && isImageFilePath(resolvedHref)) ||
         /^data:image\//i.test(resolvedHref)),
   );
+  const shouldInterceptRootOrLocalNav = Boolean(
+    !isHashOnly &&
+      !isLocalImageLink &&
+      !isExternalHttpUrl &&
+      !isAllowedAssetHref &&
+      (isLocalPathTarget || isSingleSlashRootPath),
+  );
+  const openInNewTab =
+    !isHashOnly && !isLocalImageLink && !shouldInterceptRootOrLocalNav;
 
   return (
     <InLinkContext.Provider value={true}>
       <a
         href={resolvedHref || href}
-        target={isHashOnly || isLocalImageLink ? undefined : "_blank"}
-        rel={isHashOnly || isLocalImageLink ? undefined : "noopener noreferrer"}
+        target={openInNewTab ? "_blank" : undefined}
+        rel={openInNewTab ? "noopener noreferrer" : undefined}
         onClick={(e) => {
           e.stopPropagation();
           if (isLocalImageLink) {
             e.preventDefault();
-            onOpenArtifact!(resolvedHref.split("#")[0], labelText || undefined);
+            const target =
+              isExternalHttpUrl || /^data:image\//i.test(resolvedHref)
+                ? resolvedHref.split("#")[0]
+                : normalizedHref || resolvedHref.split("#")[0];
+            onOpenArtifact!(target, labelText || undefined);
+            return;
+          }
+          if (shouldInterceptRootOrLocalNav) {
+            e.preventDefault();
+            if (isLocalPathTarget && normalizedHref) {
+              if (onOpenArtifact) {
+                onOpenArtifact(normalizedHref, labelText || undefined);
+              } else {
+                void Promise.resolve(
+                  shellBridge.revealInFileManager(normalizedHref),
+                ).catch(() => {});
+              }
+            }
           }
         }}
         className={
@@ -652,7 +806,7 @@ function MarkdownLink({
         }
       >
         <span>{children}</span>
-        {!containsImage && resolvedHref && /^https?:\/\//i.test(resolvedHref) && (
+        {!containsImage && isExternalHttpUrl && (
           <ExternalLink className="ml-0.5 inline h-3 w-3 shrink-0 opacity-70" />
         )}
       </a>
@@ -744,7 +898,7 @@ const MarkdownSegment = React.memo(function MarkdownSegment({
   const components = useMemo(
     () => ({
       pre({ children }: { children?: React.ReactNode }) {
-        return <>{children}</>;
+        return <InPreContext.Provider value={true}>{children}</InPreContext.Provider>;
       },
       table({ children }: { children?: React.ReactNode }) {
         return (
@@ -809,15 +963,26 @@ const MarkdownSegment = React.memo(function MarkdownSegment({
     [softWrap, allowHtml, baseDir, onDark, onOpenArtifact],
   );
 
+  const hasLocalArtifactHandler = Boolean(onOpenArtifact);
   const rehypePlugins = streaming
-    ? STREAMING_REHYPE_PLUGINS
+    ? hasLocalArtifactHandler
+      ? STREAMING_REHYPE_PLUGINS_WITH_LOCAL_PATHS
+      : STREAMING_REHYPE_PLUGINS
     : allowHtml
-      ? DOC_REHYPE_PLUGINS
-      : STATIC_REHYPE_PLUGINS;
+      ? hasLocalArtifactHandler
+        ? DOC_REHYPE_PLUGINS_WITH_LOCAL_PATHS
+        : DOC_REHYPE_PLUGINS
+      : hasLocalArtifactHandler
+        ? STATIC_REHYPE_PLUGINS_WITH_LOCAL_PATHS
+        : STATIC_REHYPE_PLUGINS;
+
+  const remarkPlugins = preserveLineBreaks
+    ? PRESERVE_BREAKS_REMARK_PLUGINS
+    : DEFAULT_REMARK_PLUGINS;
 
   return (
     <ReactMarkdown
-      remarkPlugins={preserveLineBreaks ? PRESERVE_BREAKS_REMARK_PLUGINS : DEFAULT_REMARK_PLUGINS}
+      remarkPlugins={remarkPlugins}
       rehypePlugins={rehypePlugins}
       urlTransform={safeMarkdownUrlTransform}
       components={components}
@@ -846,14 +1011,9 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
   onDark?: boolean;
   onOpenArtifact?: (path: string, label?: string) => void;
 }) {
-  const preparedText = useMemo(
-    () => (onOpenArtifact ? rewriteBareLocalPathsForDisplay(text) : text),
-    [text, Boolean(onOpenArtifact)],
-  );
-
   const blocks = useMemo(
-    () => (streaming ? splitStreamingMarkdownBlocks(preparedText) : [preparedText]),
-    [preparedText, streaming],
+    () => (streaming ? splitStreamingMarkdownBlocks(text) : [text]),
+    [text, streaming],
   );
 
   return (

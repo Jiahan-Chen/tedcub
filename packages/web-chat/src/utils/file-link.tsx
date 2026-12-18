@@ -10,7 +10,13 @@ import {
   Globe,
   Music,
 } from "lucide-react";
-import { isLikelyLocalFilePath, normalizeArtifactPath } from "../plugins/artifact-extractor";
+import {
+  hasValidBarePathBoundary,
+  isNormalizedLocalFilePath,
+  LOCAL_PATH_PREFIXES,
+  LOCAL_PATH_PREFIX_REGEX_SOURCE,
+  normalizeArtifactPath,
+} from "../plugins/artifact-extractor";
 
 const INLINE_IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i;
 
@@ -77,7 +83,10 @@ export function resolveRelativeLocalPath(rawUrl: string, baseDir?: string): stri
   return `${resolved}${suffix}`;
 }
 
-export function resolveInlineImageUrl(rawSrcOrPath: string): string {
+export function resolveInlineImageUrl(
+  rawSrcOrPath: string,
+  options?: { alreadyNormalized?: boolean },
+): string {
   const trimmed = (rawSrcOrPath || "").trim();
   if (!trimmed) return "";
   if (
@@ -85,7 +94,7 @@ export function resolveInlineImageUrl(rawSrcOrPath: string): string {
   ) {
     return trimmed;
   }
-  const norm = normalizeArtifactPath(trimmed);
+  const norm = options?.alreadyNormalized ? trimmed : normalizeArtifactPath(trimmed);
   if (norm.startsWith("/api/uploads/") || norm.startsWith("/api/artifacts/raw")) {
     return norm;
   }
@@ -109,7 +118,11 @@ export function resolveImageSrcSet(rawSrcSet: string, baseDir?: string): string 
     .join(", ");
 }
 
-export function getCleanFileName(rawPath: string, preferredLabel?: string): string {
+export function getCleanFileName(
+  rawPath: string,
+  preferredLabel?: string,
+  options?: { alreadyNormalized?: boolean },
+): string {
   if (preferredLabel) {
     const trimmed = preferredLabel.trim();
     // If the label itself looks like a full/relative path or URL, strip directory segments
@@ -124,12 +137,14 @@ export function getCleanFileName(rawPath: string, preferredLabel?: string): stri
       return trimmed;
     }
     if (trimmed) {
-      const normLabel = normalizeArtifactPath(trimmed);
-      const base = normLabel.split(/[?#]/)[0].replace(/[\\/]+$/, "").split(/[\\/]/).pop();
+      const labelSource = trimmed.startsWith("file://")
+        ? normalizeArtifactPath(trimmed)
+        : trimmed;
+      const base = labelSource.split(/[?#]/)[0].replace(/[\\/]+$/, "").split(/[\\/]/).pop();
       if (base) return base;
     }
   }
-  const norm = normalizeArtifactPath(rawPath);
+  const norm = options?.alreadyNormalized ? rawPath.trim() : normalizeArtifactPath(rawPath);
   const clean = norm.split(/[?#]/)[0].replace(/[\\/]+$/, "");
   const base = clean.split(/[\\/]/).pop() || clean;
   // Strip timestamp prefix on internal /api/uploads/<ts>_<rand>_<filename> if present
@@ -230,15 +245,17 @@ export function InlineFileLink({
   targetPath,
   label,
   onDark = false,
+  alreadyNormalized = false,
   onOpenArtifact,
 }: {
   targetPath: string;
   label?: string;
   onDark?: boolean;
+  alreadyNormalized?: boolean;
   onOpenArtifact: (path: string, label?: string) => void;
 }) {
-  const norm = normalizeArtifactPath(targetPath);
-  const displayName = getCleanFileName(norm, label);
+  const norm = alreadyNormalized ? targetPath.trim() : normalizeArtifactPath(targetPath);
+  const displayName = getCleanFileName(norm, label, { alreadyNormalized: true });
 
   return (
     <button
@@ -277,6 +294,7 @@ export function InlineArtifactImage({
   label,
   inTable = false,
   onDark = false,
+  alreadyNormalized = false,
   onOpenArtifact,
 }: {
   targetPath: string;
@@ -284,6 +302,7 @@ export function InlineArtifactImage({
   label?: string;
   inTable?: boolean;
   onDark?: boolean;
+  alreadyNormalized?: boolean;
   onOpenArtifact?: (path: string, label?: string) => void;
 }) {
   const trimmed = (targetPath || "").trim();
@@ -291,9 +310,17 @@ export function InlineArtifactImage({
     /^https?:\/\//i.test(trimmed) ||
     /^data:image\//i.test(trimmed) ||
     /^blob:/i.test(trimmed);
-  const norm = isExternal ? trimmed : normalizeArtifactPath(trimmed);
-  const resolvedSrc = resolveInlineImageUrl(trimmed);
-  const fallbackName = isExternal ? "" : getCleanFileName(norm);
+  const norm = isExternal
+    ? trimmed
+    : alreadyNormalized
+      ? trimmed
+      : normalizeArtifactPath(trimmed);
+  const resolvedSrc = isExternal
+    ? resolveInlineImageUrl(trimmed)
+    : resolveInlineImageUrl(norm, { alreadyNormalized: true });
+  const fallbackName = isExternal
+    ? ""
+    : getCleanFileName(norm, undefined, { alreadyNormalized: true });
   const captionText = (label || alt || fallbackName || "").trim();
 
   const [loadError, setLoadError] = useState(false);
@@ -309,6 +336,7 @@ export function InlineArtifactImage({
       return (
         <InlineFileLink
           targetPath={norm}
+          alreadyNormalized
           label={captionText || fallbackName}
           onDark={onDark}
           onOpenArtifact={onOpenArtifact}
@@ -398,52 +426,196 @@ export function InlineArtifactImage({
   );
 }
 
+const WINDOWS_DRIVE_SCAN_RE = /[A-Za-z]:(?:\\|\/(?!\/))/;
+
+const BARE_LOCAL_PATH_PROSE_RE = new RegExp(
+  "(https?:\\/\\/[^\\s<>()]+)|((?:file:\\/\\/\\/|\\/api\\/uploads\\/|" +
+    LOCAL_PATH_PREFIX_REGEX_SOURCE +
+    ")[^\\s`\"'()<>，。；：、！？\\]】]+)",
+  "g",
+);
+
+const BARE_LOCAL_PATH_REWRITE_RE = new RegExp(
+  "(!?\\[[^\\]]*\\]\\([^)\\n]+\\)|(`+)[^\\n]*?\\2|https?:\\/\\/[^\\s<>()]+)|((?:file:\\/\\/\\/|\\/api\\/uploads\\/|" +
+    LOCAL_PATH_PREFIX_REGEX_SOURCE +
+    ")[^\\s`\"'()<>，。；：、！？\\]】]+)",
+  "g",
+);
+
+export interface BareLocalPathToken {
+  type: "text" | "link";
+  value: string;
+  href?: string;
+}
+
+function mightContainBareLocalPath(rawText: string): boolean {
+  if (
+    rawText.includes("file://") ||
+    rawText.includes("/api/uploads/") ||
+    LOCAL_PATH_PREFIXES.some((prefix) => rawText.includes(prefix))
+  ) {
+    return true;
+  }
+  return WINDOWS_DRIVE_SCAN_RE.test(rawText);
+}
+
+function formatBareLocalPathHref(norm: string): string {
+  if (norm.startsWith("/api/uploads/")) return norm;
+  if (/^[a-zA-Z]:[\\/]/.test(norm)) {
+    return `file:///${encodeURI(norm.replace(/\\/g, "/"))}`;
+  }
+  return `file://${encodeURI(norm)}`;
+}
+
 /**
- * Converts bare local paths (`~/...`, `/Users/...`, `/tmp/...`, `file:///...`) outside fenced
- * code blocks into clean Markdown `[filename](file:///...)` links so raw system paths never clutter chat text.
+ * Splits a plain Markdown text node into alternating text and local-file link tokens.
+ * Returns `null` when no bare local file path is matched.
+ */
+export function splitTextWithBareLocalPaths(text: string): BareLocalPathToken[] | null {
+  if (!text || !mightContainBareLocalPath(text)) {
+    return null;
+  }
+
+  BARE_LOCAL_PATH_PROSE_RE.lastIndex = 0;
+  const tokens: BareLocalPathToken[] = [];
+  let lastIdx = 0;
+  let matchedAny = false;
+  let match: RegExpExecArray | null;
+
+  while ((match = BARE_LOCAL_PATH_PROSE_RE.exec(text)) !== null) {
+    const protectedUrl = match[1];
+    const barePath = match[2];
+    if (protectedUrl || !barePath) continue;
+    if (!hasValidBarePathBoundary(text, match.index, barePath)) continue;
+
+    const trimmedMatch = /^(.+?)([.,;:!?)'"\]}>*~]+)?$/.exec(barePath);
+    const candidate = trimmedMatch ? trimmedMatch[1] : barePath;
+    const trailing = trimmedMatch?.[2] || "";
+
+    const norm = normalizeArtifactPath(candidate);
+    if (!norm || !isNormalizedLocalFilePath(norm)) continue;
+
+    matchedAny = true;
+    if (match.index > lastIdx) {
+      tokens.push({ type: "text", value: text.slice(lastIdx, match.index) });
+    }
+    tokens.push({
+      type: "link",
+      value: getCleanFileName(norm, undefined, { alreadyNormalized: true }),
+      href: formatBareLocalPathHref(norm),
+    });
+    if (trailing) {
+      tokens.push({ type: "text", value: trailing });
+    }
+    lastIdx = match.index + match[0].length;
+  }
+
+  if (!matchedAny) return null;
+  if (lastIdx < text.length) {
+    tokens.push({ type: "text", value: text.slice(lastIdx) });
+  }
+  return tokens;
+}
+
+function rewriteBareLocalPathsInProseLine(line: string): string {
+  if (!line || !mightContainBareLocalPath(line)) {
+    return line;
+  }
+
+  BARE_LOCAL_PATH_REWRITE_RE.lastIndex = 0;
+  return line.replace(
+    BARE_LOCAL_PATH_REWRITE_RE,
+    (
+      full,
+      protectedToken: string | undefined,
+      _backtickFence: string | undefined,
+      barePath: string | undefined,
+      offset: number,
+      source: string,
+    ) => {
+      if (protectedToken) return protectedToken;
+      if (!barePath) return full;
+      if (!hasValidBarePathBoundary(source, offset, barePath)) {
+        return full;
+      }
+
+      // Trim trailing punctuation or markdown emphasis delimiters stuck to the path
+      const trimmedMatch = /^(.+?)([.,;:!?)'"\]}>*~]+)?$/.exec(barePath);
+      const candidate = trimmedMatch ? trimmedMatch[1] : barePath;
+      const trailing = trimmedMatch?.[2] || "";
+
+      const norm = normalizeArtifactPath(candidate);
+      if (!norm || !isNormalizedLocalFilePath(norm)) {
+        return full;
+      }
+      const cleanName = getCleanFileName(norm, undefined, { alreadyNormalized: true });
+      return `[${cleanName}](${formatBareLocalPathHref(norm)})${trailing}`;
+    },
+  );
+}
+
+/**
+ * Converts bare local paths (`~/...`, `/Users/...`, `/home/...`, `/run/media/...`, `/tmp/...`, `file:///...`)
+ * outside fenced code blocks (backtick or tilde, closed or unclosed) and indented code blocks
+ * into clean Markdown `[filename](file:///...)` links so raw system paths never clutter chat text.
  */
 export function rewriteBareLocalPathsForDisplay(rawText: string): string {
-  if (!rawText) return rawText;
-  if (
-    !rawText.includes("/Users/") &&
-    !rawText.includes("~/") &&
-    !rawText.includes("/tmp/") &&
-    !rawText.includes("/private/tmp/") &&
-    !rawText.includes("file://") &&
-    !rawText.includes("/api/uploads/")
-  ) {
+  if (!rawText || !mightContainBareLocalPath(rawText)) {
     return rawText;
   }
 
-  // Split by fenced code blocks (``` ... ```) so multi-line code blocks stay untouched
-  const fenceParts = rawText.split(/(```[\s\S]*?```)/g);
-  return fenceParts
-    .map((segment, idx) => {
-      if (idx % 2 === 1) return segment; // inside ``` fenced block
+  const lines = rawText.split("\n");
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+  let inIndentedCode = false;
+  let prevBlank = true;
 
-      // Protect existing markdown links/images `[...](...)`, inline code `` `...` ``, and external URLs
-      return segment.replace(
-        /(!?\[[^\]]*\]\([^)\n]+\)|`[^`\n]+`|https?:\/\/[^\s<>()]+)|((?:file:\/\/\/|\/api\/uploads\/|~\/|\/Users\/|\/private\/tmp\/|\/tmp\/)[^\s`"'()<>，。；：、！？\]】]+)/g,
-        (full, protectedToken: string | undefined, barePath: string | undefined) => {
-          if (protectedToken) return protectedToken;
-          if (!barePath) return full;
+  const out = lines.map((line) => {
+    if (inFence) {
+      const closeMatch = /^ {0,3}(`{3,}|~{3,})[ \t]*\r?$/.exec(line);
+      if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+        inFence = false;
+      }
+      prevBlank = false;
+      return line;
+    }
 
-          // Trim trailing punctuation or markdown emphasis delimiters stuck to the path
-          const trimmedMatch = /^(.+?)([.,;:!?)'"\]}>*~]+)?$/.exec(barePath);
-          const candidate = trimmedMatch ? trimmedMatch[1] : barePath;
-          const trailing = trimmedMatch?.[2] || "";
+    const isBlank = /^[ \t]*\r?$/.test(line);
+    if (isBlank) {
+      prevBlank = true;
+      return line;
+    }
 
-          const norm = normalizeArtifactPath(candidate);
-          if (!isLikelyLocalFilePath(norm)) {
-            return full;
-          }
-          const cleanName = getCleanFileName(norm);
-          const encodedHref = norm.startsWith("/api/uploads/")
-            ? norm
-            : `file://${encodeURI(norm)}`;
-          return `[${cleanName}](${encodedHref})${trailing}`;
-        },
-      );
-    })
-    .join("");
+    const isIndented = /^(?: {4}|\t)/.test(line);
+    if ((inIndentedCode || prevBlank) && isIndented) {
+      inIndentedCode = true;
+      prevBlank = false;
+      return line;
+    }
+    inIndentedCode = false;
+
+    const openMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (openMatch) {
+      const marker = openMatch[1];
+      const info = openMatch[2];
+      // Backtick info strings cannot contain backticks (CommonMark §4.5)
+      if (marker[0] !== "`" || !info.includes("`")) {
+        inFence = true;
+        fenceChar = marker[0];
+        fenceLen = marker.length;
+        prevBlank = false;
+        return line;
+      }
+    }
+
+    prevBlank = false;
+    // Skip reference link definitions (`[id]: url`)
+    if (/^ {0,3}\[[^\]]+\]:[ \t]/.test(line)) {
+      return line;
+    }
+    return rewriteBareLocalPathsInProseLine(line);
+  });
+
+  return out.join("\n");
 }

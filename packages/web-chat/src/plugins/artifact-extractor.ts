@@ -66,49 +66,114 @@ function getBaseName(p: string): string {
   return clean.split(/[\\/]/).pop() || clean;
 }
 
-export function isLikelyLocalFilePath(raw: string): boolean {
+export const LOCAL_PATH_PREFIXES = [
+  "~/",
+  "/Users/",
+  "/home/",
+  "/run/media/",
+  "/mnt/",
+  "/media/",
+  "/opt/",
+  "/srv/",
+  "/root/",
+  "/data/",
+  "/tmp/",
+  "/private/tmp/",
+  "/var/",
+] as const;
+
+const WINDOWS_DRIVE_PREFIX_RE = /^[a-zA-Z]:(?:\\|\/(?!\/))/;
+
+function escapeRegexLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export const LOCAL_PATH_PREFIX_REGEX_SOURCE = [
+  ...[...LOCAL_PATH_PREFIXES].sort((a, b) => b.length - a.length).map(escapeRegexLiteral),
+  "[A-Za-z]:(?:\\\\|\\/(?!\\/))",
+].join("|");
+
+function stripLineAnchor(p: string): string {
+  return p.replace(/#L\d+(-L\d+)?$/i, "").replace(/:\d+(:\d+)?$/, "");
+}
+
+function safeDecodePath(raw: string): string {
+  if (!raw.includes("%")) return raw;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+export function hasValidBarePathBoundary(
+  source: string,
+  index: number,
+  candidate: string,
+): boolean {
+  if (index <= 0) return true;
+  const prev = source[index - 1];
+  if (/^[A-Za-z]:/.test(candidate)) {
+    return !/[A-Za-z0-9_.:/\-]/.test(prev);
+  }
+  if (candidate.startsWith("file:///")) {
+    return !/[A-Za-z0-9_.\-/]/.test(prev);
+  }
+  return !/[A-Za-z0-9_.\-/~]/.test(prev);
+}
+
+function matchesLocalPathPrefix(s: string): boolean {
+  if (!s || /[\r\n]/.test(s)) return false;
+  if (/^https?:\/\//i.test(s) || /^mailto:/i.test(s) || s.startsWith("//")) return false;
+  if (LOCAL_PATH_PREFIXES.some((prefix) => s.startsWith(prefix))) {
+    return true;
+  }
+  return WINDOWS_DRIVE_PREFIX_RE.test(s);
+}
+
+export function hasLocalPathPrefix(raw: string): boolean {
   const s = raw.trim();
   if (!s || /[\r\n]/.test(s)) return false;
-  if (/^https?:\/\//i.test(s) || /^mailto:/i.test(s)) return false;
-  if (s.startsWith("file://")) return s.length <= 2048;
-  let decoded = s;
-  if (s.includes("%")) {
-    try {
-      decoded = decodeURIComponent(s);
-    } catch {
-      decoded = s;
-    }
-  }
-  if (decoded.length > 1024) return false;
-  if (decoded.startsWith("/api/uploads/")) return true;
-  if (
-    decoded.startsWith("~/") ||
-    decoded.startsWith("/Users/") ||
-    decoded.startsWith("/tmp/") ||
-    decoded.startsWith("/private/tmp/") ||
-    decoded.startsWith("/var/") ||
-    /^[a-zA-Z]:(?:\\|\/(?!\/))/.test(decoded)
-  ) {
-    const ext = getExt(decoded);
+  if (/^https?:\/\//i.test(s) || /^mailto:/i.test(s) || s.startsWith("//")) return false;
+  return matchesLocalPathPrefix(safeDecodePath(s));
+}
+
+export function isNormalizedLocalFilePath(norm: string): boolean {
+  const s = norm.trim();
+  if (!s || /[\r\n]/.test(s) || s.length > 1024) return false;
+  if (s.startsWith("/api/uploads/")) return true;
+  const stripped = stripLineAnchor(s);
+  if (matchesLocalPathPrefix(stripped)) {
+    const ext = getExt(stripped);
     return Boolean(ext && KNOWN_FILE_EXTS.has(ext));
   }
   return false;
 }
 
+export function isLikelyLocalFilePath(raw: string): boolean {
+  const s = raw.trim();
+  if (!s || /[\r\n]/.test(s)) return false;
+  if (/^https?:\/\//i.test(s) || /^mailto:/i.test(s) || s.startsWith("//")) return false;
+  if (s.startsWith("file://")) return s.length <= 2048;
+  return isNormalizedLocalFilePath(safeDecodePath(s));
+}
+
 export function normalizeArtifactPath(raw: string): string {
   let s = raw.trim().replace(/^["'`(<【「]+/, "").replace(/["'`)>】」。，,.;:]+$/, "");
+  if (!s) return "";
   if (s.startsWith("file://")) {
-    try {
-      s = decodeURIComponent(s.replace(/^file:\/\//, ""));
-    } catch {
-      s = s.replace(/^file:\/\//, "");
-    }
+    s = safeDecodePath(s.replace(/^file:\/\//, ""));
     if (/^\/[a-zA-Z]:[\\/]/.test(s)) {
       s = s.slice(1);
     }
+  } else if (!/^https?:\/\//i.test(s) && !/^mailto:/i.test(s) && !s.startsWith("//")) {
+    const decoded = safeDecodePath(s);
+    if (matchesLocalPathPrefix(decoded)) {
+      s = decoded;
+    }
   }
   // Strip optional :line or #L12 suffix
-  s = s.replace(/#L\d+(-L\d+)?$/i, "").replace(/:\d+(:\d+)?$/, "");
+  s = stripLineAnchor(s);
   return s.trim();
 }
 
@@ -150,8 +215,11 @@ export function extractArtifactsFromMessage(
   const found: ExtractedArtifact[] = [];
   const seen = new Set<string>();
 
-  const push = (rawPath: string, source: ExtractedArtifact["source"], labelOverride?: string) => {
-    const norm = normalizeArtifactPath(rawPath);
+  const pushNormalized = (
+    norm: string,
+    source: ExtractedArtifact["source"],
+    labelOverride?: string,
+  ) => {
     if (!norm) return;
     if (source !== "attachment" && isInternalNoisyArtifactPath(norm, source)) return;
     const key = norm.toLowerCase();
@@ -163,6 +231,10 @@ export function extractArtifactsFromMessage(
       ext: getExt(norm),
       source,
     });
+  };
+
+  const push = (rawPath: string, source: ExtractedArtifact["source"], labelOverride?: string) => {
+    pushNormalized(normalizeArtifactPath(rawPath), source, labelOverride);
   };
 
   // 1. Message attachments
@@ -199,27 +271,38 @@ export function extractArtifactsFromMessage(
       continue;
     }
     const norm = normalizeArtifactPath(rawTarget);
-    if (norm && (isLikelyLocalFilePath(norm) || classifyPreviewableMediaKind(norm) !== null)) {
-      push(norm, "markdown-link", m[1].trim() || getBaseName(norm));
+    if (norm && (isNormalizedLocalFilePath(norm) || classifyPreviewableMediaKind(norm) !== null)) {
+      pushNormalized(norm, "markdown-link", m[1].trim() || getBaseName(norm));
     }
   }
 
-  const fileLinkRe = /\[([^\]]+)\]\((file:\/\/[^)\s]+)\)/g;
-  while ((m = fileLinkRe.exec(text)) !== null) {
-    const norm = normalizeArtifactPath(m[2]);
-    if (norm) push(norm, "markdown-link", m[1] || getBaseName(norm));
+  const mdLinkRe = /\[([^\]]+)\]\(([^)\s]+)\)/g;
+  while ((m = mdLinkRe.exec(text)) !== null) {
+    if (m.index > 0 && text[m.index - 1] === "!") continue;
+    const rawTarget = m[2].trim();
+    if (!rawTarget.startsWith("file://") && !isLikelyLocalFilePath(rawTarget)) {
+      continue;
+    }
+    const norm = normalizeArtifactPath(rawTarget);
+    if (norm) pushNormalized(norm, "markdown-link", m[1] || getBaseName(norm));
   }
 
-  // 3. Inline backtick paths or plain absolute paths (/Users/..., C:\..., ~/...)
-  const pathRe = /(?:`([^`\n]+)`|((?:~\/|\/Users\/|\/tmp\/|\/private\/tmp\/|\/var\/|[A-Za-z]:(?:\\|\/(?!\/)))[^\s`"'()<>，。；：、！？\]】]+))/g;
+  // 3. Inline backtick paths or plain absolute paths (/Users/..., /home/..., C:\..., ~/...)
+  const pathRe = new RegExp(
+    "`([^`\\n]+)`|(?:https?:\\/\\/[^\\s`\"'()<>，。；：、！？\\]】]+)|((?:file:\\/\\/\\/|" +
+      LOCAL_PATH_PREFIX_REGEX_SOURCE +
+      ")[^\\s`\"'()<>，。；：、！？\\]】]+)",
+    "g",
+  );
   while ((m = pathRe.exec(text)) !== null) {
     const candidate = (m[1] || m[2] || "").trim();
-    if (!m[1] && /^[A-Za-z]:/.test(candidate) && m.index > 0 && /[A-Za-z0-9_:]/.test(text[m.index - 1])) {
+    if (!candidate) continue;
+    if (!m[1] && !hasValidBarePathBoundary(text, m.index, candidate)) {
       continue;
     }
     const norm = normalizeArtifactPath(candidate);
-    if (isLikelyLocalFilePath(norm)) {
-      push(norm, "text-path");
+    if (norm && isNormalizedLocalFilePath(norm)) {
+      pushNormalized(norm, "text-path");
     }
   }
 
@@ -229,12 +312,19 @@ export function extractArtifactsFromMessage(
     for (const step of msg.meta.steps) {
       if (step.kind !== "tool") continue;
       const hay = `${step.detail || ""} ${step.outputPreview || ""}`;
-      const stepPathRe = /((?:~\/|\/Users\/|\/tmp\/|\/private\/tmp\/|[A-Za-z]:(?:\\|\/(?!\/)))[^\s`"'()<>，。；：、！？\]】]+)/g;
+      const stepPathRe = new RegExp(
+        "(?:https?:\\/\\/[^\\s`\"'()<>，。；：、！？\\]】]+)|((?:file:\\/\\/\\/|" +
+          LOCAL_PATH_PREFIX_REGEX_SOURCE +
+          ")[^\\s`\"'()<>，。；：、！？\\]】]+)",
+        "g",
+      );
       while ((m = stepPathRe.exec(hay)) !== null) {
-        if (/^[A-Za-z]:/.test(m[1]) && m.index > 0 && /[A-Za-z0-9_:]/.test(hay[m.index - 1])) {
+        const candidate = (m[1] || "").trim();
+        if (!candidate) continue;
+        if (!hasValidBarePathBoundary(hay, m.index, candidate)) {
           continue;
         }
-        const norm = normalizeArtifactPath(m[1]);
+        const norm = normalizeArtifactPath(candidate);
         const lowerNorm = norm.replace(/\\/g, "/").toLowerCase();
         if (
           lowerNorm.startsWith("/tmp/") ||
@@ -244,8 +334,8 @@ export function extractArtifactsFromMessage(
         ) {
           continue;
         }
-        if (isLikelyLocalFilePath(norm)) {
-          push(norm, "tool-step");
+        if (norm && isNormalizedLocalFilePath(norm)) {
+          pushNormalized(norm, "tool-step");
         }
       }
     }
