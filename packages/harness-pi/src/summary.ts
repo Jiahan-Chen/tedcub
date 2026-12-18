@@ -61,6 +61,7 @@ export interface SummaryLlmContext {
   baseUrl: string;
   apiKey: string;
   model: string;
+  maxOutputTokens?: number;
 }
 
 interface SourceBundle {
@@ -147,7 +148,7 @@ export interface PiModelConfig {
  * Build a pi-ai Model descriptor, disabling `store` on non-official OpenAI endpoints
  * so local/third-party OpenAI-compatible gateways do not reject unknown `store` fields.
  */
-export function buildPiModel(config: PiModelConfig, maxTokens = 4096): Model<any> {
+export function buildPiModel(config: PiModelConfig, maxTokens = 16384): Model<any> {
   if (config.apiProtocol === "anthropic-messages") {
     return {
       id: config.model || "scaledown/toolcall:free",
@@ -542,7 +543,11 @@ async function runLlmSynthesis(
     Boolean(llmConfig.apiKey);
   if (!useLive) return null;
 
-  const model = buildPiModel(llmConfig, 2048);
+  const limit = llmConfig.maxOutputTokens;
+  const summaryMaxTokens = limit !== undefined && Number.isSafeInteger(limit) && limit > 0
+    ? Math.min(limit, 8192)
+    : 8192;
+  const model = buildPiModel(llmConfig, summaryMaxTokens);
   const agent = new Agent({
     sessionId: `summary:${Date.now()}`,
     initialState: {

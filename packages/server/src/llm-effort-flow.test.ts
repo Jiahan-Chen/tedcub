@@ -7,10 +7,16 @@ import { ChatSopEngine, CodexAppServerDaemon, disposeAllCodexAppServerDaemons } 
 import { SopKernel } from "@chat-sop/sop-kernel";
 import { buildContextTelemetry } from "./context-telemetry.js";
 
+function requestOutputBudget(request: { max_tokens?: number; max_completion_tokens?: number }) {
+  const { max_tokens, max_completion_tokens } = request;
+  assert.notEqual(max_tokens === undefined, max_completion_tokens === undefined);
+  return max_completion_tokens ?? max_tokens;
+}
+
 test("Pi sends exact gateway efforts and persists the last tool-loop step usage", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "tedcub-effort-test-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const requests: Array<{ model: string; reasoning_effort: string }> = [];
+  const requests: Array<Parameters<typeof requestOutputBudget>[0] & { model: string; reasoning_effort: string }> = [];
   t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
     assert.match(String(url), /\/v1\/chat\/completions$/);
     const body = JSON.parse(String(init.body));
@@ -50,6 +56,7 @@ test("Pi sends exact gateway efforts and persists the last tool-loop step usage"
   const done = await engine.sendMessage(room.id, "Hello");
   assert.equal(done.assistantMessage.content.trim(), "ok");
   assert.deepEqual(requests.map((req) => req.reasoning_effort), ["none", "none"]);
+  assert.deepEqual(requests.map(requestOutputBudget), [16384, 16384]);
   const seg = kernel.getActiveSegmentMeta(room.id);
   const telemetry = buildContextTelemetry(seg, 1000, 60000);
   assert.equal(telemetry.promptTokens, 60);
@@ -62,10 +69,89 @@ test("Pi sends exact gateway efforts and persists the last tool-loop step usage"
   });
   assert.equal(requests.at(-1)?.model, "xiaomi/mimo-v2.6-flash");
   assert.equal(requests.at(-1)?.reasoning_effort, "max");
+
+  for (const [limit, chatBudget, summaryBudget] of [
+    [undefined, 16384, 8192],
+    [2.5, 16384, 8192],
+    [4096, 4096, 4096],
+    [8192, 8192, 8192],
+    [131072, 32000, 8192],
+  ] as const) {
+    const model = "xiaomi/mimo-v2.6-pro";
+    kernel.updateRoom(room.id, { preferredLlm: { mode: "openai-compatible", model, effort: "max" } });
+    engine.setModelCapabilityResolver((config) => config.model === model ? { maxOutputTokens: limit } : undefined);
+    assert.equal((await engine.resolveTurnLlmConfig(room.id)).maxOutputTokens, limit);
+    const chat = await engine.sendMessage(room.id, "Check the output budget");
+    assert.equal(chat.assistantMessage.content.trim(), "ok");
+    const chatRequest = requests.at(-1)!;
+    assert.equal(chatRequest.model, model);
+    assert.equal(chatRequest.reasoning_effort, "max");
+    assert.equal(requestOutputBudget(chatRequest), chatBudget);
+
+    const summary = await engine.generateSummaryBaton(room.id, { mode: "auto", forceRefresh: true });
+    assert.equal(summary.generatedBy, "llm");
+    assert.equal(requestOutputBudget(requests.at(-1)!), summaryBudget);
+  }
+
+  engine.setModelCapabilityResolver(() => ({ maxOutputTokens: 4096 }));
+  const rollover = kernel.forceRollover(room.id);
+  const baton = await engine.attachRolloverBatonIfEnabled(room.id, rollover, undefined, { awaitLlm: true });
+  assert.equal(baton.carryoverBatonSource, "llm");
+  assert.equal(requestOutputBudget(requests.at(-1)!), 4096);
 });
 
 const codexSelection = { mode: "codex-cli", model: "gpt-5.3-codex", effort: "high" } as const;
 const kernelOptions = { rolloverSoftTokenLimit: 60000, rolloverWindowTurns: 6 };
+
+test("Pi uses the fallback provider's own output limit after a rejected primary request", async (t) => {
+  const dataDir = mkdtempSync(join(tmpdir(), "tedcub-fallback-budget-"));
+  const kernel = new SopKernel({ dataDir, ...kernelOptions });
+  t.after(() => {
+    kernel.dispose();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  const primary = "http://127.0.0.1:1/v1";
+  const fallback = "http://127.0.0.1:2/v1";
+  const requests: Array<{ url: string; model: string; budget: number | undefined }> = [];
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    requests.push({ url: String(url), model: body.model, budget: requestOutputBudget(body) });
+    if (String(url) === `${primary}/chat/completions`) {
+      return Response.json({ error: { message: "Unauthorized" } }, { status: 401 });
+    }
+    assert.equal(String(url), `${fallback}/chat/completions`);
+    const chunk = {
+      id: "fixture", object: "chat.completion.chunk", created: 1, model: body.model,
+      choices: [{ index: 0, finish_reason: "stop", delta: { role: "assistant", content: "Fallback complete." } }],
+    };
+    return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+      headers: { "Content-Type": "text/event-stream" },
+    });
+  });
+
+  const engine = new ChatSopEngine(kernel, { mode: "ninerouter", model: "primary" });
+  // A ready gateway fixture avoids starting or probing any local service.
+  engine["nineRouterState"] = { running: true, managedByTedcub: false, baseUrl: primary, apiKey: "fixture", models: [] };
+  assert.equal((await engine.updateProviderModule("openai-compatible", {
+    enabled: true, baseUrl: fallback, apiKey: "fixture", defaultModel: "small-model",
+  })).applied, true);
+  assert.equal((await engine.setFallbackModule("openai-compatible")).applied, true);
+  engine.setModelCapabilityResolver(({ mode, model, baseUrl }) =>
+    mode === "openai-compatible" && model === "small-model" && baseUrl === fallback
+      ? { maxOutputTokens: 4096 }
+      : undefined,
+  );
+
+  const persona = kernel.createPersona({ name: "Fixture", role: "Test", avatar: "T", systemPrompt: "A test persona." });
+  const room = kernel.openDirectChatForPersona(persona.id).room;
+  const result = await engine.sendMessage(room.id, "Check automatic fallback");
+  assert.match(result.assistantMessage.content, /Fallback complete\.$/);
+  assert.deepEqual(requests, [
+    { url: `${primary}/chat/completions`, model: "primary", budget: 16384 },
+    { url: `${fallback}/chat/completions`, model: "small-model", budget: 4096 },
+  ]);
+});
 
 test("draft room creation stores the selected effort and splits legacy Antigravity variants", async (t) => {
   const dataDir = mkdtempSync(join(tmpdir(), "tedcub-draft-effort-"));

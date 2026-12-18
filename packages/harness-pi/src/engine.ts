@@ -187,6 +187,7 @@ export interface LlmRuntimeConfig {
   model: string;
   effort?: ThinkingEffort;
   contextWindow?: number;
+  maxOutputTokens?: number;
   supportsMaxEffort?: boolean;
   nineRouterRunning?: boolean;
   zenGateRunning?: boolean;
@@ -385,7 +386,11 @@ function toPiHistory(
 }
 
 function buildPiModel(config: LlmRuntimeConfig): Model<any> {
-  const base = buildBasePiModel(config);
+  const limit = config.maxOutputTokens;
+  const resolvedMaxTokens = limit !== undefined && Number.isSafeInteger(limit) && limit > 0
+    ? limit
+    : 16384;
+  const base = buildBasePiModel(config, resolvedMaxTokens);
   return {
     ...base,
     ...(config.contextWindow !== undefined ? { contextWindow: config.contextWindow } : {}),
@@ -503,7 +508,9 @@ export class ChatSopEngine {
   private onLastWorkingChanged?: (route: { mode: EngineMode; model: string; updatedAt: string }) => void;
   private onActiveLlmChanged?: () => void;
   private onCompletedTurn?: (config: LlmRuntimeConfig) => void;
-  private resolveModelCapabilities?: (config: LlmRuntimeConfig) => Pick<LlmRuntimeConfig, "contextWindow" | "supportsMaxEffort"> | undefined;
+  private resolveModelCapabilities?: (config: LlmRuntimeConfig) => Pick<
+    LlmRuntimeConfig, "contextWindow" | "supportsMaxEffort" | "maxOutputTokens"
+  > | undefined;
   private nineRouterState: {
     running: boolean;
     managedByTedcub: boolean;
@@ -2435,7 +2442,7 @@ export class ChatSopEngine {
       }
       if (cand.mode === "openai-compatible") {
         const cfg = this.buildRuntimeConfigForMode("openai-compatible", cand.model);
-        if (cfg) return { config: cfg, reason: cand.reason };
+        if (cfg) return { config: { ...cfg, ...this.resolveModelCapabilities?.(cfg) }, reason: cand.reason };
       }
     }
     return null;
