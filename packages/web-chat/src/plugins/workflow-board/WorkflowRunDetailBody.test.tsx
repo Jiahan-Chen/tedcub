@@ -6,6 +6,7 @@ import type {
   VirtualRoom,
   WorkflowGateChoice,
   WorkflowGateState,
+  WorkflowLongTaskRecord,
   WorkflowReviewFinding,
   WorkflowRunState,
   WorkflowStageRuntimeState,
@@ -18,6 +19,10 @@ import {
   canSubmitForcedCleanup,
   extractCleanupConfirmationWarnings,
 } from "./WorkflowRunDetailBody";
+import {
+  getLongTaskIsolationMode,
+  longTaskIsolationBadge,
+} from "./workflow-view-helpers";
 
 // ---------------------------------------------------------------------------
 // Minimal in-memory DOM shim for react-dom/client in node:test (zero deps)
@@ -1427,6 +1432,348 @@ test("WorkflowBoardTab switcher shows host-verification badge and WorkflowOvervi
         "clicking host verification quick action must focus evidence textarea",
       );
       assert.equal(findButtonsByText(container, "按全部问题再修一轮").length, 0);
+    } finally {
+      if (root) {
+        await act(async () => {
+          root!.unmount();
+        });
+      }
+      globalThis.fetch = origFetch;
+    }
+  });
+});
+
+type LongTaskRecordWithIsolation = WorkflowLongTaskRecord & {
+  isolationMode?: "bwrap" | "host-native";
+};
+
+function makeLongTask(
+  overrides: Partial<LongTaskRecordWithIsolation> & Pick<WorkflowLongTaskRecord, "taskId">,
+): LongTaskRecordWithIsolation {
+  return {
+    runId: "wf_lt_1",
+    stage: "backend",
+    command: "python3 bench.py",
+    cwd: "/tmp/wt/wf_lt_1/backend",
+    launchMode: "systemd-user",
+    unitName: "tedcub-wf-lt-1.service",
+    logPath: "/tmp/wf_lt_1/longtasks/lt.log",
+    metaPath: "/tmp/wf_lt_1/longtasks/lt.meta.json",
+    status: "running",
+    exitCode: null,
+    ownedByRun: true,
+    startedAt: "2026-12-18T11:55:00.000Z",
+    completedAt: null,
+    ...overrides,
+  };
+}
+
+function findElementByTestId(root: MiniNode, testId: string): MiniElement | null {
+  let found: MiniElement | null = null;
+  const walk = (node: MiniNode) => {
+    if (found) return;
+    if (node instanceof MiniElement && node.getAttribute("data-testid") === testId) {
+      found = node;
+      return;
+    }
+    for (const child of node.childNodes) walk(child);
+  };
+  walk(root);
+  return found;
+}
+
+test("longTaskIsolationBadge resolves host-native, explicit bwrap, and legacy omitted records", () => {
+  const hostNativeTask = makeLongTask({
+    taskId: "lt-host",
+    launchMode: "detached",
+    isolationMode: "host-native",
+  });
+  const bwrapTask = makeLongTask({
+    taskId: "lt-bwrap",
+    launchMode: "systemd-user",
+    isolationMode: "bwrap",
+  });
+  const legacyTask = makeLongTask({
+    taskId: "lt-legacy",
+    launchMode: "systemd-user",
+  });
+
+  assert.equal(getLongTaskIsolationMode(hostNativeTask), "host-native");
+  assert.deepEqual(longTaskIsolationBadge(hostNativeTask), {
+    mode: "host-native",
+    label: "宿主机直跑",
+    className: "bg-amber-100 text-amber-800",
+    title: "隔离模式：宿主机直跑 (host-native)",
+  });
+
+  assert.equal(getLongTaskIsolationMode(bwrapTask), "bwrap");
+  assert.deepEqual(longTaskIsolationBadge(bwrapTask), {
+    mode: "bwrap",
+    label: "bwrap 沙盒",
+    className: "bg-slate-100 text-slate-600",
+    title: "隔离模式：bwrap 沙盒 (bwrap)",
+  });
+
+  assert.equal(getLongTaskIsolationMode(legacyTask), "bwrap");
+  assert.deepEqual(longTaskIsolationBadge(legacyTask), {
+    mode: "bwrap",
+    label: "bwrap 沙盒",
+    className: "bg-slate-100 text-slate-600",
+    title: "隔离模式：bwrap 沙盒 (bwrap)",
+  });
+});
+
+test("WorkflowRunDetailBody renders isolation badges for host-native, bwrap, and legacy long tasks without guessing from hostAccess", async () => {
+  await withMiniDom(async (_doc, container) => {
+    const baseRun = makeCleanableRun("wf_lt_1", "真机压测长任务展示", "2026-12-18T12:00:00.000Z");
+    const runWithTasks: WorkflowRunState = {
+      ...baseRun,
+      status: "running",
+      currentStage: "dev",
+      options: {
+        ...baseRun.options,
+        hostAccess: true,
+      },
+      longTasks: [
+        makeLongTask({
+          taskId: "lt-host-gpu",
+          stage: "backend",
+          launchMode: "systemd-user",
+          unitName: "tedcub-wf-host-gpu.service",
+          status: "running",
+          isolationMode: "host-native",
+        }),
+        makeLongTask({
+          taskId: "lt-bwrap-unit",
+          stage: "frontend",
+          launchMode: "detached",
+          unitName: undefined,
+          pid: 4242,
+          status: "done",
+          exitCode: 0,
+          isolationMode: "bwrap",
+        }),
+        makeLongTask({
+          taskId: "lt-legacy-no-mode",
+          stage: "backend",
+          launchMode: "systemd-user",
+          unitName: "tedcub-wf-legacy.service",
+          status: "failed",
+          exitCode: 1,
+          processLostCount: 2,
+        }),
+      ],
+    };
+
+    let root: Root | null = null;
+    try {
+      root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root!.render(
+          <WorkflowRunDetailBody
+            run={runWithTasks}
+            liveStageByKey={{}}
+            showOverviewHeader
+            onOpenStageSubRoom={() => {}}
+            onRefreshRuns={async () => {}}
+          />,
+        );
+      });
+
+      assert.ok(container.textContent.includes("受管长任务 (3)"));
+
+      const hostBadge = findElementByTestId(container, "longtask-isolation-lt-host-gpu");
+      assert.ok(hostBadge, "expected isolation badge for host-native task");
+      assert.equal(hostBadge.textContent, "宿主机直跑");
+      assert.ok(hostBadge.className.includes("bg-amber-100"));
+      assert.ok(hostBadge.className.includes("text-amber-800"));
+
+      const bwrapBadge = findElementByTestId(container, "longtask-isolation-lt-bwrap-unit");
+      assert.ok(bwrapBadge, "expected isolation badge for bwrap task");
+      assert.equal(bwrapBadge.textContent, "bwrap 沙盒");
+      assert.ok(bwrapBadge.className.includes("bg-slate-100"));
+      assert.ok(bwrapBadge.className.includes("text-slate-600"));
+
+      // Even with run.options.hostAccess === true and systemd-user launchMode, omitted isolationMode must display bwrap 沙盒
+      const legacyBadge = findElementByTestId(container, "longtask-isolation-lt-legacy-no-mode");
+      assert.ok(legacyBadge, "expected fallback isolation badge for legacy task");
+      assert.equal(legacyBadge.textContent, "bwrap 沙盒");
+      assert.ok(legacyBadge.className.includes("bg-slate-100"));
+      assert.ok(legacyBadge.className.includes("text-slate-600"));
+
+      // Existing status, exitCode, unitName, pid, and processLostCount details remain intact
+      assert.ok(container.textContent.includes("systemd: tedcub-wf-host-gpu.service"));
+      assert.ok(container.textContent.includes("detached pid=4242"));
+      assert.ok(container.textContent.includes("done (exit=0)"));
+      assert.ok(container.textContent.includes("failed (exit=1)"));
+      assert.ok(container.textContent.includes("失联探针 2"));
+
+      // Empty longTasks hides the managed long tasks card
+      await act(async () => {
+        root!.render(
+          <WorkflowRunDetailBody
+            run={{ ...runWithTasks, longTasks: [] }}
+            liveStageByKey={{}}
+            showOverviewHeader
+            onOpenStageSubRoom={() => {}}
+            onRefreshRuns={async () => {}}
+          />,
+        );
+      });
+      assert.equal(container.textContent.includes("受管长任务"), false);
+    } finally {
+      if (root) {
+        await act(async () => {
+          root!.unmount();
+        });
+      }
+    }
+  });
+});
+
+test("WorkflowRunDetailBody probes managed long tasks with server tasks schema, guards busy state, handles errors, and ignores stale run responses", async () => {
+  await withMiniDom(async (_doc, container) => {
+    const baseRunA = makeCleanableRun("wf_probe_a", "探活测试 A", "2026-12-18T12:00:00.000Z");
+    const runA: WorkflowRunState = {
+      ...baseRunA,
+      status: "running",
+      currentStage: "dev",
+      longTasks: [
+        makeLongTask({
+          runId: "wf_probe_a",
+          taskId: "lt-probe-a",
+          isolationMode: "host-native",
+        }),
+      ],
+    };
+    const baseRunB = makeCleanableRun("wf_probe_b", "探活测试 B", "2026-12-18T12:01:00.000Z");
+    const runB: WorkflowRunState = {
+      ...baseRunB,
+      status: "running",
+      currentStage: "dev",
+      longTasks: [
+        makeLongTask({
+          runId: "wf_probe_b",
+          taskId: "lt-probe-b",
+          isolationMode: "bwrap",
+        }),
+      ],
+    };
+
+    const origFetch = globalThis.fetch;
+    const fetchedUrls: string[] = [];
+    let resolveProbe!: (res: Response) => void;
+    let mode: "ok" | "error" | "deferred" = "ok";
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      fetchedUrls.push(url);
+      if (mode === "error") {
+        return new Response(JSON.stringify({ ok: false, error: "探活服务暂时不可用" }), {
+          status: 503,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (mode === "deferred") {
+        return new Promise<Response>((resolve) => {
+          resolveProbe = resolve;
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          statusCode: 200,
+          tasks: runA.longTasks,
+          run: runA,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as typeof fetch;
+
+    let refreshCount = 0;
+    const notices: string[] = [];
+    let root: Root | null = null;
+    try {
+      // 1. Direct API contract check: response uses `tasks` and required `statusCode: number` without requiring `message`
+      const directResult = await api.probeWorkflowLongTasks("wf_probe_a");
+      const statusCode: number = directResult.statusCode;
+      assert.equal(directResult.ok, true);
+      assert.equal(statusCode, 200);
+      assert.equal(directResult.tasks.length, 1);
+      assert.equal(directResult.tasks[0]?.taskId, "lt-probe-a");
+
+      root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root!.render(
+          <WorkflowRunDetailBody
+            run={runA}
+            liveStageByKey={{}}
+            showOverviewHeader
+            onOpenStageSubRoom={() => {}}
+            onRefreshRuns={async () => {
+              refreshCount += 1;
+            }}
+            onNotice={(msg) => notices.push(msg)}
+          />,
+        );
+      });
+
+      // 2. Click probe button -> refreshes run
+      const probeBtn = findButtonsByText(container, "立即探活")[0];
+      assert.ok(probeBtn, "expected probe button");
+      await act(async () => {
+        probeBtn.click();
+      });
+      assert.equal(refreshCount, 1);
+      assert.equal(fetchedUrls[fetchedUrls.length - 1], "/api/workflows/runs/wf_probe_a/longtasks");
+      assert.equal(probeBtn.disabled, false);
+
+      // 3. Error path -> invokes onNotice and re-enables button
+      mode = "error";
+      await act(async () => {
+        probeBtn.click();
+      });
+      assert.equal(notices.length, 1);
+      assert.ok(notices[0].includes("探活服务暂时不可用"));
+      assert.equal(probeBtn.disabled, false);
+
+      // 4. In-flight busy state + stale response guard after switching run
+      mode = "deferred";
+      await act(async () => {
+        probeBtn.click();
+      });
+      assert.equal(probeBtn.disabled, true);
+      assert.equal(probeBtn.getAttribute("aria-busy"), "true");
+
+      await act(async () => {
+        root!.render(
+          <WorkflowRunDetailBody
+            run={runB}
+            liveStageByKey={{}}
+            showOverviewHeader
+            onOpenStageSubRoom={() => {}}
+            onRefreshRuns={async () => {
+              refreshCount += 1;
+            }}
+            onNotice={(msg) => notices.push(msg)}
+          />,
+        );
+      });
+
+      await act(async () => {
+        resolveProbe(
+          new Response(
+            JSON.stringify({ ok: false, error: "STALE-PROBE-A" }),
+            { status: 500, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+        await Promise.resolve();
+      });
+
+      assert.equal(refreshCount, 1);
+      assert.equal(notices.some((n) => n.includes("STALE-PROBE-A")), false);
+      const probeBtnB = findButtonsByText(container, "立即探活")[0];
+      assert.equal(probeBtnB.disabled, false);
     } finally {
       if (root) {
         await act(async () => {

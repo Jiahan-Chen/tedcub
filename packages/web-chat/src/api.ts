@@ -26,6 +26,7 @@ import {
   type WorkflowGateDecision,
   type WorkflowGateKind,
   type WorkflowGateState,
+  type WorkflowLongTaskRecord,
   type WorkflowModelCandidate,
   type WorkflowOperationalCounters,
   type WorkflowProfileConfig,
@@ -159,6 +160,7 @@ export type {
   WorkflowGateDecision,
   WorkflowGateKind,
   WorkflowGateState,
+  WorkflowLongTaskRecord,
   WorkflowModelCandidate,
   WorkflowOperationalCounters,
   WorkflowProfileConfig,
@@ -3009,9 +3011,12 @@ export const api = {
     }),
 
   probeWorkflowLongTasks: (runId: string) =>
-    jsonFetch<{ ok: boolean; statusCode?: number; message: string; longTasks?: unknown[]; run?: WorkflowRunState }>(
-      `/api/workflows/runs/${encodeURIComponent(runId)}/longtasks`,
-    ),
+    jsonFetch<{
+      ok: boolean;
+      statusCode: number;
+      tasks: WorkflowLongTaskRecord[];
+      run?: WorkflowRunState;
+    }>(`/api/workflows/runs/${encodeURIComponent(runId)}/longtasks`),
 
   subscribeWorkflowEvents: (
     handlers: {

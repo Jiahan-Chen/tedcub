@@ -33,6 +33,7 @@ import {
   isEnvironmentBlockerFinding,
   isHostVerificationGate,
   isRunWaitingHostVerification,
+  longTaskIsolationBadge,
   runStatusBadge,
   stageStatusVisual,
   type WorkflowGateChoiceCompat,
@@ -1429,6 +1430,7 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
             <button
               type="button"
               disabled={busyAction !== null}
+              aria-busy={busyAction === "probe_longtasks"}
               onClick={async () => {
                 const requestRunId = run.runId;
                 setBusyAction("probe_longtasks");
@@ -1447,43 +1449,60 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
               }}
               className="inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-[10px] text-slate-600 hover:bg-slate-100 disabled:opacity-50"
             >
-              <RefreshCw className="h-2.5 w-2.5" />
+              <RefreshCw
+                className={`h-2.5 w-2.5 ${busyAction === "probe_longtasks" ? "animate-spin" : ""}`}
+              />
               立即探活
             </button>
           </div>
           <div className="space-y-1.5">
-            {run.longTasks.map((lt) => (
-              <div
-                key={lt.taskId}
-                className="space-y-1 rounded-lg border border-slate-100 bg-slate-50 p-2 text-[11px]"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono text-[10px] font-semibold text-slate-700">
-                    {lt.taskId} ({lt.stage})
-                  </span>
-                  <span
-                    className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
-                      lt.status === "running"
-                        ? "bg-sky-100 text-sky-700"
-                        : lt.status === "done"
-                          ? "bg-emerald-100 text-emerald-700"
-                          : lt.status === "stopped"
-                            ? "bg-slate-200 text-slate-700"
-                            : "bg-red-100 text-red-700"
-                    }`}
-                  >
-                    {lt.status}
-                    {typeof lt.exitCode === "number" ? ` (exit=${lt.exitCode})` : ""}
-                  </span>
+            {run.longTasks.map((lt) => {
+              const isolationBadge = longTaskIsolationBadge(lt);
+              return (
+                <div
+                  key={lt.taskId}
+                  className="space-y-1 rounded-lg border border-slate-100 bg-slate-50 p-2 text-[11px]"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span
+                      className="min-w-0 truncate font-mono text-[10px] font-semibold text-slate-700"
+                      title={`${lt.taskId} (${lt.stage})`}
+                    >
+                      {lt.taskId} ({lt.stage})
+                    </span>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <span
+                        data-testid={`longtask-isolation-${lt.taskId}`}
+                        title={isolationBadge.title}
+                        className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${isolationBadge.className}`}
+                      >
+                        {isolationBadge.label}
+                      </span>
+                      <span
+                        className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
+                          lt.status === "running"
+                            ? "bg-sky-100 text-sky-700"
+                            : lt.status === "done"
+                              ? "bg-emerald-100 text-emerald-700"
+                              : lt.status === "stopped"
+                                ? "bg-slate-200 text-slate-700"
+                                : "bg-red-100 text-red-700"
+                        }`}
+                      >
+                        {lt.status}
+                        {typeof lt.exitCode === "number" ? ` (exit=${lt.exitCode})` : ""}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="truncate font-mono text-[10px] text-slate-500">
+                    {lt.launchMode === "systemd-user" && lt.unitName
+                      ? `systemd: ${lt.unitName}`
+                      : `detached pid=${lt.pid ?? "?"}`}
+                    {lt.processLostCount ? ` · 失联探针 ${lt.processLostCount}` : ""}
+                  </div>
                 </div>
-                <div className="truncate font-mono text-[10px] text-slate-500">
-                  {lt.launchMode === "systemd-user" && lt.unitName
-                    ? `systemd: ${lt.unitName}`
-                    : `detached pid=${lt.pid ?? "?"}`}
-                  {lt.processLostCount ? ` · 失联探针 ${lt.processLostCount}` : ""}
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}
