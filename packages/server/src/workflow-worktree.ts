@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,6 +7,12 @@ import { promisify } from "node:util";
 import type { WorkflowRunState, WorkflowWorktreeInfo } from "@chat-sop/sop-kernel";
 import { sanitizeProjectSlug } from "./workflow-store.js";
 import { contractChangedFiles, readWorkflowGit, safeWorktreePath, workflowPathAllowed } from "./workflow-contract.js";
+
+import {
+  canonicalProjectPath, cleanupConfirmationRequired, cleanupTargetChanged, forbiddenWorktreePath,
+  gitCommit, gitCount, gitMainRef, gitProbeFailed, gitStatus, gitWorktreeRegistrations,
+  managedWorktreePath, probeWorktreeGit, verifyLinkedWorktree, verifyWorktreeTopLevel, WorktreeRequestError,
+} from "./workflow-worktree-git.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -269,6 +275,39 @@ export interface WorktreeSafetyItem {
   exists: boolean;
   hasUncommittedChanges: boolean;
   unmergedCommits: number;
+  directory: { dev: number; ino: number } | null;
+  identity: string;
+  fingerprint: string;
+}
+
+interface CleanupTargetSnapshot {
+  key: string;
+  identity: string;
+  fingerprint: string;
+}
+
+export class WorktreeCleanupConfirmations {
+  private readonly pending = new Map<string, CleanupTargetSnapshot & { expiresAt: number }>();
+
+  authorize(target: CleanupTargetSnapshot, force: boolean, hasRisk: boolean, confirmationId?: string):
+    { authorized: true } | { authorized: false; confirmationId: string } {
+    const now = Date.now();
+    for (const [id, record] of this.pending) {
+      if (record.expiresAt <= now) this.pending.delete(id);
+    }
+    if (!force && !hasRisk) return { authorized: true };
+    if (force && confirmationId) {
+      const previous = this.pending.get(confirmationId);
+      this.pending.delete(confirmationId);
+      if (previous?.key === target.key) {
+        if (previous.identity !== target.identity) throw cleanupTargetChanged();
+        if (previous.fingerprint === target.fingerprint) return { authorized: true };
+      }
+    }
+    const id = randomUUID();
+    this.pending.set(id, { ...target, expiresAt: now + 5 * 60_000 });
+    return { authorized: false, confirmationId: id };
+  }
 }
 
 export async function inspectWorktreeSafety(
@@ -276,101 +315,107 @@ export async function inspectWorktreeSafety(
   role: WorktreeRole,
   wt: WorkflowWorktreeInfo,
 ): Promise<WorktreeSafetyItem> {
-  const exists = Boolean(wt.path && fs.existsSync(wt.path));
-  let hasUncommittedChanges = false;
-  let unmergedCommits = 0;
-
-  if (exists) {
-    const st = await runGit(["-C", wt.path, "status", "--porcelain"]);
-    hasUncommittedChanges = Boolean(st.ok && st.stdout.trim().length > 0);
+  const root = canonicalProjectPath(projectRoot);
+  await verifyWorktreeTopLevel(root);
+  const registered = (await gitWorktreeRegistrations(root))
+    .find((record) => record.path === wt.path && !record.bare && record.path !== root);
+  const stat = fs.lstatSync(wt.path, { throwIfNoEntry: false });
+  if (!stat && !registered) {
+    const identity = JSON.stringify([role, wt.path, wt.branch, null]);
+    return {
+      role, path: wt.path, branch: wt.branch, exists: false, hasUncommittedChanges: false, unmergedCommits: 0,
+      directory: null, identity, fingerprint: identity,
+    };
   }
-  if (wt.branch && wt.baseCommit) {
-    const countRes = await runGit([
-      "-C",
-      projectRoot,
-      "rev-list",
-      "--count",
-      `${wt.baseCommit}..${wt.branch}`,
-    ]);
-    if (countRes.ok && /^\d+$/.test(countRes.stdout)) {
-      unmergedCommits = Number(countRes.stdout);
-    }
-  }
-
-  return {
-    role,
-    path: wt.path,
-    branch: wt.branch,
-    exists,
-    hasUncommittedChanges,
-    unmergedCommits,
-  };
+  if (!stat?.isDirectory() || !registered || fs.realpathSync(wt.path) !== wt.path ||
+      (wt.branch && registered.branch !== wt.branch)) throw cleanupTargetChanged();
+  if (!registered.head || registered.locked) throw gitProbeFailed();
+  const main = await gitMainRef(root);
+  if (!main) throw new WorktreeRequestError(500, "GIT_PROBE_FAILED", "无法确定仓库主干，已停止工作树安全检查。");
+  await verifyLinkedWorktree(root, wt.path);
+  const [status, mainHead] = await Promise.all([
+    gitStatus(wt.path, true),
+    gitCommit(root, main.ref),
+  ]);
+  const unmergedCommits = await gitCount(root, `${mainHead.hash}..${registered.head}`);
+  const directory = { dev: stat.dev, ino: stat.ino };
+  const identity = JSON.stringify([role, wt.path, directory, registered.branch]);
+  const fingerprint = createHash("sha256").update(JSON.stringify([
+    identity, registered.head, main.ref, mainHead.hash, status.sort(),
+  ])).digest("hex");
+  return { role, path: wt.path, branch: wt.branch, exists: true, hasUncommittedChanges: status.length > 0,
+    unmergedCommits, directory, identity, fingerprint };
 }
 
 export async function cleanupWorktreesForRun(
   run: WorkflowRunState,
-  options?: { force?: boolean },
-): Promise<{
-  ok: boolean;
-  requiresConfirmation?: boolean;
-  warnings: string[];
-  removedRoles: WorktreeRole[];
-  safety: WorktreeSafetyItem[];
-}> {
+  options: {
+    worktreeBaseDir?: string;
+    confirmations: WorktreeCleanupConfirmations;
+    force?: boolean;
+    confirmationId?: string;
+  },
+): Promise<{ removedRoles: WorktreeRole[]; failure?: WorktreeRequestError }> {
   const roles: WorktreeRole[] = ["backend", "frontend"];
-  const safety: WorktreeSafetyItem[] = [];
-  const warnings: string[] = [];
-
-  for (const role of roles) {
-    const wt = run.worktrees[role];
-    if (!wt || wt.status !== "active") continue;
-    const item = await inspectWorktreeSafety(run.projectRoot, role, wt);
-    safety.push(item);
-    if (item.hasUncommittedChanges) {
-      warnings.push(`${role} worktree（${item.path}）存在未提交改动`);
-    }
-    if (item.unmergedCommits > 0) {
-      warnings.push(`${role} 分支（${item.branch}）存在 ${item.unmergedCommits} 个相对基准未合并提交`);
-    }
-  }
-
-  if (warnings.length > 0 && !options?.force) {
-    return {
-      ok: false,
-      requiresConfirmation: true,
-      warnings,
-      removedRoles: [],
-      safety,
-    };
-  }
-
+  const root = canonicalProjectPath(run.projectRoot);
+  const base = options.worktreeBaseDir ?? resolveDefaultWorktreeBaseDir();
   const removedRoles: WorktreeRole[] = [];
-  for (const role of roles) {
-    const wt = run.worktrees[role];
-    if (!wt || wt.status !== "active") continue;
-    if (fs.existsSync(wt.path)) {
-      const rmArgs = options?.force
-        ? ["-C", run.projectRoot, "worktree", "remove", "--force", wt.path]
-        : ["-C", run.projectRoot, "worktree", "remove", wt.path];
-      const res = await runGit(rmArgs);
-      if (!res.ok) {
-        return {
-          ok: false,
-          warnings: [...warnings, `移除 ${role} worktree 失败：${res.stderr || res.stdout}`],
-          removedRoles,
-          safety,
-        };
-      }
-    }
-    wt.status = "cleaned";
-    removedRoles.push(role);
-  }
 
-  await runGit(["-C", run.projectRoot, "worktree", "prune"]);
-  return {
-    ok: true,
-    warnings,
-    removedRoles,
-    safety,
+  const check = async (role: WorktreeRole, worktree: WorkflowWorktreeInfo) => {
+    if (!managedWorktreePath(base, run.projectSlug, root, worktree.path, true)) throw forbiddenWorktreePath();
+    return inspectWorktreeSafety(root, role, worktree);
   };
+  const authorize = (safety: WorktreeSafetyItem[], force: boolean, confirmationId?: string) => {
+    const warnings = safety.flatMap((item) => {
+      const warnings: string[] = [];
+      if (item.hasUncommittedChanges) warnings.push(`${item.role} worktree（${item.path}）存在未提交改动`);
+      if (item.unmergedCommits > 0) warnings.push(`${item.role} 分支（${item.branch}）存在 ${item.unmergedCommits} 个尚未合入主干的提交`);
+      return warnings;
+    });
+    const authorization = options.confirmations.authorize({
+      key: JSON.stringify(["run", root, run.runId]),
+      identity: JSON.stringify(safety.map((item) => item.identity)),
+      fingerprint: JSON.stringify(safety.map((item) => item.fingerprint)),
+    }, force, warnings.length > 0, confirmationId);
+    if (!authorization.authorized) throw cleanupConfirmationRequired(authorization.confirmationId, warnings);
+  };
+
+  try {
+    const active = roles.flatMap((role) => {
+      const worktree = run.worktrees[role];
+      return worktree?.status === "active" ? [{ role, worktree }] : [];
+    });
+    if (!active.length) return { removedRoles };
+    const safety = await Promise.all(active.map(({ role, worktree }) => check(role, worktree)));
+    if (options.force && safety.every((item) => !item.exists)) throw cleanupTargetChanged();
+    authorize(safety, options.force === true, options.confirmationId);
+
+    for (const [index, { role, worktree }] of active.entries()) {
+      const previous = safety[index];
+      // A successful first removal is retained if the remaining worktree needs a new confirmation.
+      const current = index === 0 ? previous : await check(role, worktree);
+      if (current.identity !== previous.identity) throw cleanupTargetChanged();
+      if (current.fingerprint !== previous.fingerprint) authorize([current], true);
+
+      const stat = fs.lstatSync(worktree.path, { throwIfNoEntry: false });
+      if (current.directory) {
+        if (!stat || stat.dev !== current.directory.dev || stat.ino !== current.directory.ino ||
+            !managedWorktreePath(base, run.projectSlug, root, worktree.path)) throw cleanupTargetChanged();
+        try {
+          await probeWorktreeGit(root, "worktree", "remove", ...(current.hasUncommittedChanges ? ["--force"] : []), "--", worktree.path);
+        } catch (error) {
+          if (error instanceof WorktreeRequestError && error.status === 504) throw error;
+          throw new WorktreeRequestError(500, "CLEANUP_FAILED", `无法移除 ${role} 工作树，请刷新并核对状态。`);
+        }
+      } else if (stat) {
+        throw cleanupTargetChanged();
+      }
+      worktree.status = "cleaned";
+      removedRoles.push(role);
+    }
+
+    return { removedRoles };
+  } catch (error) {
+    return { removedRoles, failure: error instanceof WorktreeRequestError ? error : gitProbeFailed() };
+  }
 }

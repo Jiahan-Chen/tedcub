@@ -22,6 +22,7 @@ import {
   type WorkflowReviewOutput,
   type WorkflowReviewRecord,
   type WorkflowRunState,
+  type WorkflowRunView,
   type WorkflowSkillMode,
   type WorkflowStageAttempt,
   type WorkflowStageId,
@@ -97,6 +98,7 @@ import {
   MAX_REVIEW_LOOPBACK_URLS,
   parseReviewLoopbackUrl,
   probeWorkflowReviewUrl,
+  WorkflowStartConflictError,
   type LoopbackRequest,
 } from "./workflow-http.js";
 import {
@@ -116,8 +118,15 @@ import {
 } from "./workflow-contract.js";
 import { interventionTestFiles, InterventionEditDenied, prepareInterventionEdits, restoreInterventionEdits, runInterventionTests } from "./workflow-intervention-edits.js";
 import { sanitizeProjectSlug, WorkflowRunStore } from "./workflow-store.js";
+import { WorkflowWorktreeHealth } from "./workflow-worktree-health.js";
+import { canonicalProjectPath, WorktreeRequestError, worktreePathsOverlap } from "./workflow-worktree-git.js";
+import {
+  createWorkflowProposalResolver, deriveWorkflowShortTitle, formatWorkflowDisplayLabel, resolveWorkflowProposal,
+  toWorkflowRunView, truncateWorkflowTitle,
+} from "./workflow-proposal-resolver.js";
 import {
   buildWorktreeDiffDigest,
+  buildWorktreePath,
   cleanupWorktreesForRun,
   createStageWorktree,
   fingerprintWorktreeContents,
@@ -200,6 +209,7 @@ export interface StartWorkflowRunInput {
   task: string;
   constraints?: string;
   proposalId?: string;
+  title?: string;
   profile?: string;
   hostAccess?: boolean;
   extraAllowedDirectories?: string[];
@@ -395,9 +405,13 @@ export class WorkflowRunner {
   private profilesWatcher?: fs.FSWatcher;
   private profilesReloadTimer?: ReturnType<typeof setTimeout>;
   private readonly runs = new Map<string, RunnerRunState>();
+  readonly worktreeHealth: WorkflowWorktreeHealth;
   private readonly execContexts = new Map<string, RunExecutionContext>();
   private readonly pendingAutoResumeTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  private readonly pendingLongTaskLaunches = new Map<string, Map<AbortController, Promise<unknown>>>();
+  private readonly pendingLongTaskLaunches = new Map<string, Map<AbortController, {
+    promise: Promise<unknown>;
+    writableRoots: string[];
+  }>>();
   private readonly interventionPauses = new Set<string>();
   private readonly interventionVerifications = new Set<string>();
   private readonly stoppingRuns = new Map<string, Promise<WorkflowStopResult>>();
@@ -413,6 +427,9 @@ export class WorkflowRunner {
 
   constructor(deps: WorkflowRunnerDeps) {
     this.deps = deps;
+    this.worktreeHealth = new WorkflowWorktreeHealth(
+      () => this.runs.values(), () => this.deniedPaths(), deps.worktreeBaseDir, (paths) => this.longTasksUseWorktrees(paths),
+    );
     this.store = new WorkflowRunStore(deps.dataDir);
     this.profilesPath = resolveWorkflowProfilesPath(deps.dataDir);
     this.profilesFile = loadOrInitWorkflowProfiles(deps.dataDir);
@@ -457,14 +474,14 @@ export class WorkflowRunner {
         if (shouldAutoResume) {
           this.postMotherRoomNotice(
             run,
-            `工作流 ${run.runId} 因服务重启在「${run.currentStage || "执行中"}」阶段中断。\n\n依据：已从 run.yaml 恢复完整状态，原有阶段子房与 worktree 现场保持不动。\n\n下一步：系统将在 ${Math.max(1, Math.round(delayMs / 1000))} 秒后自动复核并接力继续（你也可随时点击「停止」）。`,
+            `工作流 ${formatWorkflowDisplayLabel(run)} 因服务重启在「${run.currentStage || "执行中"}」阶段中断。\n\n依据：已从 run.yaml 恢复完整状态，原有阶段子房与 worktree 现场保持不动。\n\n下一步：系统将在 ${Math.max(1, Math.round(delayMs / 1000))} 秒后自动复核并接力继续（你也可随时点击「停止」）。`,
             "auto_resume_scheduled",
           );
           this.scheduleRestartAutoResume(runId, delayMs);
         } else {
           this.postMotherRoomNotice(
             run,
-            `工作流 ${run.runId} 因服务重启在「${run.currentStage || "执行中"}」阶段自动暂停。\n\n依据：已从 run.yaml 恢复完整状态，原有阶段子房与 worktree 现场保持不动。\n\n下一步：请在右侧「工作流」面板点击「恢复执行」继续，或点击「停止」保留现场。`,
+            `工作流 ${formatWorkflowDisplayLabel(run)} 因服务重启在「${run.currentStage || "执行中"}」阶段自动暂停。\n\n依据：已从 run.yaml 恢复完整状态，原有阶段子房与 worktree 现场保持不动。\n\n下一步：请在右侧「工作流」面板点击「恢复执行」继续，或点击「停止」保留现场。`,
             "paused_after_restart",
           );
         }
@@ -520,7 +537,7 @@ export class WorkflowRunner {
     if (!res.ok) {
       this.postMotherRoomNotice(
         run,
-        `工作流 ${run.runId} 重启后自动接力未能启动，已保持暂停等待人工处理。\n\n依据：${res.message}\n\n下一步：解决冲突后可在右侧「工作流」面板点击「恢复执行」。`,
+        `工作流 ${formatWorkflowDisplayLabel(run)} 重启后自动接力未能启动，已保持暂停等待人工处理。\n\n依据：${res.message}\n\n下一步：解决冲突后可在右侧「工作流」面板点击「恢复执行」。`,
         "auto_resume_failed",
       );
     }
@@ -555,16 +572,17 @@ export class WorkflowRunner {
     return this.globalRevision;
   }
 
-  getRun(runId: string): WorkflowRunState | null {
+  getRun(runId: string): WorkflowRunView | null {
     const run = this.runs.get(runId);
-    return run ? structuredClone(run) : null;
+    return run ? toWorkflowRunView(run) : null;
   }
 
-  listRuns(projectRoomId?: string): { revision: number; runs: WorkflowRunState[] } {
+  listRuns(projectRoomId?: string): { revision: number; runs: WorkflowRunView[] } {
+    const resolveProposal = createWorkflowProposalResolver();
     const list = Array.from(this.runs.values())
       .filter((r) => !projectRoomId || r.projectRoomId === projectRoomId)
       .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""))
-      .map((r) => structuredClone(r));
+      .map((r) => toWorkflowRunView(r, resolveProposal));
     return { revision: this.globalRevision, runs: list };
   }
 
@@ -637,7 +655,7 @@ export class WorkflowRunner {
         revision: this.globalRevision,
         runId: run.runId,
         projectRoomId: run.projectRoomId,
-        run: structuredClone(run),
+        run: toWorkflowRunView(run),
       });
     }
   }
@@ -695,7 +713,7 @@ export class WorkflowRunner {
     return null;
   }
 
-  async startRun(input: StartWorkflowRunInput): Promise<WorkflowRunState> {
+  async startRun(input: StartWorkflowRunInput): Promise<WorkflowRunView> {
     const projectRoom = this.deps.kernel.getRoom(input.projectRoomId);
     if (!projectRoom) {
       throw new Error(`项目母房不存在：${input.projectRoomId}`);
@@ -708,6 +726,14 @@ export class WorkflowRunner {
     if (!task) {
       throw new Error("启动工作流必须提供非空的 task 描述。");
     }
+
+    if (input.title !== undefined && typeof input.title !== "string") {
+      throw new Error("工作流 title 必须是字符串。");
+    }
+    const proposalId = input.proposalId?.trim();
+    const { proposalTitle } = resolveWorkflowProposal(proposalId);
+    const title = truncateWorkflowTitle(input.title?.trim().replace(/\s+/g, " ") || "") ||
+      deriveWorkflowShortTitle(task, proposalTitle);
 
     const profilesFile = this.getProfilesFile();
     const profileName = (input.profile || profilesFile.active || "default").trim();
@@ -791,7 +817,7 @@ export class WorkflowRunner {
     if (!useWorktree) {
       const conflict = this.hasActiveDirectWriteConflict(projectRoot);
       if (conflict) {
-        throw new Error(
+        throw new WorkflowStartConflictError(
           `当前工作区 ${projectRoot} 已有非 worktree 活跃工作流 ${conflict.runId}（状态：${conflict.status}），为防止直接覆盖同一工作区已拒绝并发启动。请等待其结束、停止或启用 git worktree 模式。`,
         );
       }
@@ -822,7 +848,9 @@ export class WorkflowRunner {
       schemaVersion: 1,
       runId,
       revision: 0,
-      ...(input.proposalId ? { proposalId: input.proposalId.trim() } : {}),
+      ...(proposalId ? { proposalId } : {}),
+      ...(title ? { title } : {}),
+      ...(proposalTitle ? { proposalTitle } : {}),
       projectRoomId: input.projectRoomId,
       projectSlug,
       projectRoot,
@@ -904,6 +932,10 @@ export class WorkflowRunner {
     };
 
     if (useWorktree) {
+      const roles = (["backend", "frontend"] as const).filter((role) => role === "backend" ? !skipBackend : !skipFrontend);
+      const release = this.worktreeHealth.reserve(
+        roles.map((role) => buildWorktreePath(projectSlug, runId, role, this.deps.worktreeBaseDir)),
+      );
       try {
         if (!skipBackend) {
           run.worktrees.backend = await createStageWorktree({
@@ -950,7 +982,9 @@ export class WorkflowRunner {
           projectRoomId: run.projectRoomId,
           gate: structuredClone(run.activeGate),
         });
-        return structuredClone(run);
+        return toWorkflowRunView(run);
+      } finally {
+        release();
       }
     }
 
@@ -958,7 +992,7 @@ export class WorkflowRunner {
     this.persistRun(run);
 
     this.launchPipelineLoop(run.runId, "research");
-    return structuredClone(run);
+    return toWorkflowRunView(run);
   }
 
   private launchPipelineLoop(
@@ -1004,7 +1038,7 @@ export class WorkflowRunner {
           run.status === "stopped" ||
           run.status === "failed")
       ) {
-        return structuredClone(run);
+        return toWorkflowRunView(run);
       }
       await new Promise((r) => setTimeout(r, 25));
     }
@@ -1108,7 +1142,7 @@ export class WorkflowRunner {
     }
 
     const oldRoomId = st.activeSubRoomId;
-    const title = `[${STAGE_LABEL_ZH[stage]}] ${run.projectSlug} #${shortRunId(run.runId)}${attempt > 1 ? ` (接替#${attempt})` : ""}`;
+    const title = `[${STAGE_LABEL_ZH[stage]}] ${truncateWorkflowTitle(toWorkflowRunView(run).displayTitle, 14)} · #${shortRunId(run.runId)}${attempt > 1 ? ` (接替#${attempt})` : ""}`;
     const profiles = this.getProfilesFile();
     const stageTmpl = profiles.profiles[run.profileName]?.stages[stage];
     const systemPrompt = [STAGE_SYSTEM_PROMPTS[stage], stageTmpl?.systemPrompt]
@@ -1621,7 +1655,7 @@ export class WorkflowRunner {
   private async quiesceInterventionWriters(run: WorkflowRunState): Promise<boolean> {
     const launches = this.pendingLongTaskLaunches.get(run.runId);
     for (const controller of launches?.keys() ?? []) controller.abort();
-    await Promise.allSettled([...(launches?.values() ?? [])]);
+    await Promise.allSettled([...(launches?.values() ?? [])].map(({ promise }) => promise));
     if (run.longTasks?.some((task) => task.status === "running")) {
       const result = await (this.deps.cleanupLongTasks ?? cleanupOwnedLongTasks)(run.longTasks);
       run.longTasks = result.tasks;
@@ -1722,7 +1756,7 @@ export class WorkflowRunner {
       : "当前为 bot-auto 关口，已通知项目 bot 自主判断，主人也可随时在右侧「工作流」面板接管。";
     if (!this.quietGateWake(run, gate)) this.postMotherRoomNotice(
       run,
-      `工作流 ${run.runId} 在第 ${gate.round} 轮打开关口（${gate.gateId}）。\n\n依据：${gate.reason}\n${gate.rootCauseReport ?? gate.summary}\n\n下一步：${ownerText}`,
+      `工作流 ${formatWorkflowDisplayLabel(run)} 在第 ${gate.round} 轮打开关口（${gate.gateId}）。\n\n依据：${gate.reason}\n${gate.rootCauseReport ?? gate.summary}\n\n下一步：${ownerText}`,
       "gate_opened",
     );
 
@@ -1882,7 +1916,7 @@ export class WorkflowRunner {
         gate: structuredClone(gate),
         quiet,
         prompt: [
-          `[工作流关口唤醒] runId=${run.runId} gateId=${gate.gateId} round=${gate.round}`,
+          `[工作流关口唤醒] ${formatWorkflowDisplayLabel(run)} gateId=${gate.gateId} round=${gate.round}`,
           ...(this.hasCustomReadRestrictions(this.deniedPaths()) ? [] : [`原因：${gate.reason}`, `审阅摘要：${gate.summary}`]),
           `推荐动作：${gate.recommendedChoice}；项目 bot 可选动作：${(gate.authority?.allowedBotChoices ?? gate.allowedChoices).join(", ")}`,
           `累计轮次：${run.currentRound}/${run.options.maxTotalRepairRounds ?? DEFAULT_MAX_TOTAL_REPAIR_ROUNDS}；连续无进展：${run.operationalCounters?.consecutiveStagnantBotInterventions ?? 0}/${run.options.maxConsecutiveStagnantBotInterventions ?? DEFAULT_MAX_CONSECUTIVE_STAGNANT_BOT_INTERVENTIONS}。`,
@@ -1931,7 +1965,7 @@ export class WorkflowRunner {
     return [
       `【工作流前期调研（只读）】`,
       `项目目录：${run.projectRoot}`,
-      run.proposalId ? `关联提案：${run.proposalId}` : "",
+      run.proposalId ? `关联提案：${run.proposalTitle || resolveWorkflowProposal(run.proposalId).proposalTitle || run.proposalId}` : "",
       `任务目标：${run.task}`,
       run.constraints ? `附加约束：${run.constraints}` : "",
       this.hostCapabilityHint(run),
@@ -2199,7 +2233,7 @@ export class WorkflowRunner {
         }
         this.postMotherRoomNotice(
           run,
-          `工作流 ${run.runId} 已完成前期调研（接口契约 v${run.stages.research.contractVersion}）。\n\n依据：${run.stages.research.latestOutputExcerpt || "已产出调研结论"}\n\n下一步：自动进入前后端开发阶段。`,
+          `工作流 ${formatWorkflowDisplayLabel(run)} 已完成前期调研（接口契约 v${run.stages.research.contractVersion}）。\n\n依据：${run.stages.research.latestOutputExcerpt || "已产出调研结论"}\n\n下一步：自动进入前后端开发阶段。`,
           "research_done",
         );
       }
@@ -2286,7 +2320,7 @@ export class WorkflowRunner {
         if (results.length > 0) {
           this.postMotherRoomNotice(
             run,
-            `工作流 ${run.runId} 已完成开发阶段（${run.options.useWorktree ? "独立 worktree 并行" : "工作区串行"}）。\n\n依据：${results.map((r) => `${STAGE_LABEL_ZH[r.role]}已完成`).join("、")}。\n\n下一步：自动进入第 ${run.currentRound} 轮独立代码审阅。`,
+            `工作流 ${formatWorkflowDisplayLabel(run)} 已完成开发阶段（${run.options.useWorktree ? "独立 worktree 并行" : "工作区串行"}）。\n\n依据：${results.map((r) => `${STAGE_LABEL_ZH[r.role]}已完成`).join("、")}。\n\n下一步：自动进入第 ${run.currentRound} 轮独立代码审阅。`,
             "dev_done",
           );
         }
@@ -2650,7 +2684,7 @@ export class WorkflowRunner {
 
             this.postMotherRoomNotice(
               run,
-              `工作流 ${run.runId} 第 ${reviewRecord.round} 轮审阅发现 ${reviewRecord.blockingCount} 项阻断，已自动触发第 ${run.currentRound}/${run.options.maxRounds} 轮返修。\n\n依据：责任方 ${owners.join("、")}，摘要：${reviewRecord.summary}\n\n下一步：续接原阶段子房修复后自动进入复审。`,
+              `工作流 ${formatWorkflowDisplayLabel(run)} 第 ${reviewRecord.round} 轮审阅发现 ${reviewRecord.blockingCount} 项阻断，已自动触发第 ${run.currentRound}/${run.options.maxRounds} 轮返修。\n\n依据：责任方 ${owners.join("、")}，摘要：${reviewRecord.summary}\n\n下一步：续接原阶段子房修复后自动进入复审。`,
               "auto_repair_started",
             );
 
@@ -2795,7 +2829,7 @@ export class WorkflowRunner {
           : "前后端 worktree 无重叠修改文件。";
       this.postMotherRoomNotice(
         run,
-        `工作流 ${run.runId} 已完成全部开发与独立审阅，现停在「提交前总审」等待主人拍板（未执行任何 git commit / merge / push）。\n\n依据：${run.finalReview.summaryExcerpt || "已生成总审报告"}\n${overlapWarning}\n${run.rootCauseReport ?? ""}\n\n下一步：请在右侧「工作流」面板复核详情后选择「标记总审完成」「追加返修指示」或「清理 worktree」。`,
+        `工作流 ${formatWorkflowDisplayLabel(run)} 已完成全部开发与独立审阅，现停在「提交前总审」等待主人拍板（未执行任何 git commit / merge / push）。\n\n依据：${run.finalReview.summaryExcerpt || "已生成总审报告"}\n${overlapWarning}\n${run.rootCauseReport ?? ""}\n\n下一步：请在右侧「工作流」面板复核详情后选择「标记总审完成」「追加返修指示」或「清理 worktree」。`,
         "awaiting_final_review",
       );
     } catch (err) {
@@ -3114,7 +3148,7 @@ export class WorkflowRunner {
     }, "re-review", reason).reopenedGate;
     if (!reopened) return { ok: false, statusCode: 403, message: detail };
     this.reopenInterventionForHuman(run, gate, reopened, detail, true);
-    return { ok: false, statusCode: 403, message: detail, run: structuredClone(run) };
+    return { ok: false, statusCode: 403, message: detail, run: toWorkflowRunView(run) };
   }
 
   async recordGateWakeFailure(runId: string, gateId: string): Promise<void> {
@@ -3201,7 +3235,7 @@ export class WorkflowRunner {
     } else {
       run.rootCauseReport = this.interventionReport(run, detail);
       this.persistRun(run);
-      this.postMotherRoomNotice(run, run.rootCauseReport, "gate_reopened_human");
+      this.postMotherRoomNotice(run, `工作流 ${formatWorkflowDisplayLabel(run)}\n\n${run.rootCauseReport}`, "gate_reopened_human");
     }
     return false;
   }
@@ -3265,10 +3299,10 @@ export class WorkflowRunner {
         }
       }
       return passed
-        ? { ok: true, statusCode: 202, message: `定向测试已通过，请使用同一 gateId 提交直接复审。回执：${JSON.stringify(receipt.checks)}`, run: structuredClone(run) }
+        ? { ok: true, statusCode: 202, message: `定向测试已通过，请使用同一 gateId 提交直接复审。回执：${JSON.stringify(receipt.checks)}`, run: toWorkflowRunView(run) }
         : { ok: false, statusCode: 409, message: receipt.status === "recovery_required"
           ? run.activeGate?.reason ?? "直接修复无法安全回滚，请主人核查工作树。"
-          : "定向测试失败、不可运行或修复内容有变，请选择定向返修。", run: structuredClone(run) };
+          : "定向测试失败、不可运行或修复内容有变，请选择定向返修。", run: toWorkflowRunView(run) };
     } catch (error) {
       if (error instanceof InterventionEditDenied) return this.rejectInterventionEdits(run, gate, error.message, reason);
       return { ok: false, statusCode: 409, message: error instanceof Error ? error.message : String(error) };
@@ -3293,7 +3327,7 @@ export class WorkflowRunner {
     }
     const gate = run.activeGate;
     if (this.stoppingRuns.has(run.runId) || run.status !== "waiting_gate" || !gate) {
-      return { ok: false, statusCode: 409, message: `工作流 ${run.runId} 当前没有打开的关口。` };
+      return { ok: false, statusCode: 409, message: `工作流 ${formatWorkflowDisplayLabel(run)} 当前没有打开的关口。` };
     }
     if (this.interventionVerifications.has(run.runId)) {
       return { ok: false, statusCode: 409, message: "干预验证仍在运行，请在验证退出后作答。" };
@@ -3314,7 +3348,7 @@ export class WorkflowRunner {
         (input.decidedBy !== "human" || (input.choice !== "stop" && !this.recoverInterventionVerification(run)))) {
       return {
         ok: false, statusCode: input.decidedBy === "human" ? 409 : 403,
-        message: "直接修复尚未安全回滚，请由主人核查工作树或停止工作流。", run: structuredClone(run),
+        message: "直接修复尚未安全回滚，请由主人核查工作树或停止工作流。", run: toWorkflowRunView(run),
       };
     }
     const reason = typeof input.reason === "string" ? input.reason.trim() : "";
@@ -3332,18 +3366,18 @@ export class WorkflowRunner {
             this.openGate(run, rejection.reopenedGate);
           }
         }
-        return { ok: false, statusCode: 403, message: "当前关口仅允许主人作答。", run: structuredClone(run) };
+        return { ok: false, statusCode: 403, message: "当前关口仅允许主人作答。", run: toWorkflowRunView(run) };
       }
       if (!(authority?.allowedBotChoices ?? gate.allowedChoices).includes(input.choice)) {
         const missingReview = input.choice === "summarize" && !this.hasReviewedGateWorkspace(run, gate);
         const message = (missingReview ? "工作区缺少匹配的独立审阅，无法签署。" : "") +
           `允许动作：${(authority?.allowedBotChoices ?? gate.allowedChoices).join("、")}。请在同一关口修正。`;
         if (!authority?.convergenceFuseTriggered) {
-          return { ok: false, statusCode: 409, message, run: structuredClone(run) };
+          return { ok: false, statusCode: 409, message, run: toWorkflowRunView(run) };
         }
         const continuationChoices: WorkflowGateChoice[] = ["fix-all", "instruct-backend", "instruct-frontend", "instruct-contract", "re-review"];
         if (!continuationChoices.includes(input.choice)) {
-          return { ok: false, statusCode: 409, message, run: structuredClone(run) };
+          return { ok: false, statusCode: 409, message, run: toWorkflowRunView(run) };
         }
         const now = new Date().toISOString();
         (gate.rejectedBotAnswers ??= []).push({
@@ -3364,7 +3398,7 @@ export class WorkflowRunner {
           return this.beginStop(run, stopReason, decision);
         }
         this.persistRun(run);
-        return { ok: false, statusCode: 409, message: `防烧光保险丝已触发。${message}`, run: structuredClone(run) };
+        return { ok: false, statusCode: 409, message: `防烧光保险丝已触发。${message}`, run: toWorkflowRunView(run) };
       }
     }
     if ((hostGate && input.choice === "fix-all") || !gate.allowedChoices.includes(input.choice)) {
@@ -3418,7 +3452,7 @@ export class WorkflowRunner {
         const message = "工作区内容变化、无法核实或仍有写入任务。" + (canReview
           ? "请确认写入已退出，再进入独立 re-review。"
           : "当前 Bot 无法启动复审，请选择 stop 或 escalate。");
-        return { ok: false, statusCode: 409, message, run: structuredClone(run) };
+        return { ok: false, statusCode: 409, message, run: toWorkflowRunView(run) };
       }
     }
 
@@ -3566,7 +3600,7 @@ export class WorkflowRunner {
       else this.openGate(run, escalated);
       this.emit({ type: "workflow_gate_resolved", revision: this.globalRevision,
         runId: run.runId, projectRoomId: run.projectRoomId, gateId: gate.gateId, decision });
-      return { ok: true, statusCode: 200, message: "已提交根因报告并转给主人处理。", run: structuredClone(run) };
+      return { ok: true, statusCode: 200, message: "已提交根因报告并转给主人处理。", run: toWorkflowRunView(run) };
     }
     if (bot && input.choice === "summarize") {
       run.finalReview.botSignoff = { decidedAt: decision.decidedAt, round: gate.round, gateId: gate.gateId, summary: reason };
@@ -3655,7 +3689,7 @@ export class WorkflowRunner {
       this.persistRun(run);
       this.postMotherRoomNotice(
         run,
-        `工作流 ${run.runId} 已按主人选择切换阶段「${STAGE_LABEL_ZH[targetStage]}」模型为 ${normalizedSwitchModel.mode}/${normalizedSwitchModel.model}，正在复用原工作区接替继续。`,
+        `工作流 ${formatWorkflowDisplayLabel(run)} 已按主人选择切换阶段「${STAGE_LABEL_ZH[targetStage]}」模型为 ${normalizedSwitchModel.mode}/${normalizedSwitchModel.model}，正在复用原工作区接替继续。`,
         "gate_switch_model",
       );
       this.launchPipelineLoop(run.runId, this.resolveRetryEntryPoint(run, gate));
@@ -3672,7 +3706,7 @@ export class WorkflowRunner {
       ok: true,
       statusCode: 200,
       message: `关口 ${gate.gateId} 已按「${input.choice}」推进。`,
-      run: structuredClone(run),
+      run: toWorkflowRunView(run),
     };
   }
 
@@ -3782,7 +3816,7 @@ export class WorkflowRunner {
       ok: true,
       statusCode: 200,
       message: `工作流 ${runId} 已从「${entryLabel}」阶段恢复执行。`,
-      run: structuredClone(run),
+      run: toWorkflowRunView(run),
     };
   }
 
@@ -3816,7 +3850,7 @@ export class WorkflowRunner {
           ? `${reason}。当前工作区缺少匹配的独立审阅，收口前须完成审阅。` : reason;
       this.openBotIntervention(run, ["manual_pause"],
         detail, humanOnly, undefined, undefined, fingerprint);
-      return { ok: true, statusCode: 200, message: "已进入项目 Bot 诊断干预关口。", run: structuredClone(run) };
+      return { ok: true, statusCode: 200, message: "已进入项目 Bot 诊断干预关口。", run: toWorkflowRunView(run) };
     } finally {
       this.interventionPauses.delete(runId);
     }
@@ -3870,7 +3904,7 @@ export class WorkflowRunner {
       ok: true,
       statusCode: 200,
       message: `工作流 ${runId} 已暂停，可从当前阶段恢复执行。`,
-      run: structuredClone(run),
+      run: toWorkflowRunView(run),
     };
   }
 
@@ -3891,7 +3925,7 @@ export class WorkflowRunner {
     if (existing) return existing;
     const launches = this.pendingLongTaskLaunches.get(runId);
     const stop = Promise.resolve()
-      .then(() => this.finishStop(run, reason, [...(launches?.values() ?? [])], decision))
+      .then(() => this.finishStop(run, reason, [...(launches?.values() ?? [])].map(({ promise }) => promise), decision))
       .finally(() => this.stoppingRuns.delete(runId));
     this.stoppingRuns.set(runId, stop);
     for (const controller of launches?.keys() ?? []) controller.abort();
@@ -3964,14 +3998,14 @@ export class WorkflowRunner {
         ok: false,
         statusCode: 503,
         message: `工作流 ${runId} 已停止，部分自建长任务尚未确认退出，可重试停止以继续清理。`,
-        run: structuredClone(run),
+        run: toWorkflowRunView(run),
       };
     }
     return {
       ok: true,
       statusCode: 200,
       message: `工作流 ${runId} 已停止，全部阶段子房与 worktree 现场已完整保留${cleanedLongTaskCount > 0 ? `（已清理自建长任务 ${cleanedLongTaskCount} 个）` : ""}。`,
-      run: structuredClone(run),
+      run: toWorkflowRunView(run),
     };
   }
 
@@ -4025,6 +4059,28 @@ export class WorkflowRunner {
   }
 
   /** Launches a managed workflow long task (`systemd-run --user` when available, else detached). */
+  private longTasksUseWorktrees(targets: string[]): boolean {
+    if (!targets.length) return false;
+    const overlaps = (directories: string[]) => directories.some((directory) => {
+      const root = canonicalProjectPath(directory);
+      return targets.some((target) => worktreePathsOverlap(target, root));
+    });
+    for (const launches of this.pendingLongTaskLaunches.values()) {
+      if ([...launches.values()].some(({ writableRoots }) => overlaps(writableRoots))) return true;
+    }
+    for (const run of this.runs.values()) {
+      if (run.longTasks?.some((task) => {
+        if (task.status !== "running") return false;
+        // Keep using the ledger when stop or dispatch cannot confirm the process has exited.
+        const backend = task.stage === "frontend" ? run.worktrees.backend?.path : undefined;
+        const extraDirectories = (run.options.extraAllowedDirectories ?? []).filter((directory) =>
+          !backend || !worktreePathsOverlap(backend, directory));
+        return overlaps([task.cwd, this.resolveStageCwd(run, task.stage), ...extraDirectories]);
+      })) return true;
+    }
+    return false;
+  }
+
   async launchLongTask(input: {
     runId: string;
     stage: WorkflowStageId;
@@ -4041,6 +4097,9 @@ export class WorkflowRunner {
     }
     if (!isDevelopmentStage(input.stage)) {
       return { ok: false, statusCode: 403, message: "只读工作流阶段不能启动受管长任务。" };
+    }
+    if (this.worktreeHealth.isCleaning(run.projectRoot)) {
+      return { ok: false, statusCode: 409, message: "该项目正在清理工作树。" };
     }
     if (this.stoppingRuns.has(run.runId) ||
       this.interventionPauses.has(run.runId) || run.activeGate?.gateKind === "bot_intervention" ||
@@ -4063,6 +4122,9 @@ export class WorkflowRunner {
     const cwdCheck = this.validateLongTaskCwd(run, input.stage, input.cwd);
     if (!cwdCheck.ok) {
       return { ok: false, statusCode: cwdCheck.statusCode, message: cwdCheck.message };
+    }
+    if (this.worktreeHealth.isCleaning(run.projectRoot, cwdCheck.writableRoots)) {
+      return { ok: false, statusCode: 409, message: "该项目或目标路径正在清理工作树。" };
     }
     if (run.longTasks?.some((task) => task.status === "running" && task.pendingUnitDescription &&
       task.command === cmd && task.cwd === cwdCheck.cwd && task.stage === input.stage)) {
@@ -4174,13 +4236,13 @@ export class WorkflowRunner {
         statusCode: 201,
         message: `已启动受管长任务 ${task.taskId}（${task.isolationMode ?? "bwrap"} / ${task.launchMode}${task.unitName ? ` / ${task.unitName}` : ""}，cwd=${task.cwd}，log=${task.logPath}）。`,
         task: structuredClone(task),
-        run: structuredClone(run),
+        run: toWorkflowRunView(run),
       };
     }).finally(() => {
       launches.delete(controller);
       if (launches.size === 0) this.pendingLongTaskLaunches.delete(run.runId);
     });
-    launches.set(controller, launch);
+    launches.set(controller, { promise: launch, writableRoots: cwdCheck.writableRoots });
     return launch;
   }
 
@@ -4207,7 +4269,7 @@ export class WorkflowRunner {
       statusCode: res.statusCode,
       message: res.message,
       task: res.task ? structuredClone(res.task) : undefined,
-      run: structuredClone(run),
+      run: toWorkflowRunView(run),
     };
   }
 
@@ -4234,7 +4296,7 @@ export class WorkflowRunner {
       ok: true,
       statusCode: 200,
       tasks: structuredClone(run.longTasks || []),
-      run: structuredClone(run),
+      run: toWorkflowRunView(run),
     };
   }
 
@@ -4314,7 +4376,7 @@ export class WorkflowRunner {
       authority,
     };
     this.openGate(run, gate);
-    return { ok: true, statusCode: 200, gate: structuredClone(gate), run: structuredClone(run) };
+    return { ok: true, statusCode: 200, gate: structuredClone(gate), run: toWorkflowRunView(run) };
   }
 
   async finalizeRun(input: {
@@ -4322,19 +4384,33 @@ export class WorkflowRunner {
     action: "mark_done" | "request_changes" | "cleanup_worktrees";
     instruction?: string;
     force?: boolean;
+    confirmationId?: string;
   }): Promise<{
     ok: boolean;
     statusCode: number;
     message: string;
+    code?: string;
     requiresConfirmation?: boolean;
+    confirmationId?: string;
     warnings?: string[];
     run?: WorkflowRunState;
   }> {
+    const cleanup = input.action === "cleanup_worktrees";
     const run = this.runs.get(input.runId);
     if (!run) {
-      return { ok: false, statusCode: 404, message: `未找到工作流 run：${input.runId}` };
+      return { ok: false, statusCode: 404, ...(cleanup ? { code: "RUN_NOT_FOUND" } : {}),
+        message: `未找到工作流 run：${input.runId}` };
     }
 
+    if (input.force !== undefined && typeof input.force !== "boolean") {
+      return { ok: false, statusCode: 400, ...(cleanup ? { code: "INVALID_ARGUMENT" } : {}), message: "force 必须为布尔值。" };
+    }
+    if (cleanup && input.confirmationId !== undefined && typeof input.confirmationId !== "string") {
+      return { ok: false, statusCode: 400, code: "INVALID_ARGUMENT", message: "confirmationId 必须为字符串。" };
+    }
+    if (this.worktreeHealth.isCleaning(run.projectRoot)) {
+      return { ok: false, statusCode: 409, ...(cleanup ? { code: "WORKTREE_BUSY" } : {}), message: "该项目正在清理工作树。" };
+    }
     if (input.action === "mark_done") {
       if (run.status !== "awaiting_final_review" && run.status !== "done") {
         return {
@@ -4363,8 +4439,8 @@ export class WorkflowRunner {
       return {
         ok: true,
         statusCode: 200,
-        message: `工作流 ${run.runId} 已标记总审完成，并归档 ${archivedRooms.length} 个阶段子房（历史消息保留可只读回看）。`,
-        run: structuredClone(run),
+        message: `工作流 ${formatWorkflowDisplayLabel(run)} 已标记总审完成，并归档 ${archivedRooms.length} 个阶段子房（历史消息保留可只读回看）。`,
+        run: toWorkflowRunView(run),
       };
     }
 
@@ -4397,7 +4473,7 @@ export class WorkflowRunner {
         ok: true,
         statusCode: 200,
         message: `已按主人指示启动新一轮返修并重新进入独立审阅。`,
-        run: structuredClone(run),
+        run: toWorkflowRunView(run),
       };
     }
 
@@ -4411,27 +4487,30 @@ export class WorkflowRunner {
         return {
           ok: false,
           statusCode: 409,
+          code: "WORKTREE_BUSY",
           message: `运行中/暂停/关口等待阶段禁止清理 worktree（当前状态：${run.status}）。`,
         };
       }
-      const res = await cleanupWorktreesForRun(run, { force: Boolean(input.force) });
-      if (res.requiresConfirmation) {
-        return {
-          ok: false,
-          statusCode: 409,
-          requiresConfirmation: true,
-          warnings: res.warnings,
-          message: `清理前安全校验发现未提交/未合并内容：${res.warnings.join("；")}。请确认已合并后再以 force=true 二次确认清理。`,
-          run: structuredClone(run),
-        };
+      let res: Awaited<ReturnType<typeof cleanupWorktreesForRun>>;
+      try {
+        const paths = [run.worktrees.backend, run.worktrees.frontend].flatMap((tree) => tree?.status === "active" ? [tree.path] : []);
+        res = await this.worktreeHealth.withCleanup(run.projectRoot, paths, async () => {
+          const result = await cleanupWorktreesForRun(run, {
+            force: input.force, confirmationId: input.confirmationId,
+            worktreeBaseDir: this.deps.worktreeBaseDir, confirmations: this.worktreeHealth.confirmations,
+          });
+          if (result.failure && result.removedRoles.length) this.persistRun(run);
+          return result;
+        });
+      } catch (error) {
+        if (!(error instanceof WorktreeRequestError)) throw error;
+        return { ...error.toResponse(), statusCode: error.status };
       }
-      if (!res.ok) {
+      if (res.failure) {
         return {
-          ok: false,
-          statusCode: 500,
-          warnings: res.warnings,
-          message: res.warnings.join("；") || "清理 worktree 失败",
-          run: structuredClone(run),
+          ...res.failure.toResponse(),
+          statusCode: res.failure.status,
+          run: toWorkflowRunView(run),
         };
       }
       // If run was stopped/failed/done, ensure stage sub-rooms are archived when explicitly cleaned up.
@@ -4447,7 +4526,7 @@ export class WorkflowRunner {
           res.removedRoles.length > 0
             ? `已安全移除 ${res.removedRoles.join("、")} worktree。`
             : "当前无需要清理的活跃 worktree。",
-        run: structuredClone(run),
+        run: toWorkflowRunView(run),
       };
     }
 
@@ -4534,7 +4613,7 @@ export class WorkflowRunner {
           return {
             ok: true,
             runId: run.runId,
-            message: `已启动工作流 ${run.runId}（模板：${run.profileName}，模式：${run.options.useWorktree ? "独立 git worktree 并行" : "工作区串行"}，状态：${run.status}）。可在右侧「工作流」面板查看实时进度。`,
+            message: `已启动工作流 ${formatWorkflowDisplayLabel(run)}（模板：${run.profileName}，模式：${run.options.useWorktree ? "独立 git worktree 并行" : "工作区串行"}，状态：${run.status}）。可在右侧「工作流」面板查看实时进度。`,
           };
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
@@ -4553,7 +4632,7 @@ export class WorkflowRunner {
         if (!run) return { ok: false, summary: `未找到工作流 run：${runId}` };
         const latestRev = run.reviews[run.reviews.length - 1];
         const lines = [
-          `runId: ${run.runId} | 状态: ${run.status} | 模板: ${run.profileName} | 当前阶段: ${run.currentStage || "无"} | 轮次: ${run.currentRound}/${run.options.maxRounds}`,
+          `${formatWorkflowDisplayLabel(run)} | 状态: ${run.status} | 模板: ${run.profileName} | 当前阶段: ${run.currentStage || "无"} | 轮次: ${run.currentRound}/${run.options.maxRounds}`,
           `任务: ${run.task}`,
           `阶段进度: ${WORKFLOW_STAGE_ORDER.map((s) => `${STAGE_LABEL_ZH[s]}=${run.stages[s].status}`).join(", ")}`,
           latestRev
@@ -4574,7 +4653,7 @@ export class WorkflowRunner {
           .slice(0, 12)
           .map(
             (r) =>
-              `- ${r.runId} [${r.status}] (${r.profileName}, 第${r.currentRound}/${r.options.maxRounds}轮) ${r.task.slice(0, 60)}`,
+              `- ${formatWorkflowDisplayLabel(r)} [${r.status}] (${r.profileName}, 第${r.currentRound}/${r.options.maxRounds}轮) ${r.task.slice(0, 60)}`,
           )
           .join("\n");
         return { ok: true, summary, data: runs };

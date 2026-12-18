@@ -1,9 +1,13 @@
 import http from "node:http";
 import type { SopKernel, WorkflowModelCandidate, WorkflowStageId } from "@chat-sop/sop-kernel";
-import type { Hono } from "hono";
+import type { Context, Hono } from "hono";
 import type { WorkflowRunner } from "./workflow-runner.js";
+import type { WorkflowWorktreeHealth } from "./workflow-worktree-health.js";
+import { gitProbeFailed, invalidWorktreeArgument, WorktreeRequestError } from "./workflow-worktree-git.js";
 
 const LONG_TASKS_PATH = "/api/workflows/runs/:runId/longtasks";
+
+export class WorkflowStartConflictError extends Error {}
 
 export function mountWorkflowLongTaskRoutes(app: Hono, runner: Pick<WorkflowRunner, "probeRunLongTasks">): void {
   // Loopback is transport, not a room identity. Mutations use the authenticated MCP tool.
@@ -27,6 +31,9 @@ export function mountWorkflowStartRoute(
     const task = typeof body.task === "string" ? body.task.trim() : "";
     if (!projectRoomId || !projectRoot || !task) {
       return c.json({ error: "projectRoomId, projectRoot, and task are required" }, 400);
+    }
+    if (body.title !== undefined && typeof body.title !== "string") {
+      return c.json({ error: "title must be a string" }, 400);
     }
     const { hostAccess, extraAllowedDirectories, reviewLoopbackUrls } = body;
     if (hostAccess !== undefined && typeof hostAccess !== "boolean") {
@@ -54,6 +61,7 @@ export function mountWorkflowStartRoute(
         projectRoot,
         task,
         constraints: typeof body.constraints === "string" ? body.constraints : undefined,
+        title: body.title,
         proposalId: typeof body.proposalId === "string" ? body.proposalId : undefined,
         profile: typeof body.profile === "string" ? body.profile : undefined,
         hostAccess,
@@ -90,9 +98,78 @@ export function mountWorkflowStartRoute(
       return c.json({ run, rooms: kernel.listRooms() }, 201);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      const status = msg.includes("已有一个") || msg.includes("单写互斥") ? 409 : 400;
+      const status = err instanceof WorkflowStartConflictError ? 409 : 400;
       return c.json({ error: msg }, status);
     }
+  });
+}
+
+export function mountWorkflowFinalizeRoute(
+  app: Hono,
+  runner: Pick<WorkflowRunner, "finalizeRun">,
+  kernel: Pick<SopKernel, "listRooms">,
+): void {
+  app.post("/api/workflows/runs/:runId/finalize", async (c) => {
+    const body: unknown = await c.req.json().catch(() => undefined);
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return c.json({ ok: false, error: "Expected a JSON object" }, 400);
+    }
+    const { action, instruction, force, confirmationId } = body as Record<string, unknown>;
+    if (action !== "mark_done" && action !== "request_changes" && action !== "cleanup_worktrees") {
+      return c.json({ ok: false, error: "action must be mark_done, request_changes, or cleanup_worktrees" }, 400);
+    }
+    const cleanup = action === "cleanup_worktrees";
+    if (cleanup) c.header("Cache-Control", "no-store");
+    if (force !== undefined && typeof force !== "boolean") {
+      if (cleanup) return worktreeError(c, invalidWorktreeArgument("force 必须为布尔值。"));
+      return c.json({ ok: false, error: "force must be a boolean" }, 400);
+    }
+    if (cleanup && confirmationId !== undefined && typeof confirmationId !== "string") {
+      return worktreeError(c, invalidWorktreeArgument("confirmationId 必须为字符串。"));
+    }
+    const res = await runner.finalizeRun({
+      runId: c.req.param("runId"), action,
+      instruction: typeof instruction === "string" ? instruction : undefined,
+      force,
+      ...(cleanup && typeof confirmationId === "string" ? { confirmationId } : {}),
+    });
+    return c.json({ ...res, rooms: kernel.listRooms() }, res.statusCode as 200);
+  });
+}
+
+function worktreeError(c: Context, error: unknown) {
+  const failure = error instanceof WorktreeRequestError ? error : gitProbeFailed();
+  return c.json(failure.toResponse(), failure.status);
+}
+
+export function mountWorkflowWorktreeRoutes(app: Hono, health: WorkflowWorktreeHealth): void {
+  app.get("/api/workflows/worktrees", async (c) => {
+    c.header("Cache-Control", "no-store");
+    try { return c.json(await health.overview(c.req.query("projectRoot"))); }
+    catch (error) { return worktreeError(c, error); }
+  });
+  app.get("/api/workflows/runs/:runId/worktrees", async (c) => {
+    c.header("Cache-Control", "no-store");
+    try { return c.json(await health.details(c.req.param("runId"))); }
+    catch (error) { return worktreeError(c, error); }
+  });
+  app.get("/api/workflows/runs/:runId/worktrees/:role/diff", async (c) => {
+    c.header("Cache-Control", "no-store");
+    try { return c.json(await health.diff(c.req.param("runId"), c.req.param("role"), c.req.query("file"))); }
+    catch (error) { return worktreeError(c, error); }
+  });
+  app.post("/api/workflows/worktrees/cleanup-orphan", async (c) => {
+    c.header("Cache-Control", "no-store");
+    try {
+      const body: unknown = await c.req.json().catch(() => undefined);
+      if (!body || typeof body !== "object" || Array.isArray(body)) throw invalidWorktreeArgument("请求体必须为 JSON 对象。");
+      const { projectRoot, targetPath, force, confirmationId } = body as Record<string, unknown>;
+      if (force !== undefined && typeof force !== "boolean") throw invalidWorktreeArgument("force 必须为布尔值。");
+      if (confirmationId !== undefined && typeof confirmationId !== "string") {
+        throw invalidWorktreeArgument("confirmationId 必须为字符串。");
+      }
+      return c.json(await health.cleanupOrphan(projectRoot, targetPath, force, confirmationId));
+    } catch (error) { return worktreeError(c, error); }
   });
 }
 

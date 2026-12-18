@@ -5,7 +5,6 @@ import {
   ChevronRight,
   Copy,
   ExternalLink,
-  FolderGit2,
   Loader2,
   Pause,
   Play,
@@ -58,6 +57,17 @@ import {
   type WorkflowGateChoiceCompat,
   type WorkflowStageLivePatch,
 } from "./workflow-view-helpers";
+import { copyWorkflowText, WorkflowDisplayTitle } from "./WorkflowDisplayTitle";
+import { isCleanupAllowedForRunStatus, WorktreeStatusCard } from "./WorktreeStatusCard";
+import {
+  cleanupRequestSignal,
+  extractCleanupConfirmation,
+  useWorktreeCleanupRequest,
+  type CleanupConfirmation,
+} from "./worktree-cleanup";
+import {
+  formatWorktreeErrorMessage,
+} from "./WorktreeDiffPreview";
 
 export interface WorkflowRunDetailBodyProps {
   run: WorkflowRunState;
@@ -70,62 +80,24 @@ export interface WorkflowRunDetailBodyProps {
   focusSectionSeq?: number;
   onOpenStageSubRoom: (subRoomId: string) => void;
   onRefreshRuns: () => Promise<void>;
+  onWorktreesMutated?: (runId: string) => void;
+  worktreeRefreshSeq?: number;
   onRoomsUpdated?: (rooms: VirtualRoom[]) => void;
   onNotice?: (message: string) => void;
 }
 
-export interface PendingCleanupConfirm {
+export interface PendingCleanupConfirm extends CleanupConfirmation {
   runId: string;
-  warnings: string[];
-}
-
-export function extractCleanupConfirmationWarnings(
-  err: unknown,
-): string[] | null {
-  const fromPayload = (payload: unknown): string[] | null => {
-    if (!payload || typeof payload !== "object") return null;
-    const obj = payload as {
-      requiresConfirmation?: boolean;
-      warnings?: unknown;
-      message?: unknown;
-    };
-    if (!obj.requiresConfirmation) return null;
-    if (Array.isArray(obj.warnings) && obj.warnings.length > 0) {
-      return obj.warnings.map((w) => String(w));
-    }
-    if (typeof obj.message === "string" && obj.message.trim()) {
-      return [obj.message];
-    }
-    return ["检测到未提交或未合并改动，请确认后再强制清理 worktree。"];
-  };
-
-  if (err && typeof err === "object" && "payload" in err) {
-    const payloadWarnings = fromPayload((err as { payload?: unknown }).payload);
-    if (payloadWarnings) return payloadWarnings;
-  }
-
-  const msg = err instanceof Error ? err.message : String(err);
-  try {
-    const parsedWarnings = fromPayload(JSON.parse(msg));
-    if (parsedWarnings) return parsedWarnings;
-  } catch {
-    // non-JSON error message; fall through to substring check
-  }
-  if (msg.includes("未提交/未合并")) {
-    return [msg];
-  }
-  return null;
 }
 
 export function canSubmitForcedCleanup(
   activeRunId: string,
-  cleanupConfirm: PendingCleanupConfirm | null,
-  confirmRunId?: string,
+  confirmation: PendingCleanupConfirm | null,
+  displayed: PendingCleanupConfirm | undefined,
 ): boolean {
-  if (!cleanupConfirm) return false;
-  if (cleanupConfirm.runId !== activeRunId) return false;
-  if (confirmRunId !== undefined && confirmRunId !== activeRunId) return false;
-  return true;
+  return Boolean(confirmation?.runId === activeRunId &&
+    displayed?.runId === activeRunId &&
+    displayed.confirmationId === confirmation.confirmationId);
 }
 
 interface PreparedInterventionReceipt {
@@ -148,6 +120,8 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
   focusSectionSeq = 0,
   onOpenStageSubRoom,
   onRefreshRuns,
+  onWorktreesMutated,
+  worktreeRefreshSeq = 0,
   onRoomsUpdated,
   onNotice,
 }) => {
@@ -238,6 +212,18 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
   const [showRequestChanges, setShowRequestChanges] = useState(false);
   const [requestChangesText, setRequestChangesText] = useState("");
   const [cleanupConfirm, setCleanupConfirm] = useState<PendingCleanupConfirm | null>(null);
+  const { backend, frontend } = run.worktrees;
+  const cleanupAllowed = isCleanupAllowedForRunStatus(run.status) &&
+    (backend?.status === "active" || frontend?.status === "active");
+  const cleanupTarget = JSON.stringify([
+    run.runId, run.projectRoot, cleanupAllowed, backend?.path, backend?.branch, frontend?.path, frontend?.branch,
+  ]);
+  const cleanupRequest = useWorktreeCleanupRequest(cleanupTarget);
+  useEffect(() => {
+    setCleanupConfirm(null);
+    setBusyAction((current) => current === "finalize:cleanup_worktrees" ? null : current);
+  }, [cleanupTarget]);
+  const [worktreeRevision, setWorktreeRevision] = useState(0);
   const [expandedStageAttempts, setExpandedStageAttempts] = useState<Record<string, boolean>>({});
   const [showReviewHistory, setShowReviewHistory] = useState(false);
   const [showBotInterventions, setShowBotInterventions] = useState(() =>
@@ -354,8 +340,7 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
 
   const copyText = useCallback(
     (text: string, label: string) => {
-      navigator.clipboard?.writeText(text).catch(() => {});
-      onNotice?.(`已复制${label}：${text}`);
+      void copyWorkflowText(text, label, true, onNotice);
     },
     [onNotice],
   );
@@ -693,60 +678,64 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
   const handleFinalize = useCallback(
     async (
       action: "mark_done" | "request_changes" | "cleanup_worktrees",
-      opts?: { instruction?: string; force?: boolean; confirmRunId?: string },
+      opts?: { instruction?: string; confirmation?: PendingCleanupConfirm },
     ) => {
       const requestRunId = run.runId;
-      if (
-        action === "cleanup_worktrees" &&
-        opts?.force &&
-        !canSubmitForcedCleanup(requestRunId, cleanupConfirm, opts.confirmRunId)
-      ) {
-        setCleanupConfirm(null);
-        return;
-      }
+      const isCleanup = action === "cleanup_worktrees";
+      if (isCleanup && (!cleanupAllowed || (opts?.confirmation &&
+          !canSubmitForcedCleanup(requestRunId, cleanupConfirm, opts.confirmation)))) return;
+      const request = isCleanup ? cleanupRequest.begin() : null;
+      if (isCleanup && !request) return;
+      const isCurrent = () => isStillCurrentRun(requestRunId) &&
+        (!request || cleanupRequest.isCurrent(request));
+      const refreshWorktrees = () => {
+        setWorktreeRevision((rev) => rev + 1);
+        onWorktreesMutated?.(requestRunId);
+      };
+      if (isCleanup) setCleanupConfirm(null);
       setBusyAction(`finalize:${action}`);
       setActionError(null);
       try {
         const res = await api.finalizeWorkflowRun(requestRunId, {
           action,
           instruction: opts?.instruction,
-          force: opts?.force,
-        });
+          force: isCleanup ? Boolean(opts?.confirmation) : undefined,
+          confirmationId: opts?.confirmation?.confirmationId,
+        }, request ? { signal: cleanupRequestSignal(request) } : undefined);
+        if (!isCurrent()) return;
         if (res.rooms) onRoomsUpdated?.(res.rooms);
-        if (!isStillCurrentRun(requestRunId)) return;
-        if (res.requiresConfirmation) {
-          setCleanupConfirm({
-            runId: requestRunId,
-            warnings: res.warnings || [res.message],
-          });
-        } else if (!res.ok) {
+        if (!res.ok) {
           setActionError(res.message || "操作失败");
-        } else {
-          setCleanupConfirm(null);
-          setShowRequestChanges(false);
-          setRequestChangesText("");
-          onNotice?.(res.message);
-          await onRefreshRuns();
+          return;
         }
+        setCleanupConfirm(null);
+        setShowRequestChanges(false);
+        setRequestChangesText("");
+        onNotice?.(res.message);
+        if (isCleanup) refreshWorktrees();
+        await onRefreshRuns();
       } catch (err) {
-        if (!isStillCurrentRun(requestRunId)) return;
-        const msg = err instanceof Error ? err.message : String(err);
-        const warnings =
-          action === "cleanup_worktrees" && !opts?.force
-            ? extractCleanupConfirmationWarnings(err)
-            : null;
-        if (warnings) {
-          setCleanupConfirm({ runId: requestRunId, warnings });
+        if (!isCurrent()) return;
+        const confirmation = isCleanup ? extractCleanupConfirmation(err) : null;
+        if (confirmation) {
+          setCleanupConfirm({ runId: requestRunId, ...confirmation });
+        } else if (isCleanup) {
+          setActionError(formatWorktreeErrorMessage(err, true));
+          refreshWorktrees();
+          await onRefreshRuns();
         } else {
-          setActionError(msg);
+          setActionError(err instanceof Error ? err.message : String(err));
         }
       } finally {
-        if (isStillCurrentRun(requestRunId)) {
+        if ((!request || cleanupRequest.finish(request)) && isStillCurrentRun(requestRunId)) {
           setBusyAction(null);
         }
       }
     },
-    [run.runId, cleanupConfirm, isStillCurrentRun, onRoomsUpdated, onNotice, onRefreshRuns],
+    [
+      run.runId, cleanupAllowed, cleanupConfirm, cleanupRequest, isStillCurrentRun,
+      onRoomsUpdated, onNotice, onWorktreesMutated, onRefreshRuns,
+    ],
   );
 
   const { latestReview, p0Count, p1Count, p2Count } = getLatestReviewCounts(run);
@@ -923,46 +912,50 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
       {showOverviewHeader ? (
         <div className="space-y-2 rounded-xl border border-slate-200 bg-white p-3">
           <div className="flex items-start justify-between gap-2">
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="font-mono text-[11px] font-semibold text-slate-700">
-                  {run.runId}
-                </span>
-                <span
-                  className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${runStatusBadge(run.status, run.activeGate).className}`}
-                >
-                  {runStatusBadge(run.status, run.activeGate).label}
-                </span>
-                {isWaitingHostVerification && !isConvergenceFuse && (
-                  <span className="rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[10px] font-medium text-indigo-700">
-                    待宿主验证
-                  </span>
-                )}
-                {isWaitingBotIntervention && botInterventionQuota && !isConvergenceFuse && (
-                  <span
-                    className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${
-                      botInterventionQuota.humanTakeover
-                        ? "border-rose-200 bg-rose-50 text-rose-700"
-                        : "border-sky-200 bg-sky-50 text-sky-700"
-                    }`}
-                  >
-                    {formatBotInterventionBadgeLabel(botInterventionQuota, true)}
-                  </span>
-                )}
-                <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] text-slate-600">
-                  {run.profileName}
-                </span>
-                <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] text-slate-600">
-                  第 {run.currentRound}/{run.options.maxRounds} 轮
-                </span>
-                <span
-                  data-testid="workflow-fuse-progress"
-                  className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] text-slate-600"
-                >
-                  {formatConvergenceFuseProgress(convergenceFuse, true)}
-                </span>
-              </div>
-              <div className="mt-1.5 text-xs font-medium text-slate-800">{run.task}</div>
+            <div className="min-w-0 flex-1">
+              <WorkflowDisplayTitle
+                run={run}
+                size="detail"
+                expanded
+                onNotice={onNotice}
+                badges={
+                  <>
+                    <span
+                      className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${runStatusBadge(run.status, run.activeGate).className}`}
+                    >
+                      {runStatusBadge(run.status, run.activeGate).label}
+                    </span>
+                    {isWaitingHostVerification && !isConvergenceFuse && (
+                      <span className="rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[10px] font-medium text-indigo-700">
+                        待宿主验证
+                      </span>
+                    )}
+                    {isWaitingBotIntervention && botInterventionQuota && !isConvergenceFuse && (
+                      <span
+                        className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                          botInterventionQuota.humanTakeover
+                            ? "border-rose-200 bg-rose-50 text-rose-700"
+                            : "border-sky-200 bg-sky-50 text-sky-700"
+                        }`}
+                      >
+                        {formatBotInterventionBadgeLabel(botInterventionQuota, true)}
+                      </span>
+                    )}
+                    <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] text-slate-600">
+                      {run.profileName}
+                    </span>
+                    <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] text-slate-600">
+                      第 {run.currentRound}/{run.options.maxRounds} 轮
+                    </span>
+                    <span
+                      data-testid="workflow-fuse-progress"
+                      className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] text-slate-600"
+                    >
+                      {formatConvergenceFuseProgress(convergenceFuse, true)}
+                    </span>
+                  </>
+                }
+              />
             </div>
             <div className="flex shrink-0 items-center gap-1">
               {run.status === "running" && (
@@ -1031,7 +1024,7 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
             </div>
           </div>
 
-          {/* Latest review severity pills & worktree copy */}
+          {/* Latest review severity pills */}
           <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px]">
             <span className="rounded bg-red-50 px-1.5 py-0.5 font-mono text-[10px] text-red-700">
               P0: {p0Count}
@@ -1042,31 +1035,15 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
             <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-600">
               P2: {p2Count}
             </span>
-            {run.worktrees.backend && (
-              <button
-                type="button"
-                onClick={() => copyText(run.worktrees.backend!.path, "后端 worktree")}
-                className="inline-flex items-center gap-1 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600 hover:bg-slate-200"
-                title={run.worktrees.backend.path}
-              >
-                <FolderGit2 className="h-3 w-3" />
-                后端 WT
-                <Copy className="h-2.5 w-2.5" />
-              </button>
-            )}
-            {run.worktrees.frontend && (
-              <button
-                type="button"
-                onClick={() => copyText(run.worktrees.frontend!.path, "前端 worktree")}
-                className="inline-flex items-center gap-1 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600 hover:bg-slate-200"
-                title={run.worktrees.frontend.path}
-              >
-                <FolderGit2 className="h-3 w-3" />
-                前端 WT
-                <Copy className="h-2.5 w-2.5" />
-              </button>
-            )}
           </div>
+
+          <WorktreeStatusCard
+            run={run}
+            worktreeRevision={worktreeRevision + worktreeRefreshSeq}
+            busyCleanup={busyAction !== null}
+            onCopy={copyText}
+            onRequestCleanup={() => void handleFinalize("cleanup_worktrees")}
+          />
 
           {run.status === "paused" && run.pauseReason && (
             <div className="rounded-lg bg-slate-100 px-2.5 py-1.5 text-[11px] text-slate-600">
@@ -1086,49 +1063,34 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
           run.options.worktreeDegradedReason ||
           (run.status === "paused" && run.pauseReason) ||
           run.projectRoot) && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-slate-50/80 px-3 py-2 text-[11px]">
-            <div className="flex min-w-0 flex-wrap items-center gap-2">
-              {run.projectRoot && (
-                <button
-                  type="button"
-                  onClick={() => copyText(run.projectRoot, "项目路径")}
-                  className="inline-flex max-w-[320px] items-center gap-1 rounded bg-white px-2 py-0.5 font-mono text-[10px] text-slate-600 ring-1 ring-slate-200/80 hover:bg-slate-100"
-                  title={run.projectRoot}
-                >
-                  <span className="truncate">{run.projectRoot}</span>
-                  <Copy className="h-2.5 w-2.5 shrink-0 text-slate-400" />
-                </button>
-              )}
-              {run.worktrees.backend && (
-                <button
-                  type="button"
-                  onClick={() => copyText(run.worktrees.backend!.path, "后端 worktree")}
-                  className="inline-flex items-center gap-1 rounded bg-white px-2 py-0.5 text-[10px] text-slate-600 ring-1 ring-slate-200/80 hover:bg-slate-100"
-                  title={run.worktrees.backend.path}
-                >
-                  <FolderGit2 className="h-3 w-3" />
-                  后端 WT
-                  <Copy className="h-2.5 w-2.5 text-slate-400" />
-                </button>
-              )}
-              {run.worktrees.frontend && (
-                <button
-                  type="button"
-                  onClick={() => copyText(run.worktrees.frontend!.path, "前端 worktree")}
-                  className="inline-flex items-center gap-1 rounded bg-white px-2 py-0.5 text-[10px] text-slate-600 ring-1 ring-slate-200/80 hover:bg-slate-100"
-                  title={run.worktrees.frontend.path}
-                >
-                  <FolderGit2 className="h-3 w-3" />
-                  前端 WT
-                  <Copy className="h-2.5 w-2.5 text-slate-400" />
-                </button>
-              )}
-              {run.status === "paused" && run.pauseReason && (
-                <span className="rounded bg-slate-200/70 px-2 py-0.5 text-[10px] text-slate-700">
-                  暂停原因：{run.pauseReason}
-                </span>
-              )}
-            </div>
+          <div className="space-y-2 rounded-xl border border-slate-200/80 bg-slate-50/80 px-3 py-2 text-[11px]">
+            {(run.projectRoot || (run.status === "paused" && run.pauseReason)) && (
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                {run.projectRoot && (
+                  <button
+                    type="button"
+                    onClick={() => copyText(run.projectRoot, "项目路径")}
+                    className="inline-flex max-w-[320px] items-center gap-1 rounded bg-white px-2 py-0.5 font-mono text-[10px] text-slate-600 ring-1 ring-slate-200/80 hover:bg-slate-100"
+                    title={run.projectRoot}
+                  >
+                    <span className="truncate">{run.projectRoot}</span>
+                    <Copy className="h-2.5 w-2.5 shrink-0 text-slate-400" />
+                  </button>
+                )}
+                {run.status === "paused" && run.pauseReason && (
+                  <span className="rounded bg-slate-200/70 px-2 py-0.5 text-[10px] text-slate-700">
+                    暂停原因：{run.pauseReason}
+                  </span>
+                )}
+              </div>
+            )}
+            <WorktreeStatusCard
+              run={run}
+              worktreeRevision={worktreeRevision + worktreeRefreshSeq}
+              busyCleanup={busyAction !== null}
+              onCopy={copyText}
+              onRequestCleanup={() => void handleFinalize("cleanup_worktrees")}
+            />
             {run.options.worktreeDegradedReason && (
               <div className="w-full rounded-lg bg-amber-50 px-2.5 py-1 text-[10.5px] text-amber-800">
                 已降级主工作区串行：{run.options.worktreeDegradedReason}
@@ -2214,7 +2176,7 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
               className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] text-slate-700 hover:bg-slate-50"
             >
               <Trash2 className="h-3 w-3" />
-              清理 worktree
+              清理 worktree（全部角色）
             </button>
           </div>
 
@@ -2278,7 +2240,7 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
         (run.worktrees.backend?.status === "active" ||
           run.worktrees.frontend?.status === "active") && (
           <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs">
-            <span className="text-slate-600">当前 run 仍保留独立 worktree 现场</span>
+            <span className="text-slate-600">当前 run 仍保留独立 worktree 现场（清理将移除全部活跃角色的 worktree）</span>
             <button
               type="button"
               disabled={busyAction !== null}
@@ -2286,15 +2248,15 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
               className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100"
             >
               <Trash2 className="h-3 w-3" />
-              清理 worktree 现场
+              清理 worktree 现场（全部角色）
             </button>
           </div>
         )}
 
       {/* Cleanup force confirmation */}
-      {cleanupConfirm && cleanupConfirm.runId === run.runId && (
+      {cleanupAllowed && cleanupConfirm && cleanupConfirm.runId === run.runId && (
         <div className="space-y-2 rounded-xl border border-red-300 bg-red-50 p-3 text-xs text-red-800">
-          <div className="font-semibold">清理前安全告警（未提交/未合并内容）：</div>
+          <div className="font-semibold">清理前安全告警（将移除全部活跃角色 worktree，以下为未提交/未合并内容）：</div>
           <ul className="list-disc space-y-0.5 pl-4 text-[11px]">
             {cleanupConfirm.warnings.map((w, i) => (
               <li key={i}>{w}</li>
@@ -2313,13 +2275,12 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
               disabled={busyAction !== null}
               onClick={() =>
                 void handleFinalize("cleanup_worktrees", {
-                  force: true,
-                  confirmRunId: cleanupConfirm.runId,
+                  confirmation: cleanupConfirm,
                 })
               }
               className="rounded bg-red-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-red-700"
             >
-              我已确认，强制清理 worktree
+              我已确认，强制清理 worktree（全部角色）
             </button>
           </div>
         </div>

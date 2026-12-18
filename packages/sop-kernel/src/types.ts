@@ -1236,6 +1236,8 @@ export interface WorkflowRunState {
   runId: string;
   revision: number;
   proposalId?: string;
+  title?: string;
+  proposalTitle?: string;
   projectRoomId: string;
   projectSlug: string;
   projectRoot: string;
@@ -1269,18 +1271,127 @@ export interface WorkflowRunState {
   updatedAt: string;
 }
 
+export interface WorkflowRunView extends WorkflowRunState {
+  displayTitle: string;
+  proposalPath?: string;
+}
+
+export type WorktreeRole = "backend" | "frontend";
+
+export type WorktreeHealthState =
+  | "running"
+  | "awaiting_merge"
+  | "merged_cleanable"
+  | "stale_dirty"
+  | "missing_dir";
+
+export interface CommitInfo {
+  hash: string;
+  shortHash: string;
+  subject: string;
+  committedAt: string;
+}
+
+export interface TrunkCommit extends CommitInfo {
+  behindMainCount: number | null;
+}
+
+export interface ChangedFile {
+  path: string;
+  status: "M" | "A" | "D" | "?";
+  additions: number | null;
+  deletions: number | null;
+}
+
+export interface WorktreeItem {
+  runId: string;
+  displayTitle: string;
+  proposalTitle?: string;
+  proposalId?: string;
+  projectRoomId: string;
+  runStatus: WorkflowRunStatus;
+  stageSubRoomId: string | null;
+  role: WorktreeRole;
+  branch: string;
+  path: string;
+  exists: boolean;
+  registeredInGit: boolean;
+  baseCommit: CommitInfo | null;
+  headCommit: CommitInfo | null;
+  aheadCount: number | null;
+  behindMainCount: number | null;
+  dirtyCount: number | null;
+  changedFiles: ChangedFile[];
+  overlappingFiles: string[];
+  healthState: WorktreeHealthState;
+}
+
+export interface WorktreeOrphan {
+  kind: "untracked_git_worktree" | "empty_residual_dir";
+  path: string;
+  branch: string | null;
+}
+
+export interface WorktreeProjectSnapshot {
+  projectRoot: string;
+  projectSlug: string;
+  mainRepo: { branch: string | null; headCommit: CommitInfo | null; mainDirtyCount: number | null };
+  trunkCommits: TrunkCommit[];
+  items: WorktreeItem[];
+  orphans: WorktreeOrphan[];
+  warnings: string[];
+}
+
+export interface WorktreeOverviewResponse {
+  generatedAt: string;
+  projects: WorktreeProjectSnapshot[];
+}
+
+export interface RunWorktreesResponse {
+  generatedAt: string;
+  runId: string;
+  projectRoot: string;
+  items: WorktreeItem[];
+  warnings: string[];
+}
+
+export interface WorktreeDiffResponse {
+  runId: string;
+  role: WorktreeRole;
+  file: string | null;
+  diff: string;
+  truncated: boolean;
+  binary: boolean;
+}
+
+export interface WorktreeError {
+  ok: false;
+  code: string;
+  message: string;
+  requiresConfirmation?: boolean;
+  confirmationId?: string;
+  warnings?: string[];
+}
+
+export interface WorktreeCleanupResponse {
+  ok: true;
+  removedPath: string;
+  kind: WorktreeOrphan["kind"];
+  warnings: string[];
+}
+
 export type WorkflowStreamEvent =
   | {
       type: "workflow_snapshot";
       revision: number;
-      runs: WorkflowRunState[];
+      runs: WorkflowRunView[];
     }
   | {
       type: "workflow_run_updated";
       revision: number;
       runId: string;
       projectRoomId: string;
-      run: WorkflowRunState;
+      run: WorkflowRunView;
     }
   | {
       type: "workflow_stage_live";

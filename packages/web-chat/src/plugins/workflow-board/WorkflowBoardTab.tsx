@@ -7,7 +7,12 @@ import {
   type WorkflowProfilesFile,
   type WorkflowRunState,
 } from "../../api";
-import { compareWorkflowRuns, isWorkflowNeedsHuman } from "../../utils/workflow-overview-model";
+import {
+  compareWorkflowRuns,
+  formatWorkflowDisplayLabel,
+  isWorkflowNeedsHuman,
+  resolveWorkflowDisplayMeta,
+} from "../../utils/workflow-overview-model";
 import {
   ACTIVE_WORKFLOW_STATUSES,
   DEFAULT_MAX_CONSECUTIVE_STAGNANT_BOT_INTERVENTIONS,
@@ -78,6 +83,7 @@ export const WorkflowBoardTab: React.FC<{
 
   // Start form state
   const [formProjectRoot, setFormProjectRoot] = useState("");
+  const [formTitle, setFormTitle] = useState("");
   const [formTask, setFormTask] = useState("");
   const [formConstraints, setFormConstraints] = useState("");
   const [formProfile, setFormProfile] = useState("default");
@@ -161,10 +167,12 @@ export const WorkflowBoardTab: React.FC<{
     setStarting(true);
     setStartError(null);
     try {
+      const trimmedTitle = formTitle.trim();
       const res = await api.startWorkflowRun({
         projectRoomId: projectRoom.id,
         projectRoot: root,
         task,
+        ...(trimmedTitle ? { title: trimmedTitle } : {}),
         constraints: formConstraints.trim() || undefined,
         profile: formProfile,
         useWorktree: formUseWorktree,
@@ -178,9 +186,10 @@ export const WorkflowBoardTab: React.FC<{
       if (res.rooms) onRoomsUpdated?.(res.rooms);
       setSelectedRunId(res.run.runId);
       setShowStartForm(false);
+      setFormTitle("");
       setFormTask("");
       setFormConstraints("");
-      onNotice?.(`已启动工作流 ${res.run.runId}`);
+      onNotice?.(`已启动工作流 ${formatWorkflowDisplayLabel(res.run)}`);
       await onRefreshRuns();
     } catch (err) {
       setStartError(err instanceof Error ? err.message : String(err));
@@ -190,6 +199,7 @@ export const WorkflowBoardTab: React.FC<{
   }, [
     projectRoom,
     formProjectRoot,
+    formTitle,
     formTask,
     formConstraints,
     formProfile,
@@ -261,18 +271,19 @@ export const WorkflowBoardTab: React.FC<{
               const convergenceFuse = getWorkflowConvergenceFuseInfo(run);
               const isFuseTriggered = convergenceFuse.triggered && !needsHuman;
               const isAutoBotGate = run.status === "waiting_gate" && !needsHuman;
+              const displayMeta = resolveWorkflowDisplayMeta(run);
               return (
                 <button
                   key={run.runId}
                   type="button"
                   title={
                     isFuseTriggered
-                      ? `防烧光收口审查中 · ${formatConvergenceFuseProgress(convergenceFuse, true)}`
+                      ? `${displayMeta.displayTitle} · 防烧光收口审查中 · ${formatConvergenceFuseProgress(convergenceFuse, true)}`
                       : waitingHost
-                        ? HOST_VERIFICATION_READY_HINT_ZH
+                        ? `${displayMeta.displayTitle} · ${HOST_VERIFICATION_READY_HINT_ZH}`
                         : waitingBotIntervention && botInterventionQuota
-                          ? formatBotInterventionBadgeLabel(botInterventionQuota, true)
-                          : run.task
+                          ? `${displayMeta.displayTitle} · ${formatBotInterventionBadgeLabel(botInterventionQuota, true)}`
+                          : `${displayMeta.displayTitle} (${run.runId})`
                   }
                   onClick={() => setSelectedRunId(run.runId)}
                   className={`flex shrink-0 items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] transition-colors ${
@@ -292,8 +303,12 @@ export const WorkflowBoardTab: React.FC<{
                             : "bg-amber-400"
                     }`}
                   />
-                  <span className="font-mono text-[10px]">#{run.runId.slice(-4)}</span>
-                  <span className="max-w-[110px] truncate">{run.task}</span>
+                  <span className="max-w-[140px] truncate font-medium">
+                    {displayMeta.displayTitle}
+                  </span>
+                  <span className="font-mono text-[9.5px] text-slate-400">
+                    #{displayMeta.shortRunId}
+                  </span>
                   {isFuseTriggered && (
                     <span className="rounded bg-slate-200 px-1 py-0.2 text-[9.5px] font-medium text-slate-700">
                       防烧光收口
@@ -356,11 +371,14 @@ export const WorkflowBoardTab: React.FC<{
                 className="ml-auto shrink-0 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-600 outline-none focus:border-emerald-400"
               >
                 <option value="">历史记录 ({historyRuns.length})</option>
-                {historyRuns.map((r) => (
-                  <option key={r.runId} value={r.runId}>
-                    [{runStatusBadge(r.status, r.activeGate).label}] #{r.runId.slice(-4)} {r.task.slice(0, 22)}
-                  </option>
-                ))}
+                {historyRuns.map((r) => {
+                  const meta = resolveWorkflowDisplayMeta(r);
+                  return (
+                    <option key={r.runId} value={r.runId}>
+                      [{runStatusBadge(r.status, r.activeGate).label}] {meta.displayTitle} (#{meta.shortRunId})
+                    </option>
+                  );
+                })}
               </select>
             )}
           </div>
@@ -387,6 +405,20 @@ export const WorkflowBoardTab: React.FC<{
                 onChange={(e) => setFormProjectRoot(e.target.value)}
                 placeholder="/home/martin/tedcub"
                 className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono text-xs outline-none focus:border-emerald-400"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <label className="block text-[11px] text-slate-600">
+                工作流短标题（可选，10–24 字）
+              </label>
+              <input
+                type="text"
+                aria-label="工作流短标题"
+                maxLength={40}
+                value={formTitle}
+                onChange={(e) => setFormTitle(e.target.value)}
+                placeholder="留空时自动从提案或任务描述提炼短标题"
+                className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs outline-none focus:border-emerald-400"
               />
             </div>
             <div className="space-y-1.5">

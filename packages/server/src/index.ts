@@ -73,7 +73,7 @@ import { SleepGuard, type GlobalSleepGuardMode } from "./sleep-guard.js";
 import { SquadPipelineRunner } from "./squad-runner.js";
 import { deliverGateDecision, WorkflowGateWakeQueue } from "./workflow-gate-wake.js";
 import { WorkflowRunner } from "./workflow-runner.js";
-import { mountWorkflowLongTaskRoutes, mountWorkflowStartRoute } from "./workflow-http.js";
+import { mountWorkflowFinalizeRoute, mountWorkflowLongTaskRoutes, mountWorkflowStartRoute, mountWorkflowWorktreeRoutes } from "./workflow-http.js";
 import {
   extractClientKeyForRateLimit,
   isAllowedLocalOrLanOrigin,
@@ -2618,25 +2618,8 @@ app.post("/api/workflows/runs/:runId/stop", async (c) => {
   return c.json({ ...res, rooms: kernel.listRooms() }, res.statusCode as 200);
 });
 
-app.post("/api/workflows/runs/:runId/finalize", async (c) => {
-  const runId = c.req.param("runId");
-  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
-  const action = body.action;
-  if (action !== "mark_done" && action !== "request_changes" && action !== "cleanup_worktrees") {
-    return c.json(
-      { ok: false, error: "action must be mark_done, request_changes, or cleanup_worktrees" },
-      400,
-    );
-  }
-  const res = await workflowRunner.finalizeRun({
-    runId,
-    action,
-    instruction: typeof body.instruction === "string" ? body.instruction : undefined,
-    force: Boolean(body.force),
-  });
-  return c.json({ ...res, rooms: kernel.listRooms() }, res.statusCode as 200);
-});
-
+mountWorkflowFinalizeRoute(app, workflowRunner, kernel);
+mountWorkflowWorktreeRoutes(app, workflowRunner.worktreeHealth);
 mountWorkflowLongTaskRoutes(app, workflowRunner);
 
 app.get("/api/workflows/events", (c) => {

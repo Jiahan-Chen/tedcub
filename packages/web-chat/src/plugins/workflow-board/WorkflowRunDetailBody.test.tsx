@@ -21,8 +21,8 @@ import { WorkflowBoardTab } from "./WorkflowBoardTab";
 import {
   WorkflowRunDetailBody,
   canSubmitForcedCleanup,
-  extractCleanupConfirmationWarnings,
 } from "./WorkflowRunDetailBody";
+import { extractCleanupConfirmation } from "./worktree-cleanup";
 import {
   formatBotInterventionBadgeLabel,
   getBotInterventionQuota,
@@ -385,6 +385,8 @@ function withMiniDom<T>(fn: (doc: MiniDocument, container: MiniElement) => Promi
   const win: Record<string, unknown> = {
     document: doc,
     navigator: nav,
+    setTimeout,
+    clearTimeout,
     addEventListener: () => {},
     removeEventListener: () => {},
     dispatchEvent: () => true,
@@ -553,38 +555,76 @@ const PROJECT_ROOM: VirtualRoom = {
 // Tests
 // ---------------------------------------------------------------------------
 
-test("canSubmitForcedCleanup and extractCleanupConfirmationWarnings enforce strict runId binding", () => {
-  assert.equal(canSubmitForcedCleanup("wf_b", null), false);
-  assert.equal(
-    canSubmitForcedCleanup("wf_b", { runId: "wf_a", warnings: ["A dirty"] }),
-    false,
-  );
-  assert.equal(
-    canSubmitForcedCleanup("wf_b", { runId: "wf_b", warnings: ["B dirty"] }, "wf_a"),
-    false,
-  );
-  assert.equal(
-    canSubmitForcedCleanup("wf_b", { runId: "wf_b", warnings: ["B dirty"] }, "wf_b"),
-    true,
-  );
+test("workflow detail title reports clipboard failure and writes the ID only once on success", async () => {
+  await withMiniDom(async (_doc, container) => {
+    const notices: string[] = [];
+    const writes: string[] = [];
+    const run = makeCleanableRun("wf_copy", "测试复制", "2026-12-18T08:00:00Z");
+    const root = createRoot(container as unknown as Element);
+    const navigatorWithClipboard = globalThis.navigator as unknown as {
+      clipboard?: { writeText(value: string): Promise<void> };
+    };
+    try {
+      await act(async () => {
+        root.render(
+          <WorkflowRunDetailBody
+            run={run}
+            liveStageByKey={{}}
+            showOverviewHeader
+            onOpenStageSubRoom={() => {}}
+            onRefreshRuns={async () => {}}
+            onNotice={(message) => notices.push(message)}
+          />,
+        );
+      });
+      const button = findElementByAriaLabel(container, "复制 Run ID wf_copy");
+      assert.ok(button);
+      await act(async () => button.click());
+      assert.match(notices.at(-1) ?? "", /无法复制/);
 
-  const fromJson = extractCleanupConfirmationWarnings(
-    new Error(
-      JSON.stringify({
-        ok: false,
-        requiresConfirmation: true,
-        warnings: ["backend 有 2 个未提交文件"],
-      }),
-    ),
-  );
-  assert.deepEqual(fromJson, ["backend 有 2 个未提交文件"]);
+      navigatorWithClipboard.clipboard = {
+        writeText: async (value) => {
+          writes.push(value);
+          throw new Error("permission denied");
+        },
+      };
+      await act(async () => button.click());
+      assert.match(notices.at(-1) ?? "", /无法复制/);
+      assert.deepEqual(writes, ["wf_copy"]);
 
-  const fromText = extractCleanupConfirmationWarnings(
-    new Error("检测到未提交/未合并改动，禁止直接清理"),
-  );
-  assert.deepEqual(fromText, ["检测到未提交/未合并改动，禁止直接清理"]);
+      navigatorWithClipboard.clipboard = {
+        writeText: async (value) => { writes.push(value); },
+      };
+      await act(async () => button.click());
+      assert.match(notices.at(-1) ?? "", /已复制.*wf_copy/);
+      assert.deepEqual(writes, ["wf_copy", "wf_copy"]);
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+});
 
-  assert.equal(extractCleanupConfirmationWarnings(new Error("network timeout")), null);
+test("cleanup confirmation requires a structured 409 and strictly binds the displayed run and ID", () => {
+  const confirmation = { runId: "wf_b", confirmationId: "id-b", warnings: ["B dirty"] };
+  assert.equal(canSubmitForcedCleanup("wf_b", null, confirmation), false);
+  assert.equal(canSubmitForcedCleanup("wf_a", confirmation, confirmation), false);
+  assert.equal(canSubmitForcedCleanup("wf_b", confirmation, { ...confirmation, confirmationId: "old" }), false);
+  assert.equal(canSubmitForcedCleanup("wf_b", confirmation, confirmation), true);
+
+  const payload = {
+    code: "CONFIRMATION_REQUIRED",
+    requiresConfirmation: true,
+    confirmationId: "id-b",
+    warnings: ["B dirty"],
+  };
+  assert.deepEqual(extractCleanupConfirmation({ status: 409, payload }), { confirmationId: "id-b", warnings: ["B dirty"] });
+  for (const variant of [{ confirmationId: undefined }, { confirmationId: " " }, { warnings: [] },
+    { warnings: [1] }, { warnings: [" "] }, { requiresConfirmation: false }, { code: "TARGET_CHANGED" }]) {
+    assert.equal(extractCleanupConfirmation({ status: 409, payload: { ...payload, ...variant } }), null);
+  }
+  assert.equal(extractCleanupConfirmation({ status: 200, payload }), null);
+  assert.equal(extractCleanupConfirmation(new Error(JSON.stringify(payload))), null);
+  assert.equal(extractCleanupConfirmation(new Error("检测到未提交/未合并改动，禁止直接清理")), null);
 });
 
 test("WorkflowBoardTab isolates detail instances: delayed 409 from A after switching to B never surfaces A warnings or allows forced cleanup on B", async () => {
@@ -622,6 +662,8 @@ test("WorkflowBoardTab isolates detail instances: delayed 409 from A after switc
                 ok: false,
                 requiresConfirmation: true,
                 message: "B 存在未提交/未合并改动",
+                code: "CONFIRMATION_REQUIRED",
+                confirmationId: "board-b",
                 warnings: ["B-UNCOMMITTED-WARNING"],
               }),
               { status: 409, headers: { "Content-Type": "application/json" } },
@@ -682,6 +724,8 @@ test("WorkflowBoardTab isolates detail instances: delayed 409 from A after switc
               ok: false,
               requiresConfirmation: true,
               message: "A 存在未提交/未合并改动",
+              code: "CONFIRMATION_REQUIRED",
+              confirmationId: "board-a",
               warnings: ["A-UNCOMMITTED-WARNING"],
             }),
             { status: 409, headers: { "Content-Type": "application/json" } },
@@ -726,11 +770,12 @@ test("WorkflowBoardTab isolates detail instances: delayed 409 from A after switc
       assert.ok(forceBtnB, "expected force cleanup confirm button for run B");
       await act(async () => {
         forceBtnB.click();
+        forceBtnB.click();
       });
 
       assert.equal(finalizeCalls.length, 3);
       assert.equal(finalizeCalls[2].runId, "wf_run_bbbb");
-      assert.equal(finalizeCalls[2].body.force, true);
+      assert.deepEqual(finalizeCalls[2].body, { action: "cleanup_worktrees", force: true, confirmationId: "board-b" });
     } finally {
       if (root) {
         await act(async () => {
@@ -768,6 +813,8 @@ test("WorkflowRunDetailBody guards against delayed 409 even when parent reuses t
             ok: false,
             requiresConfirmation: true,
             message: "B 存在未提交/未合并改动",
+            code: "CONFIRMATION_REQUIRED",
+            confirmationId: "reuse-b",
             warnings: ["REUSE-B-WARNING"],
           }),
           { status: 409, headers: { "Content-Type": "application/json" } },
@@ -817,6 +864,8 @@ test("WorkflowRunDetailBody guards against delayed 409 even when parent reuses t
               ok: false,
               requiresConfirmation: true,
               message: "A 存在未提交/未合并改动",
+              code: "CONFIRMATION_REQUIRED",
+              confirmationId: "reuse-a",
               warnings: ["REUSE-A-WARNING"],
             }),
             { status: 409, headers: { "Content-Type": "application/json" } },
@@ -878,6 +927,8 @@ test("jsonFetch extracts human-readable message on 409 pause conflict while pres
           ok: false,
           requiresConfirmation: true,
           message: "检测到未提交改动",
+          code: "CONFIRMATION_REQUIRED",
+          confirmationId: "fetch-409",
           warnings: ["backend 存在未提交改动", "frontend 存在未合并提交"],
         }),
         { status: 409, headers: { "Content-Type": "application/json" } },
@@ -891,10 +942,10 @@ test("jsonFetch extracts human-readable message on 409 pause conflict while pres
     }
     assert.ok(caughtErr instanceof Error);
     assert.equal(caughtErr.message, "检测到未提交改动");
-    assert.deepEqual(extractCleanupConfirmationWarnings(caughtErr), [
-      "backend 存在未提交改动",
-      "frontend 存在未合并提交",
-    ]);
+    assert.deepEqual(extractCleanupConfirmation(caughtErr), {
+      confirmationId: "fetch-409",
+      warnings: ["backend 存在未提交改动", "frontend 存在未合并提交"],
+    });
   } finally {
     globalThis.fetch = origFetch;
   }
@@ -1960,6 +2011,7 @@ function createStrictWorkflowFetchMock(handlers: {
     "projectRoomId",
     "projectRoot",
     "task",
+    "title",
     "constraints",
     "proposalId",
     "profile",
@@ -3892,6 +3944,497 @@ test("Proposal 1322 repair: bot_intervention summarize requires non-empty reason
         },
       });
       assert.equal(refreshCount, 2);
+    } finally {
+      globalThis.fetch = origFetch;
+      if (root) {
+        await act(async () => {
+          root!.unmount();
+        });
+      }
+    }
+  });
+});
+
+test("Proposal 1136: WorkflowBoardTab submits optional title and WorkflowRunDetailBody Entry B lazily probes worktrees, Diff, and cleanup confirmation", async () => {
+  await withMiniDom(async (_doc, container) => {
+    const startPayloads: Array<Record<string, unknown>> = [];
+    const fetchUrls: string[] = [];
+    const notices: string[] = [];
+    const origFetch = globalThis.fetch;
+
+    const runA = {
+      ...makeCleanableRun("wf_20261218_1553_348d", "实施提案 20261218-1136：详细任务正文", "2026-12-18T15:53:00.000Z"),
+      projectRoomId: PROJECT_ROOM.id,
+      proposalId: "20261218-1136-tedcub-workflow-semantic-naming-and-worktree-viz",
+      title: "工作流语义命名与拓扑可视化",
+      displayTitle: "工作流语义命名与拓扑可视化",
+      proposalTitle: "Tedcub 工作流全链路语义命名与 Worktree 实时体检",
+      proposalPath: "/proposals/20261218-1136.md",
+    } as WorkflowRunState;
+
+    const runB = {
+      ...makeCleanableRun("wf_20261218_1600_9999", "另一条工作流任务", "2026-12-18T16:00:00.000Z"),
+      projectRoomId: PROJECT_ROOM.id,
+      displayTitle: "第二条工作流短标题",
+    } as WorkflowRunState;
+
+    let resolveSlowDiff: ((res: Response) => void) | null = null;
+    const finalizeBodies: Array<{ runId: string; body: Record<string, unknown> }> = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method || "GET").toUpperCase();
+      fetchUrls.push(`${method} ${url}`);
+
+      if (url === "/api/workflows/runs" && method === "POST") {
+        const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+        startPayloads.push(body);
+        return new Response(
+          JSON.stringify({
+            run: {
+              ...runA,
+              title: body.title,
+              displayTitle: body.title,
+            },
+          }),
+          { status: 201, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      if (url === "/api/workflows/runs/wf_20261218_1553_348d/worktrees" && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            generatedAt: "2026-12-18T08:05:00.000Z",
+            runId: "wf_20261218_1553_348d",
+            projectRoot: "/home/martin/tedcub",
+            warnings: [],
+            items: [
+              {
+                runId: "wf_20261218_1553_348d",
+                displayTitle: "工作流语义命名与拓扑可视化",
+                proposalTitle: "Tedcub 工作流全链路语义命名与 Worktree 实时体检",
+                proposalId: "20261218-1136-tedcub-workflow-semantic-naming-and-worktree-viz",
+                projectRoomId: PROJECT_ROOM.id,
+                runStatus: "done",
+                stageSubRoomId: "room_sub_be",
+                role: "backend",
+                branch: "wf/wf_20261218_1553_348d/backend",
+                path: "/tmp/wt/wf_20261218_1553_348d/backend",
+                exists: true,
+                registeredInGit: true,
+                baseCommit: {
+                  hash: "f9eee62000000000000000000000000000000000",
+                  shortHash: "f9eee62",
+                  subject: "feat: base",
+                  committedAt: "2026-12-18T07:00:00.000Z",
+                },
+                headCommit: {
+                  hash: "abc1234000000000000000000000000000000000",
+                  shortHash: "abc1234",
+                  subject: "feat: resolver",
+                  committedAt: "2026-12-18T08:00:00.000Z",
+                },
+                aheadCount: 2,
+                behindMainCount: null,
+                dirtyCount: 1,
+                changedFiles: [
+                  { path: "packages/server/src/z-other.ts", status: "M", additions: 10, deletions: 2 },
+                  { path: "packages/sop-kernel/src/types.ts", status: "M", additions: 25, deletions: 0 },
+                ],
+                overlappingFiles: ["packages/sop-kernel/src/types.ts"],
+                healthState: "awaiting_merge",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      if (
+        url ===
+          "/api/workflows/runs/wf_20261218_1553_348d/worktrees/backend/diff?file=packages%2Fsop-kernel%2Fsrc%2Ftypes.ts" &&
+        method === "GET"
+      ) {
+        return new Promise<Response>((resolve) => {
+          resolveSlowDiff = resolve;
+        });
+      }
+
+      if (
+        url ===
+          "/api/workflows/runs/wf_20261218_1553_348d/worktrees/backend/diff?file=packages%2Fserver%2Fsrc%2Fz-other.ts" &&
+        method === "GET"
+      ) {
+        return new Response(
+          JSON.stringify({
+            runId: "wf_20261218_1553_348d",
+            role: "backend",
+            file: "packages/server/src/z-other.ts",
+            diff: "@@ -1,2 +1,3 @@\n-old line\n+new line",
+            truncated: true,
+            binary: false,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      if (url === "/api/workflows/runs/wf_20261218_1553_348d/finalize" && method === "POST") {
+        const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+        finalizeBodies.push({ runId: "wf_20261218_1553_348d", body });
+        if (!body.force) {
+          return new Response(
+            JSON.stringify({
+              ok: false,
+              code: "CONFIRMATION_REQUIRED",
+              requiresConfirmation: true,
+              ...(finalizeBodies.length > 1 ? { confirmationId: "status-card-id" } : {}),
+              warnings: ["backend worktree 有 1 处未提交改动"],
+              message: "存在未提交改动",
+            }),
+            { status: 409, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({ ok: true, message: "已强制清理 worktree" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      return new Response(JSON.stringify({ error: `Unexpected ${method} ${url}` }), {
+        status: 404,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    let root: Root | null = null;
+    try {
+      root = createRoot(container as unknown as Element);
+
+      // 1. WorkflowBoardTab start form submits optional title & renders semantic notice
+      await act(async () => {
+        root!.render(
+          <WorkflowBoardTab
+            activeRoom={PROJECT_ROOM}
+            allRooms={[PROJECT_ROOM]}
+            workflowRuns={[runA]}
+            liveStageByKey={{}}
+            onOpenStageSubRoom={() => {}}
+            onRefreshRuns={async () => {}}
+            onNotice={(msg) => notices.push(msg)}
+          />,
+        );
+      });
+
+      // Must NOT fetch run worktrees while WorktreeStatusCard is collapsed
+      assert.equal(
+        fetchUrls.filter((u) => u.includes("/worktrees")).length,
+        0,
+        "WorktreeStatusCard must stay lazy until expanded",
+      );
+
+      // Semantic title & proposal capsule rendered as primary visual
+      assert.ok(container.textContent.includes("工作流语义命名与拓扑可视化"));
+      assert.ok(container.textContent.includes("Tedcub 工作流全链路语义命名与 Worktree 实时体检"));
+
+      // Submit start form with title
+      await act(async () => {
+        findButtonsByText(container, "新草案")[0].click();
+      });
+      const rootInput = findElementsByTag(container, "input").find((el) => el.type === "text");
+      const titleInput = findElementByAriaLabel(container, "工作流短标题");
+      const taskTextarea = findElementsByTag(container, "textarea")[0];
+      assert.ok(rootInput && titleInput && taskTextarea);
+      await act(async () => {
+        setElementValue(rootInput, "/home/martin/tedcub");
+        setElementValue(titleInput, "语义短标题提交测试");
+        setElementValue(taskTextarea, "实施具体功能任务");
+      });
+      await act(async () => {
+        findButtonsByText(container, "立即启动")[0].click();
+      });
+      assert.equal(startPayloads.length, 1);
+      assert.equal(startPayloads[0].title, "语义短标题提交测试");
+      assert.ok(notices.some((n) => n.includes("《语义短标题提交测试》")));
+
+      // 2. Expand Entry B WorktreeStatusCard -> lazy fetch + null behindMainCount rendered as 未知 + overlap pinned first
+      const toggleBtn = findButtonsByText(container, "Worktree 实时状态")[0];
+      assert.ok(toggleBtn);
+      await act(async () => {
+        toggleBtn.click();
+      });
+      assert.ok(
+        fetchUrls.includes("GET /api/workflows/runs/wf_20261218_1553_348d/worktrees"),
+        "expanding WorktreeStatusCard must fetch run worktrees",
+      );
+      assert.ok(container.textContent.includes("落后 未知"), "null count must render as 未知");
+      assert.ok(container.textContent.includes("重叠 1"), "overlap warning must render");
+
+      // Expand files -> overlapping file must be pinned first
+      const filesBtn = findButtonsByText(container, "文件 (2)")[0];
+      assert.ok(filesBtn);
+      await act(async () => {
+        filesBtn.click();
+      });
+      const fileButtons = findButtonsByText(container, "packages/");
+      assert.equal(fileButtons.length, 2);
+      assert.ok(
+        fileButtons[0].textContent.includes("packages/sop-kernel/src/types.ts"),
+        "overlapping file must be pinned first",
+      );
+
+      // Click first file (stays slow), then click second file -> stale diff must not clobber newer file
+      await act(async () => {
+        fileButtons[0].click();
+      });
+      await act(async () => {
+        fileButtons[1].click();
+      });
+      assert.ok(container.textContent.includes("+new line"));
+      assert.ok(container.textContent.includes("64 KB 上限"), "truncated banner must show");
+
+      // Resolve old diff late -> ignored because of abort / sequence guard
+      await act(async () => {
+        resolveSlowDiff?.(
+          new Response(
+            JSON.stringify({
+              runId: "wf_20261218_1553_348d",
+              role: "backend",
+              file: "packages/sop-kernel/src/types.ts",
+              diff: "+STALE_DIFF_SHOULD_NOT_APPEAR",
+              truncated: false,
+              binary: false,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      });
+      assert.ok(!container.textContent.includes("STALE_DIFF_SHOULD_NOT_APPEAR"));
+
+      // Trigger cleanup from WorktreeStatusCard -> 409 confirmation -> force cleanup
+      const cleanBtn = findButtonsByText(container, "清理本工作流全部 WT")[0];
+      assert.ok(cleanBtn);
+      await act(async () => {
+        cleanBtn.click();
+      });
+      assert.equal(finalizeBodies.length, 1);
+      assert.deepEqual(finalizeBodies[0].body, { action: "cleanup_worktrees", force: false });
+      assert.equal(findButtonsByText(container, "我已确认，强制清理 worktree").length, 0);
+      await act(async () => {
+        cleanBtn.click();
+      });
+      assert.deepEqual(finalizeBodies[1].body, { action: "cleanup_worktrees", force: false });
+      assert.ok(container.textContent.includes("backend worktree 有 1 处未提交改动"));
+
+      // Switching to runB clears pending confirmation and worktree card expansion
+      await act(async () => {
+        root!.render(
+          <WorkflowRunDetailBody
+            run={runB}
+            liveStageByKey={{}}
+            showOverviewHeader
+            onOpenStageSubRoom={() => {}}
+            onRefreshRuns={async () => {}}
+          />,
+        );
+      });
+      assert.ok(!container.textContent.includes("backend worktree 有 1 处未提交改动"));
+      assert.ok(container.textContent.includes("第二条工作流短标题"));
+    } finally {
+      globalThis.fetch = origFetch;
+      if (root) {
+        await act(async () => {
+          root!.unmount();
+        });
+      }
+    }
+  });
+});
+
+test("rework regression: WorkflowRunDetailBody cleanup handles two distinct 409s + TARGET_CHANGED and Entry B unknown probe state", async () => {
+  await withMiniDom(async (_doc, container) => {
+    const origFetch = globalThis.fetch;
+    let finalizeCalls = 0;
+    let worktreeProbeCalls = 0;
+    let mutatedCount = 0;
+    let refreshRunsCount = 0;
+    let probeReturnsBroken = true;
+
+    const baseRun = makeCleanableRun(
+      "wf_20261218_1553_348d",
+      "损坏基线回归测试",
+      "2026-12-18T07:10:00.000Z",
+    );
+    const run: WorkflowRunState = {
+      ...baseRun,
+      status: "done",
+      worktrees: {
+        backend: {
+          branch: "wf/348d/backend",
+          path: "/tmp/wt/348d/backend",
+          baseCommit: "f9eee62",
+          status: "active",
+        },
+        frontend: null,
+      },
+    };
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method || "GET").toUpperCase();
+
+      if (url === "/api/workflows/runs/wf_20261218_1553_348d/worktrees" && method === "GET") {
+        worktreeProbeCalls += 1;
+        return new Response(
+          JSON.stringify({
+            generatedAt: `2026-12-18T08:00:0${worktreeProbeCalls}.000Z`,
+            runId: "wf_20261218_1553_348d",
+            projectRoot: "/home/martin/tedcub",
+            warnings: probeReturnsBroken ? ["基线提交不存在，Git 探测失败"] : [],
+            items: [
+              {
+                runId: "wf_20261218_1553_348d",
+                displayTitle: "损坏基线回归",
+                projectRoomId: PROJECT_ROOM.id,
+                runStatus: "done",
+                stageSubRoomId: null,
+                role: "backend",
+                branch: "wf/348d/backend",
+                path: "/tmp/wt/348d/backend",
+                exists: true,
+                registeredInGit: true,
+                baseCommit: null,
+                headCommit: null,
+                aheadCount: null,
+                behindMainCount: null,
+                dirtyCount: probeReturnsBroken ? null : 0,
+                changedFiles: [],
+                overlappingFiles: [],
+                healthState: "stale_dirty",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      if (url === "/api/workflows/runs/wf_20261218_1553_348d/finalize" && method === "POST") {
+        const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+        assert.equal(body.action, "cleanup_worktrees");
+        finalizeCalls += 1;
+        if (finalizeCalls === 1) {
+          assert.deepEqual(body, { action: "cleanup_worktrees", force: false });
+          return new Response(
+            JSON.stringify({
+              ok: false,
+              code: "CONFIRMATION_REQUIRED",
+              requiresConfirmation: true,
+              confirmationId: "detail-a",
+              warnings: ["初次告警：存在未合入提交"],
+              message: "需要首次确认",
+            }),
+            { status: 409, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (finalizeCalls === 2) {
+          assert.deepEqual(body, { action: "cleanup_worktrees", force: true, confirmationId: "detail-a" });
+          return new Response(
+            JSON.stringify({
+              ok: false,
+              code: "CONFIRMATION_REQUIRED",
+              requiresConfirmation: true,
+              confirmationId: "detail-b",
+              warnings: ["初次告警：存在未合入提交", "新增告警：发现未提交文件 dirty.ts"],
+              message: "风险新增需再次确认",
+            }),
+            { status: 409, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        assert.deepEqual(body, { action: "cleanup_worktrees", force: true, confirmationId: "detail-b" });
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            code: "TARGET_CHANGED",
+            message: "清理目标状态已变更",
+          }),
+          { status: 409, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      return new Response(JSON.stringify({ error: `Unexpected ${method} ${url}` }), {
+        status: 404,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    let root: Root | null = null;
+    try {
+      root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root!.render(
+          <WorkflowRunDetailBody
+            run={run}
+            liveStageByKey={{}}
+            showOverviewHeader
+            onOpenStageSubRoom={() => {}}
+            onWorktreesMutated={() => {
+              mutatedCount += 1;
+            }}
+            onRefreshRuns={async () => {
+              refreshRunsCount += 1;
+            }}
+          />,
+        );
+      });
+
+      // 1. Expand Entry B card -> dirtyCount === null must display 文件: 未知, NOT 0 文件 or 无改动
+      await act(async () => {
+        findButtonsByText(container, "Worktree 实时状态")[0].click();
+      });
+      assert.equal(worktreeProbeCalls, 1);
+      assert.ok(container.textContent.includes("文件: 未知"));
+      assert.ok(!container.textContent.includes("0 文件"));
+
+      await act(async () => {
+        findButtonsByText(container, "文件 (未知)")[0].click();
+      });
+      assert.ok(container.textContent.includes("改动文件清单未知"));
+      assert.ok(!container.textContent.includes("当前相对基线无文件改动。"));
+
+      // Clicking Retry re-probes -> once dirtyCount=0 and changedFiles=[], shows empty message
+      probeReturnsBroken = false;
+      await act(async () => {
+        findButtonsByText(container, "重试")[0].click();
+      });
+      assert.equal(worktreeProbeCalls, 2);
+      assert.ok(container.textContent.includes("当前相对基线无文件改动。"));
+
+      // 2. Trigger dual-end cleanup: 1st 409 -> 2nd 409 (force=true returns new warning) -> TARGET_CHANGED clears confirm & refreshes
+      await act(async () => {
+        findButtonsByText(container, "清理本工作流全部 WT")[0].click();
+      });
+      assert.ok(container.textContent.includes("初次告警：存在未合入提交"));
+      assert.ok(!container.textContent.includes("dirty.ts"));
+
+      await act(async () => {
+        findButtonsByText(container, "我已确认，强制清理 worktree")[0].click();
+      });
+      assert.ok(
+        container.textContent.includes("新增告警：发现未提交文件 dirty.ts"),
+        "force=true returning 409 CONFIRMATION_REQUIRED must replace warnings and require re-confirm",
+      );
+
+      await act(async () => {
+        findButtonsByText(container, "我已确认，强制清理 worktree")[0].click();
+      });
+      assert.equal(finalizeCalls, 3);
+      assert.ok(
+        !container.textContent.includes("新增告警：发现未提交文件 dirty.ts"),
+        "TARGET_CHANGED must revoke pending confirmation",
+      );
+      assert.ok(container.textContent.includes("原确认已失效"));
+      assert.equal(mutatedCount, 1);
+      assert.equal(refreshRunsCount, 1);
+      assert.equal(worktreeProbeCalls, 3, "TARGET_CHANGED must refresh expanded Entry B status card");
     } finally {
       globalThis.fetch = origFetch;
       if (root) {

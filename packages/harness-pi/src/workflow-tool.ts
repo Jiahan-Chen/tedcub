@@ -15,6 +15,7 @@ export interface WorkflowStartToolRequest {
   task: string;
   constraints?: string;
   proposalId?: string;
+  title?: string;
   profile?: string;
   hostAccess?: boolean;
   extraAllowedDirectories?: string[];
@@ -151,6 +152,7 @@ export const TEDCUB_WORKFLOW_TOOL: McpToolDefinition = {
       projectRoot: { type: "string", description: "目标项目物理目录绝对路径（start 必填）" },
       task: { type: "string", description: "本次研发任务描述（start 必填）" },
       constraints: { type: "string", description: "额外约束与验收要求（start 可选）" },
+      title: { type: "string", description: "工作流中文短标题，建议 10--24 字（start 可选）" },
       proposalId: { type: "string", description: "关联提案 ID（start 可选）" },
       profile: {
         type: "string",
@@ -413,6 +415,9 @@ export async function executeWorkflowTool(
     if (!projectRoot || !task) {
       return { ok: false, text: "启动工作流必须提供 projectRoot 与 task。" };
     }
+    if (args.title !== undefined && typeof args.title !== "string") {
+      return { ok: false, text: "title 必须是字符串。" };
+    }
     const { hostAccess, extraAllowedDirectories, reviewLoopbackUrls } = args;
     if (hostAccess !== undefined && typeof hostAccess !== "boolean") {
       return { ok: false, text: "hostAccess 必须为布尔值。" };
@@ -438,6 +443,7 @@ export async function executeWorkflowTool(
       projectRoot,
       task,
       constraints: typeof args.constraints === "string" ? args.constraints : undefined,
+      title: args.title,
       proposalId: typeof args.proposalId === "string" ? args.proposalId : undefined,
       profile: typeof args.profile === "string" ? args.profile : undefined,
       hostAccess,

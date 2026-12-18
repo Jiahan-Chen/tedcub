@@ -2491,6 +2491,7 @@ export function ChatStage({
 
   return (
     <div
+      data-active-chat-room={isVisible ? room.id : undefined}
       onPointerDownCapture={() => onAcknowledgeUnread?.(room.id)}
       className="relative flex h-full w-full min-w-0 flex-col overflow-hidden bg-white"
     >
