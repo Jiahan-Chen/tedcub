@@ -25,6 +25,7 @@ export interface WorkflowStartToolRequest {
   gateMode?: "bot-auto" | "human";
   notificationMode?: "quiet" | "verbose";
   maxBotAutoGateRounds?: number;
+  maxBotAutoHostReReviews?: number;
   maxBotAutoHandoffRetries?: number;
   maxBotAutoLongTaskContinues?: number;
   skillMode?: WorkflowSkillMode;
@@ -39,6 +40,7 @@ export interface WorkflowToolHost {
   getRunStatus(runId: string): { ok: boolean; summary: string; data?: unknown };
   listRuns(projectRoomId?: string): { ok: boolean; summary: string; data?: unknown };
   answerGate(req: {
+    callerRoomId: string;
     runId: string;
     gateId: string;
     choice: WorkflowGateChoice;
@@ -170,6 +172,7 @@ export const TEDCUB_WORKFLOW_TOOL: McpToolDefinition = {
         enum: ["quiet", "verbose"],
         description: "母房通知模式：quiet（默认，常规阶段进度仅更新右侧工作流面板，仅关口/异常/最终总审通知母房）或 verbose（全量阶段进度通知母房）",
       },
+      maxBotAutoHostReReviews: { type: "number", description: "项目 bot 宿主验证关口直接复审额度（默认 3，0 禁用）" },
       maxBotAutoGateRounds: { type: "number", description: "项目 bot 自主续修额度（默认 3）" },
       skillMode: {
         type: "string",
@@ -188,6 +191,7 @@ export const TEDCUB_WORKFLOW_TOOL: McpToolDefinition = {
         enum: [
           "summarize",
           "fix-all",
+          "re-review",
           "instruct-frontend",
           "instruct-backend",
           "instruct-contract",
@@ -196,9 +200,9 @@ export const TEDCUB_WORKFLOW_TOOL: McpToolDefinition = {
           "continue",
           "provide-input",
         ],
-        description: "关口决策动作（answer_gate 必填）",
+        description: "关口决策动作（answer_gate 必填）。宿主验证关口补齐真实回执后选择 re-review，直接进入只读复审。",
       },
-      reason: { type: "string", description: "决策理由或返修指示（instruct-* 必填）" },
+      reason: { type: "string", description: "决策理由或返修指示（instruct-* 必填）。re-review 必填宿主机验证回执路径与摘要。" },
     },
     required: ["action"],
   },
@@ -242,9 +246,10 @@ export const TEDCUB_WORKFLOW_SUBMIT_REVIEW_TOOL: McpToolDefinition = {
             suggestion: { type: "string", description: "最小修复建议与针对性复验方式" },
             category: {
               type: "string",
-              enum: ["core_blocker", "regression", "edge_case_nitpick"],
+              enum: ["core_blocker", "regression", "edge_case_nitpick", "environment_blocker"],
+              description: "每项请填写。仅剩宿主硬件、隔离权限或外部服务证据时用 environment_blocker；能由代码或契约改动解决的阻断应使用对应代码分类。",
             },
-            introducedInRound: { type: "boolean" },
+            introducedInRound: { type: "boolean", description: "每项请填写。仅有证据表明属于本轮新引入的问题才填 true，既有问题或仍缺验收证据填 false。" },
           },
           required: ["severity", "owner", "location", "problem", "suggestion"],
         },
@@ -401,6 +406,8 @@ export async function executeWorkflowTool(
         args.notificationMode === "quiet" || args.notificationMode === "verbose"
           ? args.notificationMode
           : undefined,
+      maxBotAutoHostReReviews:
+        typeof args.maxBotAutoHostReReviews === "number" ? args.maxBotAutoHostReReviews : undefined,
       maxBotAutoGateRounds:
         typeof args.maxBotAutoGateRounds === "number" ? args.maxBotAutoGateRounds : undefined,
       skillMode:
@@ -422,15 +429,17 @@ export async function executeWorkflowTool(
     if (!runId || !gateId || !choice) {
       return { ok: false, text: "answer_gate 必须提供 runId、gateId 与 choice。" };
     }
-    // Security invariant: tool-layer calls ALWAYS enforce decidedBy="project-bot".
+    if (!callerRoom) return { ok: false, statusCode: 403, text: "关口作答需要在所属项目母房发起。" };
+    // Tool callers always act as the project bot.
     const res = await host.answerGate({
+      callerRoomId: callerRoom.id,
       runId,
       gateId,
       choice,
       decidedBy: "project-bot",
       reason: typeof args.reason === "string" ? args.reason : undefined,
     });
-    return { ok: res.ok, text: res.message };
+    return { ok: res.ok, statusCode: res.statusCode, text: res.message };
   }
 
   if (action === "stop") {

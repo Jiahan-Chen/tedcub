@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -173,6 +174,51 @@ export async function scanOverlappingWorktreeFiles(
   ]);
   const bSet = new Set(bFiles);
   return fFiles.filter((f) => bSet.has(f)).sort();
+}
+
+/** Compare workspace content without staging files or running Git diff drivers. */
+export async function fingerprintWorktreeContents(directory: string): Promise<string | undefined> {
+  const git = async (...args: string[]) => (await execFileAsync(
+    "git",
+    ["--no-optional-locks", "-c", "core.fsmonitor=false", "-C", directory, ...args],
+    { timeout: 10_000, maxBuffer: 10 * 1024 * 1024 },
+  )).stdout;
+
+  try {
+    const root = await fs.promises.realpath(directory);
+    const gitRoot = (await git("rev-parse", "--show-toplevel")).trimEnd();
+    if (await fs.promises.realpath(gitRoot) !== root) return undefined;
+    const [head, diff, untracked] = await Promise.all([
+      git("rev-parse", "HEAD^{tree}"),
+      git("diff", "--full-index", "--binary", "--no-ext-diff", "--no-textconv", "HEAD", "--"),
+      git("ls-files", "--others", "--exclude-standard", "-z"),
+    ]);
+    const hash = createHash("sha256").update(JSON.stringify([head, diff]));
+    for (const name of untracked.split("\0").filter(Boolean).sort()) {
+      const file = path.resolve(root, name);
+      if (!file.startsWith(root + path.sep)) return undefined;
+      // Git lists symlinks as files. Hash the link itself, never its target.
+      const stat = await fs.promises.lstat(file);
+      if (stat.isSymbolicLink()) {
+        hash.update(JSON.stringify([name, "symlink", await fs.promises.readlink(file)]));
+      } else if (stat.isFile() && await fs.promises.realpath(file) === file) {
+        const fileHash = createHash("sha256");
+        const flags = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
+        const handle = await fs.promises.open(file, flags);
+        try {
+          for await (const chunk of handle.createReadStream({ autoClose: false })) fileHash.update(chunk);
+        } finally {
+          await handle.close();
+        }
+        hash.update(JSON.stringify([name, stat.mode, fileHash.digest("hex")]));
+      } else {
+        return undefined;
+      }
+    }
+    return hash.digest("hex");
+  } catch {
+    return undefined;
+  }
 }
 
 export async function buildWorktreeDiffDigest(

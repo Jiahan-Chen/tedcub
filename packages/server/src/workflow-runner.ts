@@ -37,15 +37,19 @@ import {
 } from "./workflow-diagnostics.js";
 import {
   analyzeRoundEvolution,
+  blockingFindings,
   checkAndReopenOnBotOverreach,
   DEFAULT_MAX_BOT_AUTO_GATE_ROUNDS,
+  DEFAULT_MAX_BOT_AUTO_HOST_RE_REVIEWS,
   DEFAULT_MAX_BOT_AUTO_HANDOFF_RETRIES,
   DEFAULT_MAX_BOT_AUTO_LONG_TASK_CONTINUES,
   evaluateHandoffGateAuthority,
+  evaluateHostVerificationGateAuthority,
   evaluateLongTaskInputAuthority,
   evaluateLongTaskLimitAuthority,
   evaluateReviewGateAuthority,
   evaluateSwitchGateAuthority,
+  matchRoundFindings,
   normalizeQuotaCount,
   renderEvolutionSummary,
   runWorkflowRetrospective,
@@ -93,6 +97,7 @@ import {
   buildWorktreeDiffDigest,
   cleanupWorktreesForRun,
   createStageWorktree,
+  fingerprintWorktreeContents,
   listWorktreeChangedFiles,
   probeGitRepository,
   scanOverlappingWorktreeFiles,
@@ -179,6 +184,7 @@ export interface StartWorkflowRunInput {
   notificationMode?: "quiet" | "verbose";
   autoResumeAfterRestart?: boolean;
   maxBotAutoGateRounds?: number;
+  maxBotAutoHostReReviews?: number;
   maxBotAutoHandoffRetries?: number;
   maxBotAutoLongTaskContinues?: number;
   skillMode?: WorkflowSkillMode;
@@ -788,6 +794,10 @@ export class WorkflowRunner {
           ? { autoResumeAfterRestart: input.autoResumeAfterRestart }
           : {}),
         maxBotAutoGateRounds,
+        maxBotAutoHostReReviews: normalizeQuotaCount(
+          input.maxBotAutoHostReReviews ?? profile.maxBotAutoHostReReviews,
+          DEFAULT_MAX_BOT_AUTO_HOST_RE_REVIEWS,
+        ),
         maxBotAutoHandoffRetries,
         maxBotAutoLongTaskContinues,
         skillMode,
@@ -801,6 +811,7 @@ export class WorkflowRunner {
       autoRoundsUsed: 0,
       extraBotAutoRepairsUsed: 0,
       operationalCounters: {
+        botAutoHostReReviewsUsed: 0,
         botAutoHandoffRetriesUsed: 0,
         botAutoLongTaskContinuesUsed: 0,
       },
@@ -1560,12 +1571,26 @@ export class WorkflowRunner {
           `[工作流关口唤醒] runId=${run.runId} gateId=${gate.gateId} round=${gate.round}`,
           `原因：${gate.reason}`,
           `审阅摘要：${gate.summary}`,
-          `推荐动作：${gate.recommendedChoice}；可选动作：${gate.allowedChoices.join(", ")}`,
+          `推荐动作：${gate.recommendedChoice}；项目 bot 可选动作：${(gate.authority?.allowedBotChoices ?? gate.allowedChoices).join(", ")}`,
+          ...(gate.gateKind === "host_verification"
+            ? ["请先在宿主机补齐实际验证证据，再选择 re-review，并在 reason 提供回执路径和摘要。证据未齐时保持等待。"]
+            : []),
           `请调用 tedcub_workflow(action="answer_gate", runId="${run.runId}", gateId="${gate.gateId}", choice=..., reason=...) 做出决策。`,
         ].join("\n"),
       };
       queueMicrotask(() => wakeFn(wakePayload));
     }
+  }
+
+  private hostCapabilityHint(run: WorkflowRunState): string {
+    if (run.currentRound !== 0 || run.options.hostAccess === true) return "";
+    const requirements = `${run.task}\n${run.constraints ?? ""}`;
+    const hostResource = /\bGPU\b|\/dev\/nvidia|nvidia-smi|systemd\s+--user|独占(?:的)?(?:服务|模型)|\b18300\b/i;
+    const localPort = /(?:本地|本机|宿主机|回环)(?:上|地址|服务|监听)?的?[ \t]*(?:(?:tcp|udp)[ \t]*)?端口|\b(?:local|host|loopback|localhost)[ \t]+(?:(?:tcp|udp)[ \t]+)?ports?\b/i;
+    const loopbackAddress = /(?<![\w.:-])(?:localhost|127\.0\.0\.1|\[::1\])[ \t]*[:：][ \t]*\d{1,5}\b/i;
+    return [hostResource, localPort, loopbackAddress].some((pattern) => pattern.test(requirements))
+      ? "【隔离能力提示】本次子房在隔离环境内运行。遇到不可达的硬件、本机端口或独占服务，请保留不可达证据，将实机验收交由宿主机项目 bot 完成。避免反复探测，禁止自行提升权限。"
+      : "";
   }
 
   private buildResearchPrompt(run: WorkflowRunState, contractRevisionNote?: string): string {
@@ -1585,6 +1610,7 @@ export class WorkflowRunner {
       run.proposalId ? `关联提案：${run.proposalId}` : "",
       `任务目标：${run.task}`,
       run.constraints ? `附加约束：${run.constraints}` : "",
+      this.hostCapabilityHint(run),
       `请摸排现有代码结构并输出清晰的前后端接口契约、改动文件清单与验证命令（只读，不要修改任何代码）。`,
       longTaskBriefHint(run.runId, "research"),
     ]
@@ -1625,6 +1651,7 @@ export class WorkflowRunner {
       `任务目标：${run.task}`,
       run.constraints ? `附加约束：${run.constraints}` : "",
       researchText,
+      role === "backend" ? this.hostCapabilityHint(run) : "",
       `请完成本端实现与针对性测试，汇报改动文件与真实测试结果。`,
       longTaskBriefHint(run.runId, role),
     ]
@@ -1638,6 +1665,15 @@ export class WorkflowRunner {
       `任务目标：${run.task}`,
       formatResearchContract(run.stages.research),
     ];
+
+    const hostEvidence = [...run.gateDecisions].reverse().find((decision) =>
+      decision.gateKind === "host_verification" &&
+      decision.choice === "re-review" &&
+      decision.round === run.currentRound - 1,
+    )?.reason;
+    if (hostEvidence) {
+      parts.push(`宿主机刚补齐的验证回执与说明（按审阅标准只读核对）：\n${hostEvidence}`);
+    }
 
     if (run.worktrees.backend?.status === "active") {
       const digest = await buildWorktreeDiffDigest(run.worktrees.backend, 8000);
@@ -1665,7 +1701,8 @@ export class WorkflowRunner {
     }
 
     parts.push(
-      `请严格只读核查代码、契约与测试，完成后必须调用 \`tedcub_workflow_submit_review\` 提交结构化审阅结论（或若未挂载工具则在回复末段输出一个合法的 \`\`\`json:workflow-review 代码块）。字段要求：verdict ("PASS"|"PASS_WITH_NOTES"|"CHANGES_REQUESTED")、summary、contractCheck、findings[]（每项含 severity/owner/location/problem/suggestion）、requiredChecks[]。`,
+      `请严格只读核查代码、契约与测试，完成后必须调用 \`tedcub_workflow_submit_review\` 提交结构化审阅结论（或若未挂载工具则在回复末段输出一个合法的 \`\`\`json:workflow-review 代码块）。字段要求：verdict ("PASS"|"PASS_WITH_NOTES"|"CHANGES_REQUESTED")、summary、contractCheck、findings[]（每项含 severity/owner/location/problem/suggestion/category/introducedInRound）、requiredChecks[]。`,
+      `每项明确填写 category（core_blocker、regression、edge_case_nitpick 或 environment_blocker）和 introducedInRound（布尔值）。仅因宿主硬件、隔离权限或外部服务缺少验收证据时，使用 environment_blocker。代码或契约仍有缺陷时按对应代码分类另列。仅有证据表明是本轮新引入的问题才填 true，既有问题或证据仍未补齐填 false。`,
       longTaskBriefHint(run.runId, "review"),
     );
 
@@ -2019,19 +2056,48 @@ export class WorkflowRunner {
             review: structuredClone(reviewRecord),
           });
 
-          // Phase 2: compute multi-round review evolution & governance authority
-          const evolution = analyzeRoundEvolution(run.reviews);
           const maxBotAutoGateRounds = normalizeQuotaCount(
             run.options.maxBotAutoGateRounds,
             DEFAULT_MAX_BOT_AUTO_GATE_ROUNDS,
           );
           const botAutoGateRoundsUsed = run.extraBotAutoRepairsUsed || 0;
 
-          // Orphan P0/P1 check: findings targeting a skipped side cannot be auto-repaired silently.
-          const blockingFindings = reviewRecord.findings.filter(
-            (f) => f.severity === "P0" || f.severity === "P1",
-          );
-          const orphanBlockers = blockingFindings.filter(
+          const blockers = blockingFindings(reviewRecord.findings);
+          const repairableBlockers = blockers.filter((finding) => finding.category !== "environment_blocker");
+          if (blockers.length > 0 && repairableBlockers.length === 0) {
+            const authority = this.hostVerificationAuthority(run);
+            const gateId = `gate-r${run.currentRound}`;
+            const allowedChoices: WorkflowGateChoice[] = ["re-review", "summarize", "stop", "instruct-contract"];
+            if (!run.options.skipBackend) allowedChoices.push("instruct-backend");
+            if (!run.options.skipFrontend) allowedChoices.push("instruct-frontend");
+            this.openGate(run, {
+              gateId,
+              baseGateId: gateId,
+              gateKind: "host_verification",
+              reopenAttempt: 0,
+              round: run.currentRound,
+              reason: `代码已就绪，仅待宿主机或外部验证证据。${authority.recommendedReason}`,
+              humanOnly: authority.mustEscalateToHuman,
+              recommendedChoice: "re-review",
+              allowedChoices,
+              summary: formatReviewHumanSummary(reviewRecord),
+              blockingCount: reviewRecord.blockingCount,
+              noteCount: reviewRecord.noteCount,
+              openedAt: new Date().toISOString(),
+              extraAutoRepairUsed: botAutoGateRoundsUsed,
+              authority,
+            });
+            return;
+          }
+
+          const evolution = analyzeRoundEvolution(run.reviews);
+          const environmentBlockerCount = blockers.length - repairableBlockers.length;
+          const reviewSummary = formatReviewHumanSummary(reviewRecord) + (environmentBlockerCount > 0
+            ? `\n\n仍有 ${environmentBlockerCount} 项环境阻断待补齐宿主机或外部验证证据。返修仅处理代码或契约问题。`
+            : "");
+
+          // Only code and contract blockers can be assigned to a skipped development side.
+          const orphanBlockers = repairableBlockers.filter(
             (f) =>
               (f.owner === "frontend" && run.options.skipFrontend) ||
               (f.owner === "backend" && run.options.skipBackend),
@@ -2062,7 +2128,7 @@ export class WorkflowRunner {
                 "instruct-contract",
                 "stop",
               ],
-              summary: `${formatReviewHumanSummary(reviewRecord)}\n\n${renderEvolutionSummary(evolution, authority)}`,
+              summary: `${reviewSummary}\n\n${renderEvolutionSummary(evolution, authority)}`,
               blockingCount: reviewRecord.blockingCount,
               noteCount: reviewRecord.noteCount,
               openedAt: new Date().toISOString(),
@@ -2103,7 +2169,7 @@ export class WorkflowRunner {
                 "instruct-contract",
                 "stop",
               ],
-              summary: `${formatReviewHumanSummary(reviewRecord)}\n\n${renderEvolutionSummary(evolution, authority)}`,
+              summary: `${reviewSummary}\n\n${renderEvolutionSummary(evolution, authority)}`,
               blockingCount: 0,
               noteCount: reviewRecord.noteCount,
               openedAt: new Date().toISOString(),
@@ -2147,7 +2213,7 @@ export class WorkflowRunner {
                 "instruct-contract",
                 "stop",
               ],
-              summary: `${formatReviewHumanSummary(reviewRecord)}\n\n${renderEvolutionSummary(evolution, authority)}`,
+              summary: `${reviewSummary}\n\n${renderEvolutionSummary(evolution, authority)}`,
               blockingCount: reviewRecord.blockingCount,
               noteCount: reviewRecord.noteCount,
               openedAt: new Date().toISOString(),
@@ -2165,7 +2231,7 @@ export class WorkflowRunner {
             this.persistRun(run);
 
             const owners = Array.from(
-              new Set(blockingFindings.map((f) => f.owner)),
+              new Set(repairableBlockers.map((f) => f.owner)),
             ) as Array<"contract" | "backend" | "frontend">;
 
             this.postMotherRoomNotice(
@@ -2212,9 +2278,9 @@ export class WorkflowRunner {
             : authority.recommendedAction === "summarize"
               ? "summarize"
               : authority.recommendedAction === "instruct-narrow"
-                ? blockingFindings[0]?.owner === "frontend"
+                ? repairableBlockers[0]?.owner === "frontend"
                   ? "instruct-frontend"
-                  : blockingFindings[0]?.owner === "contract"
+                  : repairableBlockers[0]?.owner === "contract"
                     ? "instruct-contract"
                     : "instruct-backend"
                 : "fix-all";
@@ -2235,7 +2301,7 @@ export class WorkflowRunner {
               "instruct-contract",
               "stop",
             ],
-            summary: `${formatReviewHumanSummary(reviewRecord)}\n\n${renderEvolutionSummary(evolution, authority)}`,
+            summary: `${reviewSummary}\n\n${renderEvolutionSummary(evolution, authority)}`,
             blockingCount: reviewRecord.blockingCount,
             noteCount: reviewRecord.noteCount,
             openedAt: new Date().toISOString(),
@@ -2512,6 +2578,31 @@ export class WorkflowRunner {
     };
   }
 
+  private hostVerificationAuthority(run: WorkflowRunState): WorkflowGateAuthority {
+    return evaluateHostVerificationGateAuthority({
+      gateMode: run.options.gateMode ?? "bot-auto",
+      botAutoHostReReviewsUsed: run.operationalCounters?.botAutoHostReReviewsUsed ?? 0,
+      maxBotAutoHostReReviews: normalizeQuotaCount(run.options.maxBotAutoHostReReviews, DEFAULT_MAX_BOT_AUTO_HOST_RE_REVIEWS),
+    });
+  }
+
+  private async hostVerificationRepairSnapshot(
+    run: WorkflowRunState,
+  ): Promise<NonNullable<WorkflowGateDecision["hostVerificationRepair"]>> {
+    const writableDirectories = [
+      ...(!run.options.skipBackend ? [this.resolveStageCwd(run, "backend")] : []),
+      ...(!run.options.skipFrontend ? [this.resolveStageCwd(run, "frontend")] : []),
+    ];
+    const directories = writableDirectories.length > 0 ? [...new Set(writableDirectories)].sort() : [run.projectRoot];
+    const fingerprints = await Promise.all(directories.map(fingerprintWorktreeContents));
+    return {
+      hostAccess: run.options.hostAccess === true,
+      ...(fingerprints.every((fingerprint) => fingerprint !== undefined)
+        ? { workspaceFingerprint: crypto.createHash("sha256").update(JSON.stringify(fingerprints)).digest("hex") }
+        : {}),
+    };
+  }
+
   async answerGate(input: {
     runId: string;
     gateId: string;
@@ -2528,9 +2619,10 @@ export class WorkflowRunner {
     if (this.stoppingRuns.has(run.runId) || run.status !== "waiting_gate" || !gate) {
       return { ok: false, statusCode: 409, message: `工作流 ${run.runId} 当前没有打开的关口。` };
     }
+    const hostGate = gate.gateKind === "host_verification";
     const gateMatches =
       gate.gateId === input.gateId ||
-      (input.decidedBy === "human" && Boolean(gate.baseGateId) && gate.baseGateId === input.gateId);
+      (!hostGate && input.decidedBy === "human" && Boolean(gate.baseGateId) && gate.baseGateId === input.gateId);
     if (!gateMatches) {
       return {
         ok: false,
@@ -2538,8 +2630,15 @@ export class WorkflowRunner {
         message: `关口 ID 不匹配：当前为 ${gate.gateId}，收到 ${input.gateId}。`,
       };
     }
+    const reason = typeof input.reason === "string" ? input.reason.trim() : "";
     if (input.decidedBy === "project-bot") {
-      const overreach = checkAndReopenOnBotOverreach(gate, input.choice, input.reason);
+      const hostAuthority = hostGate ? this.hostVerificationAuthority(run) : undefined;
+      const alreadyHumanOnly = gate.humanOnly || gate.authority?.authority === "human" ||
+        gate.authority?.mustEscalateToHuman;
+      const permissionGate = hostAuthority && (!alreadyHumanOnly || !gate.authority)
+        ? { ...gate, authority: hostAuthority }
+        : gate;
+      const overreach = checkAndReopenOnBotOverreach(permissionGate, input.choice, reason);
       if (overreach.rejected && overreach.reopenedGate) {
         run.activeGate = overreach.reopenedGate;
         this.persistRun(run);
@@ -2565,24 +2664,52 @@ export class WorkflowRunner {
         };
       }
     }
-    if (!gate.allowedChoices.includes(input.choice)) {
+    if ((hostGate && input.choice === "fix-all") || (!hostGate && input.choice === "re-review") ||
+        !gate.allowedChoices.includes(input.choice)) {
       return {
         ok: false,
         statusCode: 400,
         message: `关口动作非法：${input.choice}，允许值：${gate.allowedChoices.join(", ")}`,
       };
     }
-    if (
-      (input.choice === "instruct-frontend" ||
-        input.choice === "instruct-backend" ||
-        input.choice === "instruct-contract") &&
-      !(input.reason || "").trim()
-    ) {
+    const directedRepair = input.choice === "instruct-frontend" ||
+      input.choice === "instruct-backend" || input.choice === "instruct-contract";
+    if (input.choice === "re-review" && !reason) {
+      return { ok: false, statusCode: 400, message: "直接复审需要在 reason 中填写宿主机验证回执路径与摘要。" };
+    }
+    if (directedRepair && !reason) {
       return {
         ok: false,
         statusCode: 400,
         message: `选择 ${input.choice} 时必须在 reason 中写明具体返修或修订指示。`,
       };
+    }
+
+    let hostVerificationRepair: WorkflowGateDecision["hostVerificationRepair"];
+    if (hostGate && directedRepair) {
+      hostVerificationRepair = await this.hostVerificationRepairSnapshot(run);
+      if (this.stoppingRuns.has(run.runId) || run.status !== "waiting_gate" || run.activeGate !== gate) {
+        return { ok: false, statusCode: 409, message: "关口已变更，请刷新当前运行状态后再作答。" };
+      }
+      const previous = [...run.gateDecisions].reverse().find((decision) =>
+        decision.gateKind === "host_verification" && decision.hostVerificationRepair,
+      );
+      const previousSnapshot = previous?.hostVerificationRepair;
+      if (previous && previousSnapshot && previousSnapshot.hostAccess === hostVerificationRepair.hostAccess) {
+        const environmentBlockersAt = (round: number) => blockingFindings(run.reviews.find((review) => review.round === round)?.findings)
+          .filter((finding) => finding.category === "environment_blocker");
+        const currentBlockers = environmentBlockersAt(gate.round);
+        const { matched } = matchRoundFindings(environmentBlockersAt(previous.round), currentBlockers);
+        const codeChanged = previousSnapshot.workspaceFingerprint && hostVerificationRepair.workspaceFingerprint &&
+          previousSnapshot.workspaceFingerprint !== hostVerificationRepair.workspaceFingerprint;
+        if (currentBlockers.length > 0 && matched.size === currentBlockers.length && !codeChanged) {
+          return {
+            ok: false,
+            statusCode: 409,
+            message: "同一环境阻塞已安排过定向返修，未确认工作区内容或宿主访问能力有变化。请补齐宿主机验证回执后选择直接复审。",
+          };
+        }
+      }
     }
 
     let normalizedSwitchModel: WorkflowModelCandidate | undefined;
@@ -2627,7 +2754,8 @@ export class WorkflowRunner {
       round: gate.round,
       choice: input.choice,
       decidedBy: input.decidedBy,
-      ...(input.reason?.trim() ? { reason: input.reason.trim() } : {}),
+      ...(reason ? { reason } : {}),
+      ...(hostVerificationRepair ? { hostVerificationRepair } : {}),
       ...(normalizedSwitchModel ? { switchModel: normalizedSwitchModel } : {}),
       ...(gate.authority ? { authority: gate.authority.authority } : {}),
       ...(gate.authority ? { mustEscalateToHuman: gate.authority.mustEscalateToHuman } : {}),
@@ -2644,10 +2772,14 @@ export class WorkflowRunner {
     run.activeGate = null;
 
     if (input.choice === "stop") {
-      return this.beginStop(run, input.reason, decision);
+      return this.beginStop(run, reason || undefined, decision);
     }
 
     run.status = "running";
+    if (input.choice === "re-review") {
+      run.currentRound += 1;
+      run.currentStage = "review";
+    }
     run.operationalCounters = run.operationalCounters || {
       botAutoHandoffRetriesUsed: 0,
       botAutoLongTaskContinuesUsed: 0,
@@ -2661,6 +2793,8 @@ export class WorkflowRunner {
           input.choice === "instruct-contract")
       ) {
         run.extraBotAutoRepairsUsed = (run.extraBotAutoRepairsUsed || 0) + 1;
+      } else if (input.choice === "re-review") {
+        run.operationalCounters.botAutoHostReReviewsUsed = (run.operationalCounters.botAutoHostReReviewsUsed ?? 0) + 1;
       } else if (gate.gateKind === "handoff" && input.choice === "retry") {
         run.operationalCounters.botAutoHandoffRetriesUsed += 1;
       } else if (gate.gateKind === "longtask-limit" && input.choice === "continue") {
@@ -2678,14 +2812,23 @@ export class WorkflowRunner {
       decision,
     });
 
-    if (input.choice === "summarize") {
+    if (input.choice === "re-review") {
+      this.launchPipelineLoop(run.runId, "review");
+    } else if (input.choice === "summarize") {
       this.launchPipelineLoop(run.runId, "summary");
     } else if (input.choice === "fix-all") {
       run.currentRound += 1;
       this.persistRun(run);
       const owners: Array<"contract" | "backend" | "frontend"> = [];
-      if (!run.options.skipBackend) owners.push("backend");
-      if (!run.options.skipFrontend) owners.push("frontend");
+      const findings = blockingFindings(run.reviews.at(-1)?.findings);
+      if (findings.some((finding) => finding.category === "environment_blocker")) {
+        owners.push(...new Set(findings
+          .filter((finding) => finding.category !== "environment_blocker")
+          .map((finding) => finding.owner)));
+      } else {
+        if (!run.options.skipBackend) owners.push("backend");
+        if (!run.options.skipFrontend) owners.push("frontend");
+      }
       this.launchPipelineLoop(run.runId, {
         kind: "repair",
         owners,
@@ -3533,6 +3676,11 @@ export class WorkflowRunner {
         return { ok: true, summary, data: runs };
       },
       answerGate: async (req) => {
+        const run = this.runs.get(req.runId);
+        if (!run) return { ok: false, statusCode: 404, message: `未找到工作流 run：${req.runId}` };
+        if (req.callerRoomId !== run.projectRoomId) {
+          return { ok: false, statusCode: 403, message: "只有所属项目母房可以作答当前工作流关口。" };
+        }
         const res = await this.answerGate({
           runId: req.runId,
           gateId: req.gateId,

@@ -276,6 +276,7 @@ export function normalizeProfilesFile(raw: unknown): WorkflowProfilesFile {
         description: value?.description || base.description,
         stages: mergedStages,
         hostAccess: value?.hostAccess ?? base.hostAccess,
+        maxBotAutoHostReReviews: value?.maxBotAutoHostReReviews ?? base.maxBotAutoHostReReviews,
         extraAllowedDirectories: value?.extraAllowedDirectories ?? base.extraAllowedDirectories,
         reviewLoopbackUrls: value?.reviewLoopbackUrls ?? base.reviewLoopbackUrls,
       };

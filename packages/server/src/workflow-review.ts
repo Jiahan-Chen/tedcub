@@ -14,6 +14,7 @@ const VALID_CATEGORIES = new Set<FindingCategory>([
   "core_blocker",
   "regression",
   "edge_case_nitpick",
+  "environment_blocker",
 ]);
 const VALID_VERDICTS = new Set<ReviewVerdict>([
   "PASS",
@@ -99,7 +100,7 @@ export function validateAndNormalizeReviewOutput(
         const c = String(f.category).trim();
         if (!VALID_CATEGORIES.has(c as FindingCategory)) {
           errors.push(
-            `findings[${idx}].category 非法（${c}），必须为 core_blocker | regression | edge_case_nitpick`,
+            `findings[${idx}].category 非法（${c}），必须为 core_blocker | regression | edge_case_nitpick | environment_blocker`,
           );
         } else {
           category = c as FindingCategory;
@@ -196,7 +197,7 @@ export function formatReviewFindingsForRepair(
   const matched = review.findings.filter((f) => {
     const severityOk = includeNotes ? true : f.severity === "P0" || f.severity === "P1";
     const ownerOk = !ownerFilter || ownerFilter === "all" ? true : f.owner === ownerFilter;
-    return severityOk && ownerOk;
+    return severityOk && ownerOk && f.category !== "environment_blocker";
   });
   if (matched.length === 0) return "（无定向问题条目）";
   return matched

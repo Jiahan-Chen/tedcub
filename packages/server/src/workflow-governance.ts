@@ -19,6 +19,7 @@ import type {
 } from "@chat-sop/sop-kernel";
 
 export const DEFAULT_MAX_BOT_AUTO_GATE_ROUNDS = 3;
+export const DEFAULT_MAX_BOT_AUTO_HOST_RE_REVIEWS = 3;
 export const DEFAULT_MAX_BOT_AUTO_HANDOFF_RETRIES = 2;
 export const DEFAULT_MAX_BOT_AUTO_LONG_TASK_CONTINUES = 2;
 
@@ -39,6 +40,7 @@ export const TREND_TEXT_ZH: Record<WorkflowEvolutionTrend, string> = {
 
 const ESCALATION_TEXT_ZH: Record<string, string> = {
   explicit_human_gate_mode: "这次任务指定了每轮都由主人拍板",
+  bot_auto_host_re_review_limit_exhausted: "项目 bot 的宿主验证自主复审额度已经用完",
   bot_auto_limit_exhausted: "项目 bot 的自主续修额度已经用完",
   consecutive_regressions: "连续两轮返修都冒出新的回归，继续自动修可能越修越乱",
   stagnant_core_blockers: "主干问题连续几轮没有进展",
@@ -77,11 +79,8 @@ const NITPICK_PATTERN = new RegExp(
 
 const REGRESSION_PATTERN = new RegExp(
   [
-    "回归",
     "改坏",
-    "原本正常",
-    "原来正常",
-    "之前正常",
+    "(?:原本|原来|之前)正常.{0,20}(?:失败|报错|失效|不可用|无法)",
     "破坏原有",
     "破坏了原",
     "修.{0,12}坏",
@@ -91,9 +90,7 @@ const REGRESSION_PATTERN = new RegExp(
     "数据丢失",
     "安全漏洞",
     "崩溃",
-    "regression",
-    "broke",
-    "broken",
+    "\\b(?:broke|broken)\\b",
     "no longer works",
   ].join("|"),
   "i",
@@ -113,63 +110,170 @@ export function blockingFindings(findings: WorkflowReviewFinding[] = []): Workfl
   return findings.filter((f) => f.severity === "P0" || f.severity === "P1");
 }
 
-function strippedLocation(location: string): string {
-  return String(location ?? "")
-    .trim()
-    .replace(/^([^\s，,]+?):\d+(?::\d+)?(?:-\d+(?::\d+)?)?(?=$|[\s，,])/u, "$1");
+function normalizedLocations(location: string): string[] {
+  const paths = location.split(/[；;，,]/u).map((entry) => {
+    const withoutLine = entry.trim().replace(/:(?:L)?\d+(?::\d+)?(?:-(?:L)?\d+(?::\d+)?)?$/u, "");
+    return /^[a-z]:\/$/i.test(withoutLine) ? withoutLine : withoutLine.replace(/^(.+?)\/+$/u, "$1");
+  });
+  return [...new Set(paths.filter(Boolean))].sort();
 }
 
 export function findingIdentity(finding: Pick<WorkflowReviewFinding, "owner" | "location" | "problem">): string {
   return JSON.stringify([
     finding.owner,
-    strippedLocation(finding.location),
-    String(finding.problem ?? "").trim(),
+    normalizedLocations(finding.location),
+    finding.problem.trim(),
   ]);
 }
 
+function problemTerms(problem: string): Set<string> {
+  const terms = new Set<string>();
+  for (const word of problem.toLowerCase().match(/\p{Script=Han}+|[a-z][\w-]*/gu) ?? []) {
+    if (/^\p{Script=Han}/u.test(word)) {
+      for (let i = 1; i < word.length; i++) terms.add(word.slice(i - 1, i + 1));
+    } else if (word.length > 2) {
+      terms.add(word);
+    }
+  }
+  return terms;
+}
+
+function namedDevices(problem: string): Map<string, Set<string>> {
+  const devices = new Map<string, Set<string>>();
+  const devicePattern = /(?<![\w/])(?:\/dev\/nvidia(?=\d)|(gpu|cpu|npu|tpu)(?![a-z_]))(?:[ \t]*(?:(?:设备(?:编号)?|编号|device|index|id)[ \t]*)?[-:#=：]?[ \t]*(\d+)\b)?/gi;
+  for (const [, name, id] of problem.matchAll(devicePattern)) {
+    const type = name?.toLowerCase() ?? "gpu";
+    const ids = devices.get(type) ?? new Set<string>();
+    if (id !== undefined) ids.add(id.replace(/^0+(?=\d)/, ""));
+    devices.set(type, ids);
+  }
+  return devices;
+}
+
+function conflictsOnNamedDevices(previous: string, current: string): boolean {
+  const before = namedDevices(previous);
+  const after = namedDevices(current);
+  if (before.size === 0 || after.size === 0) return false;
+  if (before.size !== after.size) return true;
+  for (const [type, oldIds] of before) {
+    const newIds = after.get(type);
+    if (!newIds || (oldIds.size > 0 && newIds.size > 0 &&
+        (oldIds.size !== newIds.size || [...oldIds].some((id) => !newIds.has(id))))) return true;
+  }
+  return false;
+}
+
+function conflictsOnHostServices(previous: string, current: string): boolean {
+  const unitName = /(?<![\w./@\\-])([\w][\w.@-]*\.service)(?![\w/@\\-]|\.[\w.])/g;
+  const loopbackEndpoint = /(?<![\w./@:\\-])(?:[a-z][\w+.-]*:\/\/)?(?:localhost|127\.0\.0\.1|\[::1\])[:：](\d{1,5})(?![\w:]|\.\d)/gi;
+  const units = (problem: string) => Array.from(problem.matchAll(unitName), ([, unit]) => unit);
+  const ports = (problem: string) => Array.from(problem.matchAll(loopbackEndpoint), ([, port]) => Number(port))
+    .filter((port) => port > 0 && port <= 65535);
+
+  // Compare like identifiers only. A missing identifier or any shared identifier is inconclusive.
+  return [[units(previous), units(current)], [ports(previous), ports(current)]].some(([before, after]) => {
+    const currentIds = new Set<string | number>(after);
+    return before.length > 0 && currentIds.size > 0 && before.every((id) => !currentIds.has(id));
+  });
+}
+
+function rewordedFinding(previous: WorkflowReviewFinding, current: WorkflowReviewFinding): boolean {
+  if (previous.owner !== current.owner ||
+      (previous.category === "environment_blocker") !== (current.category === "environment_blocker") ||
+      isNitpickFinding(previous) !== isNitpickFinding(current) ||
+      current.introducedInRound === true ||
+      current.category === "regression") return false;
+
+  const previousPaths = normalizedLocations(previous.location);
+  const currentPaths = normalizedLocations(current.location);
+  const overlap = currentPaths.filter((file) => previousPaths.includes(file)).length;
+  const smallerPathCount = Math.min(previousPaths.length, currentPaths.length);
+  const sameProblem = previous.problem.trim() === current.problem.trim();
+  if (sameProblem && overlap > 0 && overlap === smallerPathCount) return true;
+  const singleLocation = previousPaths.length === 1 && currentPaths.length === 1;
+  if (singleLocation ? overlap !== 1 : overlap < 2 || overlap * 2 < smallerPathCount) {
+    return false;
+  }
+  if (sameProblem) return true;
+  if (current.category === "environment_blocker" &&
+      (conflictsOnNamedDevices(previous.problem, current.problem) || conflictsOnHostServices(previous.problem, current.problem))) {
+    return false;
+  }
+  const previousTerms = problemTerms(previous.problem);
+  const currentTerms = problemTerms(current.problem);
+  const shared = [...currentTerms].filter((term) => previousTerms.has(term)).length;
+  // A common file alone is weak evidence. Require stronger wording agreement for single-file findings.
+  return shared >= 3 && shared >= Math.min(previousTerms.size, currentTerms.size) * (singleLocation ? 0.65 : 0.4);
+}
+
+/** Match exact identities first, then accept only unambiguous one-to-one rewordings. */
+export function matchRoundFindings(
+  previous: WorkflowReviewFinding[],
+  current: WorkflowReviewFinding[],
+): { matched: Set<WorkflowReviewFinding>; uncertainMatching: boolean } {
+  const unmatchedPrevious = [...previous];
+  const matched = new Set<WorkflowReviewFinding>();
+  for (const finding of current) {
+    if (finding.introducedInRound === true) continue;
+    const key = findingIdentity(finding);
+    const index = unmatchedPrevious.findIndex((other) =>
+      (finding.category !== "regression" || other.category === "regression") &&
+      findingIdentity(other) === key,
+    );
+    if (index < 0) continue;
+    unmatchedPrevious.splice(index, 1);
+    matched.add(finding);
+  }
+
+  const candidates = current.filter((finding) => !matched.has(finding)).map((finding) => ({
+    finding,
+    matches: unmatchedPrevious.filter((other) => rewordedFinding(other, finding)),
+  }));
+  let uncertainMatching = false;
+  for (const { finding, matches } of candidates) {
+    if (matches.length !== 1 ||
+        candidates.some((other) => other.finding !== finding && other.matches.includes(matches[0]))) continue;
+    matched.add(finding);
+    uncertainMatching = true;
+  }
+  return { matched, uncertainMatching };
+}
+
 export function isNitpickFinding(finding: WorkflowReviewFinding | undefined): boolean {
-  return Boolean(finding && finding.category === "edge_case_nitpick" && finding.severity !== "P0");
+  return Boolean(finding && finding.category === "edge_case_nitpick" &&
+    finding.severity !== "P0" && finding.introducedInRound !== true);
 }
 
 function classifyNewFinding(
   finding: WorkflowReviewFinding,
-  ctx: { round: number; reappeared: boolean; reworded: boolean },
+  reappeared: boolean,
 ): [WorkflowFindingEvolutionCategory, string, boolean] {
   if (finding.category === "regression") {
     return ["real_regression", "审阅标注为回归", true];
   }
+  if (finding.introducedInRound === true) {
+    return ["real_regression", "审阅标注为本轮新引入的问题", true];
+  }
   if (isNitpickFinding(finding)) {
     return ["nitpick", "审阅标注为边角挑刺", false];
   }
-  if (finding.category === "core_blocker" && finding.introducedInRound === true) {
-    return ["real_regression", "审阅标注为本轮返修新引入的核心问题", true];
+  if (finding.introducedInRound === false) {
+    return ["unclassified", "审阅标注为既有问题", false];
   }
-  const text = String(finding.problem ?? "");
-  if (REGRESSION_PATTERN.test(text)) {
-    return ["real_regression", "描述中出现回归或破坏原有功能的迹象", true];
+  if (REGRESSION_PATTERN.test(finding.problem)) {
+    return ["real_regression", "描述中出现破坏原有功能的迹象", true];
   }
-  if (finding.severity !== "P0" && NITPICK_PATTERN.test(text)) {
+  if (finding.severity !== "P0" && NITPICK_PATTERN.test(finding.problem)) {
     return ["nitpick", "描述属于极端输入、理论边界或风格洁癖", false];
   }
-  if (ctx.reappeared) {
+  if (reappeared) {
     return ["real_regression", "此前已关闭的问题重新出现（修 A 坏 B）", true];
   }
-  if (finding.category === "core_blocker") {
-    return ["unclassified", "审阅标注为核心问题，但未指明是否本轮引入", false];
-  }
-  if (ctx.round >= 1 && ctx.reworded) {
-    return ["unclassified", "同一位置问题换了表述，可能仍是旧问题", false];
-  }
-  if (ctx.round >= 1) {
-    return ["real_regression", "复审新冒出的阻断问题（上一轮不存在）", false];
-  }
-  return ["unclassified", "首轮审阅发现", false];
+  return ["unclassified", "缺少本轮引入或原功能受损的证据", false];
 }
 
 interface InternalRoundStats {
-  round: number;
   blocking: WorkflowReviewFinding[];
-  keys: string[];
   blockingCount: number;
   fixedFromPrevious: number | null;
   uncertainMatching: boolean;
@@ -192,8 +296,8 @@ export function analyzeRoundEvolution(
   const everSeen = new Set<string>();
 
   for (let round = 0; round < reviewsByRound.length; round++) {
-    const review = reviewsByRound[round];
-    const blocking = review ? blockingFindings(review.findings) : [];
+    const allBlockers = blockingFindings(reviewsByRound[round]?.findings);
+    const blocking = allBlockers.filter((f) => f.category !== "environment_blocker");
     const keys = blocking.map(findingIdentity);
     const previous = rounds[round - 1];
     let fixedFromPrevious: number | null = null;
@@ -201,33 +305,13 @@ export function analyzeRoundEvolution(
     const items: Array<WorkflowNewFindingBreakdownItem & { explicit: boolean }> = [];
 
     if (previous) {
-      const prevKeys = new Set(previous.keys);
-      const currKeys = new Set(keys);
-      const place = (f: WorkflowReviewFinding) =>
-        JSON.stringify([f.owner, strippedLocation(f.location)]);
-      const missing = previous.blocking.filter((f) => !currKeys.has(findingIdentity(f)));
-      const unmatchedPlaces = missing.map(place);
-      const reworded = new Set<WorkflowReviewFinding>();
-      for (const finding of blocking) {
-        const idx = prevKeys.has(findingIdentity(finding))
-          ? -1
-          : unmatchedPlaces.indexOf(place(finding));
-        if (idx === -1) continue;
-        unmatchedPlaces.splice(idx, 1);
-        reworded.add(finding);
-      }
-      uncertainMatching = reworded.size > 0;
-      fixedFromPrevious = missing.length - reworded.size;
+      const matches = matchRoundFindings(previous.blocking, blocking);
+      uncertainMatching = matches.uncertainMatching;
+      fixedFromPrevious = previous.blocking.length - matches.matched.size;
 
       for (const finding of blocking) {
-        const key = findingIdentity(finding);
-        if (prevKeys.has(key) && finding.introducedInRound !== true) continue;
-        const reappeared = everSeen.has(key) && !prevKeys.has(key);
-        const [category, reason, explicit] = classifyNewFinding(finding, {
-          round,
-          reappeared,
-          reworded: reworded.has(finding),
-        });
+        if (matches.matched.has(finding)) continue;
+        const [category, reason, explicit] = classifyNewFinding(finding, everSeen.has(findingIdentity(finding)));
         items.push({
           owner: finding.owner,
           severity: finding.severity,
@@ -246,9 +330,7 @@ export function analyzeRoundEvolution(
     ).length;
     const nitpickCount = items.filter((item) => item.category === "nitpick").length;
     rounds.push({
-      round,
       blocking,
-      keys,
       blockingCount: blocking.length,
       fixedFromPrevious,
       uncertainMatching,
@@ -257,7 +339,7 @@ export function analyzeRoundEvolution(
       explicitRegressionCount,
       nitpickCount,
       unclassifiedCount: items.length - realRegressionCount - nitpickCount,
-      allNitpick: blocking.length > 0 && blocking.every(isNitpickFinding),
+      allNitpick: allBlockers.length > 0 && allBlockers.every(isNitpickFinding),
     });
     keys.forEach((k) => everSeen.add(k));
   }
@@ -277,7 +359,7 @@ export function analyzeRoundEvolution(
       (curr.blockingCount >= prev.blockingCount || curr.explicitRegressionCount > 0),
   );
   const stagnantRounds = countBack(
-    (curr, prev) => curr.blockingCount >= prev.blockingCount && curr.fixedFromPrevious === 0,
+    (curr, prev) => curr.blockingCount > 0 && curr.blockingCount >= prev.blockingCount && curr.fixedFromPrevious === 0,
   );
   const previous = rounds[rounds.length - 2];
 
@@ -388,6 +470,31 @@ export function evaluateReviewGateAuthority(input: {
     ["fix-all", "instruct-backend", "instruct-frontend", "instruct-contract", "summarize", "stop"],
     "核心问题仍在收敛中且自主额度有余，项目 bot 可继续安排一轮返修。",
   );
+}
+
+export function evaluateHostVerificationGateAuthority(input: {
+  gateMode: "bot-auto" | "human";
+  botAutoHostReReviewsUsed: number;
+  maxBotAutoHostReReviews: number;
+}): WorkflowGateAuthority {
+  const remaining = Math.max(0, input.maxBotAutoHostReReviews - input.botAutoHostReReviewsUsed);
+  const escalationReasons = [
+    ...(input.gateMode === "human" ? ["explicit_human_gate_mode"] : []),
+    ...(remaining === 0 ? ["bot_auto_host_re_review_limit_exhausted"] : []),
+  ];
+  const humanOnly = escalationReasons.length > 0;
+  return {
+    ...input,
+    botAutoHostReReviewsRemaining: remaining,
+    authority: humanOnly ? "human" : "project-bot",
+    mustEscalateToHuman: humanOnly,
+    escalationReasons,
+    allowedBotChoices: humanOnly ? [] : ["re-review"],
+    recommendedAction: "re-review",
+    recommendedReason: humanOnly
+      ? "由主人提供宿主机验证回执后直接复审。"
+      : "项目 bot 补齐宿主机验证回执后可直接发起只读复审。",
+  };
 }
 
 export function evaluateHandoffGateAuthority(input: {
@@ -611,7 +718,7 @@ export function renderEvolutionSummary(
     .join("，");
   const lines = [
     "多轮返修演化监测：",
-    `- 各轮阻断问题数：${counts || "暂无"}`,
+    `- 各轮可返修阻断问题数：${counts || "暂无"}`,
     evolution.fixedFromPrevious === null
       ? "- 首轮审阅，尚无历史返修对比"
       : `- 较上一轮确认关闭：${evolution.fixedFromPrevious} 个${evolution.uncertainMatching ? "（含同位置改写，按保守口径计）" : ""}`,

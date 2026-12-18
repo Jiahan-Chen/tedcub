@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -32,6 +33,7 @@ import {
   evaluateReviewGateAuthority,
   extractLessonSignals,
   isNitpickFinding,
+  matchRoundFindings,
   runWorkflowRetrospective,
 } from "./workflow-governance.js";
 import {
@@ -57,22 +59,24 @@ import {
   resolveWorkflowStageSkills,
 } from "./workflow-skills.js";
 
+const execFileAsync = promisify(execFile);
+
 function mkTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-function initTempGitRepo(): string {
+async function initTempGitRepo(): Promise<string> {
   const dir = mkTempDir("tedcub-wf2-repo-");
-  execFileSync("git", ["init", "-b", "main"], { cwd: dir });
-  execFileSync("git", ["config", "user.name", "Tedcub Test"], { cwd: dir });
-  execFileSync("git", ["config", "user.email", "test@tedcub.local"], { cwd: dir });
+  await execFileAsync("git", ["init", "-b", "main"], { cwd: dir });
+  await execFileAsync("git", ["config", "user.name", "Tedcub Test"], { cwd: dir });
+  await execFileAsync("git", ["config", "user.email", "test@tedcub.local"], { cwd: dir });
   fs.mkdirSync(path.join(dir, "backend"), { recursive: true });
   fs.mkdirSync(path.join(dir, "frontend"), { recursive: true });
   fs.writeFileSync(path.join(dir, "README.md"), "# Phase 2 Test Repo\n", "utf8");
   fs.writeFileSync(path.join(dir, "backend", "api.ts"), "export const v = 1;\n", "utf8");
   fs.writeFileSync(path.join(dir, "frontend", "App.tsx"), "export const App = () => null;\n", "utf8");
-  execFileSync("git", ["add", "."], { cwd: dir });
-  execFileSync("git", ["commit", "-m", "init"], { cwd: dir });
+  await execFileAsync("git", ["add", "."], { cwd: dir });
+  await execFileAsync("git", ["commit", "-m", "init"], { cwd: dir });
   return dir;
 }
 
@@ -178,11 +182,135 @@ test("Phase 2.1: round evolution detects converging, nitpick_only, regression, a
   const evNitpick = analyzeRoundEvolution([r1, r2NitpickOnly]);
   assert.equal(evNitpick.allCurrentBlockersAreNitpick, true);
   assert.equal(evNitpick.trend, "nitpick_only");
+
+  const r2Introduced = makeReviewRecord(2, [{ ...nitpickFinding, introducedInRound: true }]);
+  const evIntroduced = analyzeRoundEvolution([r1, r2Introduced]);
+  assert.equal(evIntroduced.newlyIntroducedBreakdown.realRegressionCount, 1);
+  assert.equal(evIntroduced.allCurrentBlockersAreNitpick, false);
+  assert.equal(evIntroduced.trend, "regression_detected");
+});
+
+test("09ac rounds 10–12 keep the existing blocker across wording and path changes", () => {
+  const findings: WorkflowReviewFinding[] = [
+    {
+      "severity": "P1",
+      "owner": "backend",
+      "location": "/home/martin/AI/Strata/results/basalt-comparison/；/home/martin/AI/Strata/scripts/run_basalt_guarded.py:396-401；/home/martin/AI/Strata/evaluation/run_qwen4_nvfp4_regression.py:386-406；/home/martin/AI/Strata/evidence/basalt-2f3e47f9-20261217/verification.md:56-84",
+      "problem": "无法从验收目录证明候选八档能在指定 GPU 上完成加载、推理、安全退休和原档恢复。按守护实际写出的 binary_sha256、source_commit 及 config_sha256 逐份比对，125 份清单未匹配候选，亦缺两版 MTP、DMTP 的 NVFP4 权重配 INT8 KV 的质量、速度及真实 4×512K 对照。离线配置与模拟测试不足以判断候选可上线。",
+      "suggestion": "请项目 bot 在授权维护窗口先核实宿主机受管任务与已有产物，复用有效证据，仅补缺项并保留首次失败。继续使用默认 20261211，收到真实回执后再做上线判断。",
+      "category": "core_blocker",
+      "introducedInRound": false
+    },
+    {
+      "severity": "P1",
+      "owner": "backend",
+      "location": "/home/martin/AI/Strata/results/basalt-comparison/；/home/martin/AI/Strata/scripts/run_basalt_guarded.py:396-401；/home/martin/AI/Strata/evaluation/run_qwen4_nvfp4_regression.py:386-406；/home/martin/AI/Strata/evidence/basalt-2f3e47f9-20261217/verification.md:56-84",
+      "problem": "按守护写入的 binary_sha256、source_commit、config_sha256 比对 102 份顶层和 23 份嵌套清单，均无候选匹配，未发现 qwen4-regression/result.json。无法确认八档实机加载、短答、安全退休和原档恢复，也无法验收两版 MTP、DMTP 的 NVFP4 质量、速度及真实四路同时解码。",
+      "suggestion": "由项目 bot 在获授权的宿主机维护窗口核实已有任务，复用合格回执并仅补缺项，保留首次失败。维持默认 20261211，待真实结果可查后复审。",
+      "category": "core_blocker",
+      "introducedInRound": false
+    },
+    {
+      "severity": "P1",
+      "owner": "backend",
+      "location": "/home/martin/AI/Strata/evidence/basalt-2f3e47f9-20261217/verification.md:56-84，/home/martin/AI/Strata/results/basalt-comparison/",
+      "problem": "递归核查 125 份实例 manifest.json，binary_sha256、source_commit、config_sha256 均无封存候选匹配，未找到 qwen4-regression/result.json。无法验证八档真实加载、短答、退休和原档恢复，也无法判断两档 Qwen4 的质量、速度及 4×512K 实际并发是否满足要求。",
+      "suggestion": "由项目 bot 在授权维护窗口先核对宿主机既有任务和产物，复用有效证据，仅对缺项登记受管任务。逐档留存身份、短答、资源和退休回执，补齐 MTP、DMTP 配对实测与原档恢复，保留首次失败。复审前保持默认 20261211，不切换或重启 18300。",
+      "category": "core_blocker",
+      "introducedInRound": false
+    }
+  ];
+  for (const count of [2, 3]) {
+    const evolution = analyzeRoundEvolution(findings.slice(0, count).map((finding, i) =>
+      makeReviewRecord(10 + i, [finding]),
+    ));
+    assert.equal(evolution.consecutiveRegressionRounds, 0);
+    assert.equal(evolution.fixedFromPrevious, 0);
+    assert.equal(evolution.newlyIntroducedCount, 0);
+    assert.equal(evolution.uncertainMatching, true);
+  }
+
+  const previous = findings[2];
+  const same = { ...previous, location: previous.location.split("，").reverse().join(";") + ", " + previous.location.split("，")[0] };
+  const different = { ...same, problem: "删除接口接受匿名请求并绕过管理员检查", introducedInRound: true };
+  const first = makeReviewRecord(12, [previous]);
+  const sameEvolution = analyzeRoundEvolution([first, makeReviewRecord(13, [same])]);
+  assert.equal(sameEvolution.uncertainMatching, false);
+  assert.equal(sameEvolution.fixedFromPrevious, 0);
+  const differentEvolution = analyzeRoundEvolution([first, makeReviewRecord(13, [different])]);
+  assert.equal(differentEvolution.newlyIntroducedBreakdown.realRegressionCount, 1);
+  assert.equal(differentEvolution.fixedFromPrevious, 1);
+
+  const noFalsePositive = analyzeRoundEvolution([
+    first,
+    makeReviewRecord(13, [{ ...previous, location: "checks.py", introducedInRound: false, problem: "qwen4-regression/result.json 未找到，未发现回归" }]),
+  ]);
+  assert.equal(noFalsePositive.newlyIntroducedBreakdown.realRegressionCount, 0);
+
+  const destructive = { ...previous, location: "checks.py", introducedInRound: false, problem: "破坏原有恢复流程，服务无法启动" };
+  assert.equal(analyzeRoundEvolution([first, makeReviewRecord(13, [destructive])]).consecutiveRegressionRounds, 0);
+  assert.equal(analyzeRoundEvolution([first, makeReviewRecord(13, [{ ...destructive, category: "regression" }])]).consecutiveRegressionRounds, 1);
+  assert.equal(analyzeRoundEvolution([first, makeReviewRecord(13, [{ ...destructive, introducedInRound: undefined }])]).consecutiveRegressionRounds, 1);
+  const distinct = analyzeRoundEvolution([first, makeReviewRecord(13, [{ ...different, introducedInRound: false }])]);
+  assert.equal(distinct.fixedFromPrevious, 1);
+  assert.equal(distinct.newlyIntroducedCount, 1);
+
+  const environment = { ...previous, category: "environment_blocker", introducedInRound: true } as const;
+  const environmentEvolution = analyzeRoundEvolution([makeReviewRecord(12, [environment]), makeReviewRecord(13, [environment])]);
+  assert.equal(environmentEvolution.consecutiveRegressionRounds, 0);
+  assert.equal(environmentEvolution.stagnantRounds, 0);
+});
+
+test("finding path subsets match identical text only with one unambiguous owner match", () => {
+  const previous: WorkflowReviewFinding = {
+    severity: "P1", owner: "backend", category: "environment_blocker",
+    location: "evidence/report.md:1; results/gpu.json:3",
+    problem: "Missing GPU host receipt", suggestion: "Attach receipt",
+  };
+  const shorter = { ...previous, location: "results/gpu.json:5" };
+  assert.equal(matchRoundFindings([previous], [shorter]).matched.size, 1);
+  assert.equal(matchRoundFindings([previous], [{ ...shorter, owner: "frontend" }]).matched.size, 0);
+  assert.equal(matchRoundFindings([previous], [{ ...shorter, introducedInRound: true }]).matched.size, 0);
+  assert.equal(matchRoundFindings([previous], [{ ...shorter, problem: "Missing GPU host log" }]).matched.size, 0);
+  assert.equal(matchRoundFindings([previous], [{ ...shorter, location: "results/other.json" }]).matched.size, 0);
+  const another = { ...previous, location: "evidence/other.md; results/gpu.json" };
+  assert.equal(matchRoundFindings([previous, another], [shorter]).matched.size, 0);
+  assert.equal(matchRoundFindings([shorter], [previous, another]).matched.size, 0);
+});
+
+test("explicit device identifiers affect only environment blocker wording matches", () => {
+  const previous: WorkflowReviewFinding = {
+    severity: "P1", owner: "backend", category: "environment_blocker", location: "evidence/report.md",
+    problem: "无法从宿主机验收报告确认 GPU0 已完成推理验证", suggestion: "补充验收证据",
+  };
+  const current = { ...previous, problem: previous.problem.replace("GPU0", "GPU 编号 1") };
+  assert.equal(matchRoundFindings([previous], [current]).matched.size, 0);
+  assert.equal(matchRoundFindings([previous], [{ ...current, problem: previous.problem.replace("GPU0", "GPU 编号 0") }]).matched.size, 1);
+  const asCoreBlocker = (finding: WorkflowReviewFinding): WorkflowReviewFinding => ({ ...finding, category: "core_blocker" });
+  assert.equal(matchRoundFindings([asCoreBlocker(previous)], [asCoreBlocker(current)]).matched.size, 1);
+});
+
+test("environment service conflicts require disjoint explicit resources of the same kind", () => {
+  const finding = (resource: string, category: WorkflowReviewFinding["category"] = "environment_blocker"): WorkflowReviewFinding => ({
+    severity: "P1", owner: "backend", category, location: "evidence/report.md",
+    problem: `The host validation receipt is missing from the deployment evidence folder for ${resource}.`,
+    suggestion: "Attach the receipt",
+  });
+  const matches = (before: string, after: string, category?: WorkflowReviewFinding["category"]) =>
+    matchRoundFindings([finding(before, category)], [finding(after, category)]).matched.size;
+  assert.equal(matches("inference.service", "database.service"), 0);
+  assert.equal(matches("localhost:4173", "127.0.0.1:4280"), 0);
+  assert.equal(matches("inference.service and cache.service", "database.service and cache.service"), 1);
+  assert.equal(matches("localhost:4173 and [::1]:4280", "127.0.0.1:4280 and localhost:5260"), 1);
+  assert.equal(matches("inference.service", "the systemd unit"), 1);
+  assert.equal(matches("run 4173 and reports/inference.service", "run 4280 and reports/database.service"), 1);
+  assert.equal(matches("/tmp/localhost:4173/report", "/tmp/localhost:4280/report"), 1);
+  assert.equal(matches("inference.service", "database.service", "core_blocker"), 1);
 });
 
 test("Phase 2.1: review gate authority machine-checks quota & escalations, and reopens on bot overreach", async () => {
   const dataDir = mkTempDir("tedcub-wf2-gov-data-");
-  const repoDir = initTempGitRepo();
+  const repoDir = await initTempGitRepo();
   const worktreeBaseDir = mkTempDir("tedcub-wf2-gov-wt-");
 
   try {

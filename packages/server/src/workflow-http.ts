@@ -61,6 +61,8 @@ export function mountWorkflowStartRoute(
           body.notificationMode === "quiet" || body.notificationMode === "verbose"
             ? body.notificationMode
             : undefined,
+        maxBotAutoHostReReviews:
+          typeof body.maxBotAutoHostReReviews === "number" ? body.maxBotAutoHostReReviews : undefined,
         maxBotAutoGateRounds:
           typeof body.maxBotAutoGateRounds === "number" ? body.maxBotAutoGateRounds : undefined,
         maxBotAutoHandoffRetries:

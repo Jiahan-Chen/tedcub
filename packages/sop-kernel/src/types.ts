@@ -807,6 +807,7 @@ export interface WorkflowStageTemplate {
 
 export interface WorkflowProfileConfig {
   hostAccess?: boolean;
+  maxBotAutoHostReReviews?: number;
   extraAllowedDirectories?: string[];
   reviewLoopbackUrls?: string[];
   description: string;
@@ -822,7 +823,7 @@ export interface WorkflowProfilesFile {
 
 export type FindingSeverity = "P0" | "P1" | "P2";
 export type FindingOwner = "frontend" | "backend" | "contract";
-export type FindingCategory = "core_blocker" | "regression" | "edge_case_nitpick";
+export type FindingCategory = "core_blocker" | "regression" | "edge_case_nitpick" | "environment_blocker";
 export type ReviewVerdict = "PASS" | "PASS_WITH_NOTES" | "CHANGES_REQUESTED";
 
 export interface WorkflowReviewFinding {
@@ -854,6 +855,7 @@ export interface WorkflowReviewRecord extends WorkflowReviewOutput {
 export type WorkflowGateChoice =
   | "summarize"
   | "fix-all"
+  | "re-review"
   | "instruct-frontend"
   | "instruct-backend"
   | "instruct-contract"
@@ -877,6 +879,7 @@ export type WorkflowGateDecidedBy = "project-bot" | "human";
 
 export type WorkflowGateKind =
   | "review"
+  | "host_verification"
   | "switch"
   | "handoff"
   | "longtask-limit"
@@ -930,6 +933,9 @@ export interface WorkflowGateAuthority {
   botAutoGateRoundsUsed?: number;
   maxBotAutoGateRounds?: number;
   botAutoGateRoundsRemaining?: number;
+  botAutoHostReReviewsUsed?: number;
+  maxBotAutoHostReReviews?: number;
+  botAutoHostReReviewsRemaining?: number;
   botAutoHandoffRetriesUsed?: number;
   maxBotAutoHandoffRetries?: number;
   botAutoHandoffRetriesRemaining?: number;
@@ -1041,6 +1047,8 @@ export interface WorkflowGateDecision {
   decidedBy: WorkflowGateDecidedBy;
   reason?: string;
   switchModel?: WorkflowModelCandidate;
+  /** Workspace and capability at the time of a host gate’s human-directed repair. */
+  hostVerificationRepair?: { hostAccess: boolean; workspaceFingerprint?: string };
   authority?: WorkflowGateDecidedBy;
   mustEscalateToHuman?: boolean;
   escalationReasons?: string[];
@@ -1114,6 +1122,7 @@ export interface WorkflowRunOptions {
   notificationMode?: WorkflowNotificationMode;
   /** Phase 2: bot-auto governance quotas (defaults: 3 / 2 / 2). */
   maxBotAutoGateRounds?: number;
+  maxBotAutoHostReReviews?: number;
   maxBotAutoHandoffRetries?: number;
   maxBotAutoLongTaskContinues?: number;
   /** Phase 2: stage dual-track skill merge mode and per-stage overrides. */
@@ -1144,6 +1153,7 @@ export type WorkflowCurrentStage =
   | null;
 
 export interface WorkflowOperationalCounters {
+  botAutoHostReReviewsUsed?: number;
   botAutoHandoffRetriesUsed: number;
   botAutoLongTaskContinuesUsed: number;
 }

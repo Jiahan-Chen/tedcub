@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { promisify } from "node:util";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -27,6 +28,8 @@ import { scanOverlappingWorktreeFiles } from "./workflow-worktree.js";
 import { SquadPipelineRunner } from "./squad-runner.js";
 import { launchWorkflowLongTask, WorkflowLongTaskSandboxError } from "./workflow-longtask.js";
 
+const execFileAsync = promisify(execFile);
+
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
@@ -39,7 +42,7 @@ function makeKernel(dataDir: string): SopKernel {
   });
 }
 
-function initSandboxGitRepo(rootDir: string): void {
+async function initSandboxGitRepo(rootDir: string): Promise<void> {
   fs.mkdirSync(path.join(rootDir, "backend"), { recursive: true });
   fs.mkdirSync(path.join(rootDir, "frontend"), { recursive: true });
   fs.writeFileSync(
@@ -54,15 +57,15 @@ function initSandboxGitRepo(rootDir: string): void {
   );
   fs.writeFileSync(path.join(rootDir, "shared.txt"), "initial\n", "utf8");
 
-  execFileSync("git", ["init", "-b", "main"], { cwd: rootDir, stdio: "pipe" });
-  execFileSync("git", ["config", "user.name", "Tedcub Test"], { cwd: rootDir, stdio: "pipe" });
-  execFileSync("git", ["config", "user.email", "test@tedcub.local"], { cwd: rootDir, stdio: "pipe" });
-  execFileSync("git", ["add", "."], { cwd: rootDir, stdio: "pipe" });
-  execFileSync("git", ["commit", "-m", "init sandbox repo"], { cwd: rootDir, stdio: "pipe" });
+  await execFileAsync("git", ["init", "-b", "main"], { cwd: rootDir });
+  await execFileAsync("git", ["config", "user.name", "Tedcub Test"], { cwd: rootDir });
+  await execFileAsync("git", ["config", "user.email", "test@tedcub.local"], { cwd: rootDir });
+  await execFileAsync("git", ["add", "."], { cwd: rootDir });
+  await execFileAsync("git", ["commit", "-m", "init sandbox repo"], { cwd: rootDir });
 }
 
-function gitStdout(cwd: string, args: string[]): string {
-  return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+async function gitStdout(cwd: string, args: string[]): Promise<string> {
+  return (await execFileAsync("git", args, { cwd })).stdout.trim();
 }
 
 test("workflow-review enforces blockingCount & verdict consistency and rejects invalid format", () => {
@@ -627,8 +630,8 @@ test("End-to-end 5-stage pipeline: worktree isolation, review->same-subroom repa
   const worktreeBaseDir = makeTempDir("tedcub-wf-e2e-wt-");
 
   try {
-    initSandboxGitRepo(repoDir);
-    const initialCommit = gitStdout(repoDir, ["rev-parse", "HEAD"]);
+    await initSandboxGitRepo(repoDir);
+    const initialCommit = await gitStdout(repoDir, ["rev-parse", "HEAD"]);
     const kernel = makeKernel(dataDir);
     const projectRoom = kernel.createRoom({
       name: "sandbox · 项目 bot",
@@ -793,15 +796,15 @@ test("End-to-end 5-stage pipeline: worktree isolation, review->same-subroom repa
     assert.equal(reviewRoomIds[0], reviewRoomIds[1], "Re-review must continue in exact same review sub-room");
 
     // Criterion #4: Main workspace untouched & zero auto commits
-    assert.equal(gitStdout(repoDir, ["status", "--porcelain"]), "", "Main repo must remain clean");
-    assert.equal(gitStdout(repoDir, ["rev-parse", "HEAD"]), initialCommit, "No git commit allowed in main repo");
+    assert.equal(await gitStdout(repoDir, ["status", "--porcelain"]), "", "Main repo must remain clean");
+    assert.equal(await gitStdout(repoDir, ["rev-parse", "HEAD"]), initialCommit, "No git commit allowed in main repo");
     assert.equal(
-      gitStdout(atGate.worktrees.backend!.path, ["rev-parse", "HEAD"]),
+      await gitStdout(atGate.worktrees.backend!.path, ["rev-parse", "HEAD"]),
       initialCommit,
       "No git commit allowed in backend worktree",
     );
     assert.equal(
-      gitStdout(atGate.worktrees.frontend!.path, ["rev-parse", "HEAD"]),
+      await gitStdout(atGate.worktrees.frontend!.path, ["rev-parse", "HEAD"]),
       initialCommit,
       "No git commit allowed in frontend worktree",
     );
@@ -819,6 +822,7 @@ test("End-to-end 5-stage pipeline: worktree isolation, review->same-subroom repa
     // Criterion #6: humanOnly gate rejects project-bot with 403 via tedcub_workflow tool
     const toolHost = runner.createToolHost();
     const botReject = await toolHost.answerGate({
+      callerRoomId: projectRoom.id,
       runId: started.runId,
       gateId: atGate.activeGate!.gateId,
       choice: "summarize",
@@ -895,7 +899,7 @@ test("End-to-end 5-stage pipeline: worktree isolation, review->same-subroom repa
       force: true,
     });
     assert.equal(cleanupOk.ok, true);
-    const wtList = gitStdout(repoDir, ["worktree", "list"]);
+    const wtList = await gitStdout(repoDir, ["worktree", "list"]);
     assert.ok(!wtList.includes(started.runId), "Worktrees must be removed from git worktree list");
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
@@ -910,7 +914,7 @@ test("Model candidate failover marks attempt 1 sub-room superseded and succeeds 
   const worktreeBaseDir = makeTempDir("tedcub-wf-failover-wt-");
 
   try {
-    initSandboxGitRepo(repoDir);
+    await initSandboxGitRepo(repoDir);
     // Write custom profile with broken primary for research and working fallback[0]
     const profiles = loadOrInitWorkflowProfiles(dataDir);
     profiles.profiles["failover-test"] = {
@@ -1034,7 +1038,7 @@ test("Multi-draft concurrent runs in same direct project room stay isolated and 
   const worktreeBaseDir = makeTempDir("tedcub-wf-multi-wt-");
 
   try {
-    initSandboxGitRepo(repoDir);
+    await initSandboxGitRepo(repoDir);
     const kernel = makeKernel(dataDir);
     const projectRoom = kernel.createRoom({
       name: "multi-draft · 项目 bot",
@@ -1465,7 +1469,7 @@ test("WorkflowRunner notificationMode quiet suppresses routine mother-room progr
   const worktreeBaseDir = makeTempDir("tedcub-wf-notify-wt-");
 
   try {
-    initSandboxGitRepo(repoDir);
+    await initSandboxGitRepo(repoDir);
     const kernel = makeKernel(dataDir);
     const projectRoom = kernel.createRoom({
       name: "Notify Project",
@@ -1630,6 +1634,7 @@ test("workflow host permissions are persisted and scoped to each stage", async (
   const projectRoomId = kernel.createRoom({ name: "Host permissions", kind: "direct" }).id;
   const launchAttempts: Array<Parameters<typeof launchWorkflowLongTask>[0]> = [];
   const dataDir = path.join(root, "workflow");
+  const prompts = new Map<string, Map<WorkflowStageId, string>>();
   const runner = new WorkflowRunner({
     kernel,
     dataDir,
@@ -1644,7 +1649,10 @@ test("workflow host permissions are persisted and scoped to each stage", async (
         status: "done", exitCode: 0, ownedByRun: true, startedAt: new Date().toISOString(),
       };
     },
-    executeTurn: async ({ stage }) => {
+    executeTurn: async ({ runId, stage, prompt }) => {
+      const runPrompts = prompts.get(runId) ?? new Map<WorkflowStageId, string>();
+      runPrompts.set(stage, prompt);
+      prompts.set(runId, runPrompts);
       return {
         ok: true,
         text: stage === "review"
@@ -1659,7 +1667,9 @@ test("workflow host permissions are persisted and scoped to each stage", async (
     fs.rmSync(root, { recursive: true, force: true });
   });
 
-  const input = { projectRoomId, projectRoot, task: "Verify host permissions", useWorktree: false };
+  const input = {
+    projectRoomId, projectRoot, task: "Verify deployment", constraints: "实测本地端口 4173 上的验收服务", useWorktree: false,
+  };
   const host = runner.createToolHost();
   const options = [
     { profile: "default" },
@@ -1687,6 +1697,10 @@ test("workflow host permissions are persisted and scoped to each stage", async (
     const runId = result.text;
     const atGate = await runner.waitForSettled(runId, 5_000);
     assert.equal(atGate?.status, "waiting_gate", JSON.stringify(atGate?.stages));
+    const wrongGate = await runner.answerGate({
+      runId, gateId: atGate!.activeGate!.gateId, choice: "re-review", reason: "evidence.md", decidedBy: "human",
+    });
+    assert.equal(wrongGate.statusCode, 400);
     await runner.answerGate({
       runId,
       gateId: atGate!.activeGate!.gateId,
@@ -1696,6 +1710,10 @@ test("workflow host permissions are persisted and scoped to each stage", async (
     const finished = (await runner.waitForSettled(runId, 5_000))!;
     assert.equal(finished.status, "awaiting_final_review");
     const hostAccess = index === 2 || index === 4;
+    for (const stage of ["research", "backend"] as const) {
+      assert.equal(prompts.get(runId)?.get(stage)?.includes("隔离能力提示"), !hostAccess);
+    }
+    assert.doesNotMatch(prompts.get(runId)?.get("frontend") ?? "", /隔离能力提示/);
     const extras = index === 1 || index === 2 ? [extra] : [];
     const store = new WorkflowRunStore(dataDir);
     const persisted = parseYaml(fs.readFileSync(store.getRunFilePath(finished.projectSlug, runId), "utf8")) as WorkflowRunState;
@@ -1789,4 +1807,399 @@ test("workflow host permissions are persisted and scoped to each stage", async (
   ]) {
     await assert.rejects(runner.startRun({ ...input, extraAllowedDirectories: [invalid] }), /extraAllowedDirectories/);
   }
+});
+
+const hostEvidenceFinding = {
+  severity: "P1",
+  owner: "backend",
+  category: "environment_blocker",
+  introducedInRound: false,
+  location: "evidence/report.md:1；results/gpu.json:3",
+  problem: "缺少 GPU 宿主机验收回执",
+  suggestion: "补充宿主机验收回执",
+} as const;
+
+async function startHostVerificationScenario(
+  t: import("node:test").TestContext,
+  options: {
+    mixed?: "code" | "nitpick";
+    useWorktree?: boolean;
+    maxRounds?: number;
+    maxBotAutoHostReReviews?: number;
+    hostFindingOwner?: "backend" | "frontend";
+    reviewLocations?: [string, string];
+    reviewProblems?: [string, ...string[]];
+    task?: string;
+    constraints?: string;
+    hostAccess?: boolean;
+  } = {},
+) {
+  const root = makeTempDir("tedcub-host-verification-");
+  const repo = path.join(root, "repo");
+  if (options.useWorktree) await initSandboxGitRepo(repo);
+  else fs.mkdirSync(repo);
+  const dataDir = path.join(root, "data");
+  const kernel = makeKernel(dataDir);
+  const room = kernel.createRoom({ name: "Host evidence", kind: "direct" });
+  const calls: Array<{ stage: WorkflowStageId; prompt: string }> = [];
+  const wakes: string[] = [];
+  let reviewCount = 0;
+  const deps: WorkflowRunnerDeps = {
+    kernel,
+    dataDir,
+    worktreeBaseDir: path.join(root, "worktrees"),
+    getEnabledModes: () => new Set(["openai-compatible", "gemini-cli", "codex-cli", "claude-cli"]),
+    wakeProjectBotForGate: ({ prompt }) => { wakes.push(prompt); },
+    executeTurn: async ({ stage, prompt }) => {
+      calls.push({ stage, prompt });
+      if (stage !== "review") return { ok: true, text: `Completed ${stage}` };
+      reviewCount++;
+      const locations = options.reviewLocations ?? [hostEvidenceFinding.location, "results/gpu.json:5, evidence/report.md:7"];
+      const findings = [
+        {
+          ...hostEvidenceFinding,
+          owner: options.hostFindingOwner ?? "backend",
+          location: locations[(reviewCount - 1) % 2],
+          problem: options.reviewProblems?.[reviewCount - 1] ?? options.reviewProblems?.at(-1) ?? hostEvidenceFinding.problem,
+        },
+        { severity: "P2", owner: "frontend", problem: "Improve label", location: "ui.ts:1", suggestion: "Rename" },
+        ...(options.mixed && reviewCount === 1
+          ? [options.mixed === "nitpick"
+            ? { severity: "P1", owner: "backend", category: "edge_case_nitpick", introducedInRound: false,
+                problem: "Clarify diagnostic label", location: "backend/math.js:1", suggestion: "Clarify the label" }
+            : { severity: "P1", owner: "backend", problem: "Wrong sum", location: "backend/math.js:1", suggestion: "Correct the arithmetic" }]
+          : []),
+      ];
+      return {
+        ok: true,
+        text: `\`\`\`json:workflow-review\n${JSON.stringify({
+          verdict: "CHANGES_REQUESTED", summary: "Evidence pending", contractCheck: "OK", findings, requiredChecks: [],
+        })}\n\`\`\``,
+      };
+    },
+  };
+  const runner = new WorkflowRunner(deps);
+  t.after(() => {
+    runner.dispose();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const run = await runner.startRun({
+    projectRoomId: room.id,
+    projectRoot: repo,
+    task: options.task ?? "Validate GPU capability with nvidia-smi",
+    constraints: options.constraints,
+    hostAccess: options.hostAccess,
+    skipFrontend: true,
+    useWorktree: options.useWorktree ?? false,
+    maxRounds: options.maxRounds ?? 5,
+    ...(options.maxBotAutoHostReReviews === undefined ? {} : { maxBotAutoHostReReviews: options.maxBotAutoHostReReviews }),
+  });
+  const settled = async (on = runner) => {
+    const state = await on.waitForSettled(run.runId, 4000);
+    assert.ok(state?.activeGate, `Expected gate, got ${JSON.stringify(state?.pauseReason)}`);
+    return state;
+  };
+  return { runner, deps, calls, repo, runId: run.runId, settled, wakes };
+}
+
+test("host evidence gate directly re-reviews, persists evidence, and hands off after three bot approvals", async (t) => {
+  const { runner, deps, calls, runId, settled } = await startHostVerificationScenario(t, { hostFindingOwner: "frontend" });
+  let state = await settled();
+  assert.equal(state.activeGate?.gateKind, "host_verification");
+  assert.equal(state.activeGate?.blockingCount, 1);
+  assert.equal(state.autoRoundsUsed, 0);
+  assert.equal(state.extraBotAutoRepairsUsed, 0);
+  assert.equal(state.activeGate?.allowedChoices.includes("fix-all"), false);
+  assert.equal(state.activeGate?.allowedChoices.includes("instruct-frontend"), false);
+  for (const stage of ["research", "backend"]) {
+    assert.match(calls.find((entry) => entry.stage === stage)!.prompt, /隔离能力提示/);
+  }
+  assert.match(calls.find((entry) => entry.stage === "review")!.prompt, /introducedInRound/);
+
+  const reloaded = new WorkflowRunner(deps);
+  t.after(() => reloaded.dispose());
+  assert.deepEqual(reloaded.getRun(runId)?.activeGate, state.activeGate);
+  const firstGateId = state.activeGate!.gateId;
+  const decide = (choice: "re-review" | "fix-all", reason?: string, decidedBy: "human" | "project-bot" = "human") =>
+    reloaded.answerGate({ runId, gateId: state.activeGate!.gateId, choice, reason, decidedBy });
+
+  assert.equal((await decide("fix-all")).statusCode, 400);
+  assert.equal((await decide("re-review", "  ", "project-bot")).statusCode, 400);
+  assert.equal((await decide("re-review")).statusCode, 400);
+  assert.equal(reloaded.getRun(runId)?.currentRound, 0);
+  assert.equal(reloaded.getRun(runId)?.gateDecisions.length, 0);
+
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const reason = `gpu-receipt-${attempt}.md with verified output`;
+    const replies = await Promise.all([
+      decide("re-review", `  ${reason}  `, "project-bot"),
+      decide("re-review", reason, "project-bot"),
+    ]);
+    assert.deepEqual(replies.map((reply) => reply.statusCode), [200, 409]);
+    assert.equal(replies[0].run?.currentStage, "review");
+    state = await settled(reloaded);
+    assert.equal(state.operationalCounters?.botAutoHostReReviewsUsed, attempt);
+    assert.equal(state.gateDecisions.at(-1)?.reason, reason);
+    const prompt = calls.filter((entry) => entry.stage === "review").at(-1)!.prompt;
+    assert.ok(prompt.includes(reason));
+    if (attempt > 1) assert.ok(!prompt.includes(`gpu-receipt-${attempt - 1}.md`));
+    assert.equal(state.activeGate?.humanOnly, attempt === 3);
+    assert.equal(state.activeGate?.authority?.botAutoHostReReviewsRemaining, 3 - attempt);
+    assert.equal(state.activeGate?.evolution, undefined);
+  }
+  assert.equal((await reloaded.answerGate({ runId, gateId: firstGateId, choice: "re-review", reason: "stale", decidedBy: "human" })).statusCode, 409);
+  assert.equal((await decide("re-review", "Another receipt", "project-bot")).statusCode, 403);
+  state = await settled(reloaded);
+  assert.equal((await decide("re-review", "Human receipt")).statusCode, 200);
+  state = await settled(reloaded);
+  assert.equal(state.operationalCounters?.botAutoHostReReviewsUsed, 3);
+  assert.equal(state.autoRoundsUsed, 0);
+  assert.equal(state.extraBotAutoRepairsUsed, 0);
+  assert.equal(calls.filter((entry) => entry.stage === "review").length, 5);
+  assert.equal(calls.filter((entry) => entry.stage === "backend").length, 1);
+  assert.equal((await reloaded.answerGate({
+    runId, gateId: state.activeGate!.gateId, choice: "summarize", decidedBy: "human",
+  })).statusCode, 200);
+  assert.equal((await reloaded.waitForSettled(runId, 4000))?.status, "awaiting_final_review");
+});
+
+test("mixed review only repairs the legacy code blocker and honors zero bot review quota", async (t) => {
+  const { calls, settled, runner, runId } = await startHostVerificationScenario(t, { mixed: "code", maxBotAutoHostReReviews: 0 });
+  const state = await settled();
+  assert.equal(state.activeGate?.gateKind, "host_verification");
+  assert.equal(state.activeGate?.humanOnly, true);
+  assert.deepEqual(state.activeGate?.authority?.allowedBotChoices, []);
+  const repairs = calls.filter((entry) => entry.stage === "backend");
+  assert.equal(repairs.length, 2);
+  assert.match(repairs[1].prompt, /Wrong sum/);
+  assert.doesNotMatch(repairs[1].prompt, /缺少 GPU 宿主机验收回执/);
+
+  const answer = (gateId: string) => runner.answerGate({
+    runId, gateId, choice: "instruct-backend", reason: "Check implementation", decidedBy: "human",
+  });
+  assert.equal((await answer(state.activeGate!.gateId)).statusCode, 200);
+  const next = await settled();
+  assert.equal((await answer(next.activeGate!.gateId)).statusCode, 409);
+});
+
+for (const [direction, locations] of [
+  ["2 to 1", [hostEvidenceFinding.location, "results/gpu.json:5"]],
+  ["1 to 2", ["results/gpu.json:5", hostEvidenceFinding.location]],
+] satisfies Array<[string, [string, string]]>) {
+  test(`host verification blocks unchanged directed repair when paths change from ${direction}`, async (t) => {
+    const { runner, runId, calls, settled } = await startHostVerificationScenario(t, {
+      useWorktree: true, reviewLocations: locations,
+    });
+    const answer = (gateId: string, reason: string) => runner.answerGate({
+      runId, gateId, choice: "instruct-backend", reason, decidedBy: "human",
+    });
+    const initial = await settled();
+    assert.equal((await answer(initial.activeGate!.gateId, "Inspect diagnostic output")).statusCode, 200);
+    const previous = await settled();
+    assert.ok(previous.gateDecisions.at(-1)?.hostVerificationRepair?.workspaceFingerprint);
+    assert.equal(calls.filter((entry) => entry.stage === "backend").length, 2);
+
+    assert.equal((await answer(previous.activeGate!.gateId, "Check the cited file again")).statusCode, 409);
+    const unchanged = runner.getRun(runId)!;
+    assert.equal(unchanged.status, "waiting_gate");
+    assert.equal(unchanged.currentRound, previous.currentRound);
+    assert.deepEqual(unchanged.activeGate, previous.activeGate);
+    assert.deepEqual(unchanged.gateDecisions, previous.gateDecisions);
+    assert.equal(calls.filter((entry) => entry.stage === "backend").length, 2);
+  });
+}
+
+test("mixed environment and nitpick blockers keep the evidence pending in the gate and bot wake", async (t) => {
+  const { runner, runId, calls, settled, wakes } = await startHostVerificationScenario(t, {
+    mixed: "nitpick", maxRounds: 0,
+  });
+  const state = await settled();
+  const gate = state.activeGate!;
+  assert.equal(state.reviews.at(-1)?.blockingCount, 2);
+  assert.equal(gate.gateKind, "review");
+  assert.equal(gate.blockingCount, 2);
+  assert.deepEqual(gate.evolution?.blockingCountsByRound, [1]);
+  assert.equal(gate.evolution?.allCurrentBlockersAreNitpick, false);
+  assert.equal(gate.recommendedChoice, "fix-all");
+  assert.equal(gate.authority?.recommendedAction, "fix-all");
+  assert.ok(gate.authority?.allowedBotChoices?.includes("fix-all"));
+  assert.match(gate.summary, /仍有 1 项环境阻断待补齐宿主机或外部验证证据/);
+  assert.equal(wakes.length, 1);
+  assert.match(wakes[0], /仍有 1 项环境阻断待补齐宿主机或外部验证证据/);
+  assert.match(wakes[0], /推荐动作：fix-all/);
+  assert.doesNotMatch(wakes[0], /核心流程.*已通|剩余均为边角挑刺/);
+
+  assert.equal((await runner.answerGate({
+    runId, gateId: gate.gateId, choice: "fix-all", decidedBy: "project-bot",
+  })).statusCode, 200);
+  const afterRepair = await settled();
+  assert.equal(afterRepair.activeGate?.gateKind, "host_verification");
+  const repairs = calls.filter((entry) => entry.stage === "backend");
+  assert.equal(repairs.length, 2);
+  assert.match(repairs[1].prompt, /Clarify diagnostic label/);
+  assert.doesNotMatch(repairs[1].prompt, /缺少 GPU 宿主机验收回执/);
+});
+
+for (const [initialResource, nextResource, sameResource] of [
+  ["GPU", "CPU", "cpu"],
+  ["GPU 0", "GPU 1", "GPU #1"],
+  ["/dev/nvidia0", "/dev/nvidia1", "GPU 1"],
+  ["inference.service", "database.service", "database.service"],
+  ["http://localhost:4180/health", "http://127.0.0.1:4181/health", "http://[::1]:4181/ready"],
+  ["[::1]:4180", "127.0.0.1:4181", "localhost:4181"],
+]) {
+  test(`host verification permits a new resource (${initialResource} to ${nextResource}) and blocks a repeat`, async (t) => {
+    const { runner, runId, calls, settled } = await startHostVerificationScenario(t, {
+      useWorktree: true,
+      reviewLocations: ["evidence/report.md:1", "evidence/report.md:1"],
+      reviewProblems: [
+        `The host validation receipt is missing from the deployment evidence folder for ${initialResource}.`,
+        `The host validation receipt is missing from the deployment evidence folder for ${nextResource}.`,
+        `The host validation receipt is still missing from the deployment evidence folder for ${sameResource}.`,
+      ],
+    });
+    const answer = (state: WorkflowRunState) => runner.answerGate({
+      runId, gateId: state.activeGate!.gateId, choice: "instruct-backend", reason: "Check the host validation receipt", decidedBy: "human",
+    });
+    assert.equal((await answer(await settled())).statusCode, 200);
+    const newResourceGate = await settled();
+    const repair = await answer(newResourceGate);
+    assert.equal(repair.statusCode, 200);
+    const repeat = await settled();
+    assert.equal(repeat.currentRound, newResourceGate.currentRound + 1);
+    assert.equal(repeat.gateDecisions[0].hostVerificationRepair?.workspaceFingerprint,
+      repeat.gateDecisions[1].hostVerificationRepair?.workspaceFingerprint);
+    assert.ok(repeat.gateDecisions[0].hostVerificationRepair?.workspaceFingerprint);
+    assert.equal((await answer(repeat)).statusCode, 409);
+    assert.equal(runner.getRun(runId)?.currentRound, repeat.currentRound);
+    assert.deepEqual(runner.getRun(runId)?.activeGate, repeat.activeGate);
+    assert.equal(calls.filter((entry) => entry.stage === "backend").length, 3);
+  });
+}
+
+test("first research and backend prompts flag host port requirements only in isolation", async (t) => {
+  const cases = [
+    { task: "Verify deployment", constraints: "检查宿主机上的 TCP 端口 3187", hint: true },
+    { task: "实测回环端口 4280 上的服务", hint: true },
+    { task: "Check host port 5260", hint: true },
+    { task: "Check http://localhost:4180/ready", hint: true },
+    { task: "Check 127.0.0.1:4181", hint: true },
+    { task: "Check http://[::1]:4182/health", hint: true },
+    { task: "Validate service 18300", hint: true },
+    { task: "Check the external callback port 4173", constraints: "Use https://api.example.test:4173", hint: false },
+    { task: "Verify deployment", constraints: "本地更新文档并核对版本号 4173", hint: false },
+    { task: "Check localhost:4180 and the local port 4173", hostAccess: true, hint: false },
+  ];
+  for (const { hint, ...input } of cases) {
+    await t.test(input.task, async (scenario) => {
+      const { calls, settled } = await startHostVerificationScenario(scenario, input);
+      await settled();
+      for (const stage of ["research", "backend"] as const) {
+        const prompt = calls.find((entry) => entry.stage === stage)?.prompt;
+        assert.ok(prompt, `${stage} was not called`);
+        assert.equal(prompt.includes("隔离能力提示"), hint, stage);
+      }
+    });
+  }
+});
+
+test("same host evidence can be targeted again after actual worktree content changes", async (t) => {
+  const { runner, runId, settled } = await startHostVerificationScenario(t, { useWorktree: true });
+  const answer = (gateId: string) => runner.answerGate({
+    runId, gateId, choice: "instruct-backend", reason: "Review a narrow implementation concern", decidedBy: "human",
+  });
+  const initial = await settled();
+  const dir = initial.worktrees.backend!.path;
+  const untrackedSource = path.join(dir, "backend", "new-module.js");
+  const source = `// ${"a".repeat(12_000)}\nexport const candidate = 1;\n`;
+  fs.writeFileSync(untrackedSource, source);
+  assert.equal((await answer(initial.activeGate!.gateId)).statusCode, 200);
+  const afterRepair = await settled();
+  assert.equal((await answer(afterRepair.activeGate!.gateId)).statusCode, 409);
+  assert.equal((await runner.answerGate({
+    runId, gateId: afterRepair.activeGate!.gateId, choice: "re-review",
+    reason: "Check whether the available receipts satisfy the requirements", decidedBy: "human",
+  })).statusCode, 200);
+  const next = await settled();
+  assert.equal((await answer(next.activeGate!.gateId)).statusCode, 409);
+  fs.writeFileSync(untrackedSource, source.replace("candidate = 1", "candidate = 2"));
+  const replies = await Promise.all([answer(next.activeGate!.gateId), answer(next.activeGate!.gateId)]);
+  assert.deepEqual(replies.map((reply) => reply.statusCode).sort(), [200, 409]);
+  await settled();
+});
+
+test("an interrupted host re-review resumes with its persisted evidence and retains it on candidate handoff", async (t) => {
+  const { runner, deps, calls, runId, settled } = await startHostVerificationScenario(t);
+  const original = await settled();
+  const executeTurn = deps.executeTurn!;
+  const evidence = "evidence/restart-gpu.md: both devices verified";
+  let interrupted: WorkflowRunState | undefined;
+  let injectFailure = false;
+
+  const progressing = new WorkflowRunner({
+    ...deps,
+    executeTurn: async (req) => {
+      if (req.stage === "review") {
+        interrupted = new WorkflowRunStore(deps.dataDir).loadRun(original.projectSlug, runId) ?? undefined;
+      }
+      return executeTurn(req);
+    },
+  });
+  t.after(() => progressing.dispose());
+  assert.equal((await progressing.answerGate({
+    runId, gateId: original.activeGate!.gateId, choice: "re-review", reason: evidence, decidedBy: "project-bot",
+  })).statusCode, 200);
+  await settled(progressing);
+  progressing.dispose();
+  runner.dispose();
+  assert.equal(interrupted?.status, "running");
+  assert.equal(interrupted?.currentStage, "review");
+  assert.equal(interrupted?.operationalCounters?.botAutoHostReReviewsUsed, 1);
+  assert.ok(interrupted);
+  // Restore the exact persisted state captured during the review turn to simulate a process exit.
+  new WorkflowRunStore(deps.dataDir).saveRun(interrupted);
+  const resumedPrompts: string[] = [];
+  const resumed = new WorkflowRunner({
+    ...deps,
+    executeTurn: async (req) => {
+      assert.equal(req.stage, "review");
+      assert.equal(req.authPreset, "readonly");
+      resumedPrompts.push(req.prompt);
+      if (!injectFailure) {
+        injectFailure = true;
+        return { ok: false, text: "", error: "429 quota exhausted" };
+      }
+      return executeTurn(req);
+    },
+  });
+  t.after(() => resumed.dispose());
+  assert.equal(resumed.getRun(runId)?.status, "paused");
+  assert.equal((await resumed.resumeRun(runId)).statusCode, 200);
+  const afterResume = await settled(resumed);
+  assert.equal(afterResume.activeGate?.gateKind, "host_verification");
+  assert.equal(afterResume.currentRound, 1);
+  assert.equal(afterResume.operationalCounters?.botAutoHostReReviewsUsed, 1);
+  assert.equal(resumedPrompts.length, 2);
+  assert.ok(resumedPrompts.every((prompt) => prompt.includes(evidence)));
+  assert.equal(calls.filter((entry) => entry.stage === "backend").length, 1);
+});
+
+test("only the owning project bot can submit a host verification gate decision through the tool", async (t) => {
+  const { runner, deps, runId, settled } = await startHostVerificationScenario(t);
+  const state = await settled();
+  const otherRoom = deps.kernel.createRoom({ name: "Different project", kind: "direct" });
+  const decide = (roomId: string) => executeWorkflowTool(deps.kernel, roomId, {
+    action: "answer_gate",
+    runId,
+    gateId: state.activeGate!.gateId,
+    choice: "re-review",
+    reason: "evidence/host.md",
+    decidedBy: "human",
+  }, runner.createToolHost());
+  assert.equal((await decide(otherRoom.id)).ok, false);
+  assert.equal((await decide(state.stages.backend.activeSubRoomId!)).ok, false);
+  assert.equal((await decide(state.projectRoomId)).ok, true);
+  const next = await settled();
+  assert.equal(next.gateDecisions.at(-1)?.decidedBy, "project-bot");
+  assert.equal(next.operationalCounters?.botAutoHostReReviewsUsed, 1);
 });
