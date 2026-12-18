@@ -7,6 +7,8 @@ import {
   type SopKernel,
   type ThinkingEffort,
   type VirtualRoom,
+  type WorkflowBotInterventionRecord,
+  type WorkflowBotInterventionTrigger,
   type WorkflowFailureCategory,
   type WorkflowGateAuthority,
   type WorkflowGateChoice,
@@ -37,6 +39,10 @@ import {
 } from "./workflow-diagnostics.js";
 import {
   analyzeRoundEvolution,
+  BOT_INTERVENTION_CHOICES,
+  interventionTriggers,
+  normalizedLocations,
+  persistentCoreBlockers,
   blockingFindings,
   checkAndReopenOnBotOverreach,
   DEFAULT_MAX_BOT_AUTO_GATE_ROUNDS,
@@ -92,6 +98,20 @@ import {
   probeWorkflowReviewUrl,
   type LoopbackRequest,
 } from "./workflow-http.js";
+import {
+  DEFAULT_INTERVENTION_ROUND,
+  DEFAULT_MAX_BOT_INTERVENTIONS,
+  DEFAULT_SHARED_CONTRACT_PATHS,
+  isCurrentContractMirror,
+  materializeContractSnapshot,
+  mirrorCleanSharedContracts,
+  regularFileDigest,
+  safeWorktreePath,
+  workflowContractOptions,
+  workflowPathAllowed,
+  writeContractArtifact,
+} from "./workflow-contract.js";
+import { interventionTestFiles, InterventionEditDenied, prepareInterventionEdits, restoreInterventionEdits, runInterventionTests } from "./workflow-intervention-edits.js";
 import { sanitizeProjectSlug, WorkflowRunStore } from "./workflow-store.js";
 import {
   buildWorktreeDiffDigest,
@@ -142,6 +162,9 @@ export interface WorkflowRunnerDeps {
   executeTurn?: (req: WorkflowTurnExecutionRequest) => Promise<WorkflowTurnExecutionResult>;
   launchLongTask?: typeof launchWorkflowLongTask;
   cleanupLongTasks?: typeof cleanupOwnedLongTasks;
+  materializeContractSnapshot?: typeof materializeContractSnapshot;
+  mirrorCleanSharedContracts?: typeof mirrorCleanSharedContracts;
+  runInterventionTests?: typeof runInterventionTests;
   controlPlanePorts?: ReadonlySet<number>;
   /** Optional transport override for isolated tests. */
   loopbackRequest?: LoopbackRequest;
@@ -163,6 +186,7 @@ export interface WorkflowRunnerDeps {
     projectRoomId: string;
     runId: string;
     gate: WorkflowGateState;
+    quiet: boolean;
     prompt: string;
   }) => void;
 }
@@ -180,6 +204,10 @@ export interface StartWorkflowRunInput {
   useWorktree?: boolean;
   baseRef?: string;
   maxRounds?: number;
+  repairParallelMode?: unknown;
+  sharedContractPaths?: unknown;
+  botInterventionAfterRound?: unknown;
+  maxBotInterventions?: unknown;
   gateMode?: "bot-auto" | "human";
   notificationMode?: "quiet" | "verbose";
   autoResumeAfterRestart?: boolean;
@@ -331,7 +359,7 @@ type RepairEntryPoint = {
   owners: Array<"contract" | "backend" | "frontend">;
   instruction?: string;
   includeNotes?: boolean;
-  contractUpdated?: boolean;
+  serialContractHandoff?: boolean;
 };
 
 type RunnerRunState = WorkflowRunState & { pausedRepair?: RepairEntryPoint };
@@ -365,6 +393,8 @@ export class WorkflowRunner {
   private readonly execContexts = new Map<string, RunExecutionContext>();
   private readonly pendingAutoResumeTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly pendingLongTaskLaunches = new Map<string, Map<AbortController, Promise<unknown>>>();
+  private readonly interventionPauses = new Set<string>();
+  private readonly interventionVerifications = new Set<string>();
   private readonly stoppingRuns = new Map<string, Promise<WorkflowStopResult>>();
   /** Pending tool-submitted review output keyed by review subRoomId. */
   private readonly pendingSubmittedReviews = new Map<
@@ -391,6 +421,7 @@ export class WorkflowRunner {
       }
     }
     for (const run of recovered.runs) {
+      if (run.status === "waiting_gate" || run.status === "paused") this.recoverInterventionVerification(run);
       if (!run.longTasks?.some((task) => task.status === "running" && task.pendingUnitDescription)) continue;
       const recovery = run.status === "stopped"
         ? this.beginStop(run, run.pauseReason ?? undefined)
@@ -409,7 +440,7 @@ export class WorkflowRunner {
 
       for (const runId of recovered.interruptedRunIds) {
         const run = this.runs.get(runId);
-        if (!run) continue;
+        if (!run || run.status !== "paused" || this.pendingInterventionVerification(run)) continue;
         const shouldAutoResume = globalAutoResume && run.options.autoResumeAfterRestart !== false;
         if (shouldAutoResume) {
           this.postMotherRoomNotice(
@@ -692,6 +723,12 @@ export class WorkflowRunner {
       ))];
     }
 
+    const contractOptions = workflowContractOptions(projectRoot, {
+      repairParallelMode: input.repairParallelMode,
+      sharedContractPaths: input.sharedContractPaths,
+      botInterventionAfterRound: input.botInterventionAfterRound,
+      maxBotInterventions: input.maxBotInterventions,
+    });
     const skipFrontend = Boolean(input.skipFrontend);
     const skipBackend = Boolean(input.skipBackend);
     if (skipFrontend && skipBackend) {
@@ -779,6 +816,7 @@ export class WorkflowRunner {
       task,
       ...(input.constraints ? { constraints: input.constraints.trim() } : {}),
       options: {
+        ...contractOptions,
         hostAccess,
         extraAllowedDirectories,
         ...(reviewLoopbackUrls === undefined ? {} : { reviewLoopbackUrls }),
@@ -811,11 +849,14 @@ export class WorkflowRunner {
       autoRoundsUsed: 0,
       extraBotAutoRepairsUsed: 0,
       operationalCounters: {
+        botInterventionsUsed: 0,
         botAutoHostReReviewsUsed: 0,
         botAutoHandoffRetriesUsed: 0,
         botAutoLongTaskContinuesUsed: 0,
       },
       resolvedSkills,
+      botInterventions: [],
+      contractMirrors: [],
       longTasks: [],
       retrospective: null,
       worktrees: {
@@ -968,7 +1009,7 @@ export class WorkflowRunner {
       ? [this.resolveStageCwd(run, stage)]
       : [run.projectRoot, run.worktrees.backend?.path, run.worktrees.frontend?.path];
     if ((development && preset !== "readonly") || (stage === "review" && hostAccess)) {
-      roots.push(...validateExtraAllowedDirectories(run.options.extraAllowedDirectories));
+      roots.push(...this.stageExtraDirectories(run, stage));
     }
     return {
       preset,
@@ -985,6 +1026,12 @@ export class WorkflowRunner {
       autoBindFocusDir: false,
       updatedAt: new Date().toISOString(),
     };
+  }
+
+  private stageExtraDirectories(run: WorkflowRunState, stage: WorkflowStageId): string[] {
+    const backend = stage === "frontend" ? run.worktrees.backend?.path : undefined;
+    return validateExtraAllowedDirectories(run.options.extraAllowedDirectories).filter((root) =>
+      !backend || (!isPathInside(backend, root) && !isPathInside(root, backend)));
   }
 
   private resolveStageCwd(run: WorkflowRunState, stage: WorkflowStageId): string {
@@ -1169,6 +1216,7 @@ export class WorkflowRunner {
     prompt: string,
     ctx: RunExecutionContext,
     options?: {
+      onSuccess?: () => void;
       /** Optional validator for structured outputs (e.g., review stage). */
       validateResult?: (
         subRoomId: string,
@@ -1421,14 +1469,17 @@ export class WorkflowRunner {
           });
 
           const recordSuccess = (output: string) => {
+            if (stage === "research") {
+              const version = (st.contractVersion ?? 0) + 1;
+              writeContractArtifact(path.join(this.runDirectory(run), `contract-v${version}.md`), output);
+              st.contractVersion = version;
+              st.contractText = output;
+            }
             attemptRecord.outcome = "ok";
             attemptRecord.completedAt = new Date().toISOString();
             st.status = "done";
             st.latestOutputExcerpt = excerptText(output);
-            if (stage === "research") {
-              st.contractVersion = (st.contractVersion ?? 0) + 1;
-              st.contractText = output;
-            }
+            options?.onSuccess?.();
             this.persistRun(run);
           };
           if (diagnosis.failed) {
@@ -1533,6 +1584,97 @@ export class WorkflowRunner {
     };
   }
 
+  private interventionReport(run: WorkflowRunState, detail?: string): string {
+    const blockers = persistentCoreBlockers(run.reviews);
+    const latest = run.reviews.at(-1);
+    return [
+      "项目 Bot 根因诊断报告",
+      detail,
+      latest ? formatReviewHumanSummary(latest) : "独立审阅证据待补齐。",
+      blockers.length ? `持续阻断：${blockers.map((item) =>
+        `${item.owner}/${item.location}（${item.consecutiveRounds} 轮）`).join("、")}` : "",
+      ...(run.botInterventions ?? []).map((record) => [
+        `第 ${record.round} 轮 · ${record.triggers.join("、")} · ${record.choice ?? "待作答"}`,
+        record.diagnosis ?? "根因或测试证据待验证。",
+        record.changedFiles ? `工作树改动：${JSON.stringify(record.changedFiles)}` : "",
+        record.verification?.checks.length ? `定向测试回执：${JSON.stringify(record.verification.checks)}` : "",
+        record.reviewResult ? `复审：${record.reviewResult.verdict}，${record.reviewResult.blockingCount} 项阻断。\n${record.reviewResult.summary}` : "",
+      ].filter(Boolean).join("\n")),
+    ].filter(Boolean).join("\n\n");
+  }
+
+  private async quiesceInterventionWriters(run: WorkflowRunState): Promise<boolean> {
+    const launches = this.pendingLongTaskLaunches.get(run.runId);
+    for (const controller of launches?.keys() ?? []) controller.abort();
+    await Promise.allSettled([...(launches?.values() ?? [])]);
+    if (run.longTasks?.some((task) => task.status === "running")) {
+      const result = await (this.deps.cleanupLongTasks ?? cleanupOwnedLongTasks)(run.longTasks);
+      run.longTasks = result.tasks;
+      this.persistRun(run);
+    }
+    return !run.longTasks?.some((task) => task.status === "running");
+  }
+
+  private openBotIntervention(
+    run: WorkflowRunState,
+    triggers: WorkflowBotInterventionTrigger[],
+    reason: string,
+    humanOnly: boolean,
+    authority?: WorkflowGateAuthority,
+    evolution?: WorkflowGateState["evolution"],
+  ): void {
+    const gateId = `gate-intervention-r${run.currentRound}-${crypto.randomBytes(4).toString("hex")}`;
+    const latest = run.reviews.at(-1);
+    const allowedChoices = BOT_INTERVENTION_CHOICES.filter((choice) =>
+      !(humanOnly && choice === "escalate") &&
+      !(choice === "instruct-backend" && run.options.skipBackend) &&
+      !(choice === "instruct-frontend" && run.options.skipFrontend) &&
+      !(choice === "re-review" && !this.hasActiveInterventionWorktree(run)));
+    const openedAt = new Date().toISOString();
+    (run.botInterventions ??= []).push({
+      gateId, round: run.currentRound, triggers, openedAt, ...(humanOnly ? { escalatedToHuman: true } : {}),
+    });
+    const rootCauseReport = humanOnly ? this.interventionReport(run, reason) : undefined;
+    if (rootCauseReport) run.rootCauseReport = rootCauseReport;
+    this.openGate(run, {
+      gateId, gateKind: "bot_intervention", round: run.currentRound, reason, humanOnly,
+      allowedChoices, recommendedChoice: humanOnly ? "stop" : "fix-all", openedAt,
+      blockingCount: latest?.blockingCount ?? 0, noteCount: latest?.noteCount ?? 0,
+      summary: latest ? formatReviewHumanSummary(latest) : reason,
+      interventionTriggers: triggers, rootCauseReport, evolution,
+      authority: {
+        ...authority, gateKind: "bot_intervention", gateMode: run.options.gateMode,
+        authority: humanOnly ? "human" : "project-bot", mustEscalateToHuman: humanOnly,
+        allowedBotChoices: humanOnly ? [] : allowedChoices,
+        escalationReasons: authority?.escalationReasons ?? [],
+        recommendedAction: humanOnly ? "human-review" : "diagnose", recommendedReason: reason,
+      },
+    });
+  }
+
+  private hasActiveInterventionWorktree(run: WorkflowRunState): boolean {
+    return run.options.useWorktree && Object.values(run.worktrees).some((tree) => tree?.status === "active");
+  }
+
+  private deniedPaths(): string[] {
+    return [...(this.deps.engine?.authManager.getPolicy().deniedPaths ?? [])];
+  }
+
+  private hasCustomReadRestrictions(denied: readonly string[]): boolean {
+    return denied.some((rule) => !(DEFAULT_DENIED_PATHS as readonly string[]).includes(rule));
+  }
+
+  private assertUnchangedReadPolicy(denied: readonly string[]): void {
+    if (JSON.stringify(this.deniedPaths()) !== JSON.stringify(denied)) {
+      throw new Error("工作流读取策略已变更，请重试。");
+    }
+  }
+
+  private allowedWorkflowPaths(run: WorkflowRunState, denied: readonly string[]) {
+    return workflowPathAllowed([run.projectRoot, ...Object.values(run.worktrees).flatMap((tree) =>
+      tree?.status === "active" ? [tree.path] : [])], denied);
+  }
+
   private openGate(run: WorkflowRunState, gate: WorkflowGateState): void {
     // Release the current loop's execution lock before notifying subscribers or waking the bot,
     // so an immediate `answerGate` call never races with the exiting `runPipeline` `.finally()`.
@@ -1540,6 +1682,9 @@ export class WorkflowRunner {
     if (curCtx) {
       curCtx.running = false;
       this.execContexts.delete(run.runId);
+    }
+    if (gate.humanOnly && !gate.rootCauseReport && run.botInterventions?.length) {
+      gate.rootCauseReport = run.rootCauseReport = this.interventionReport(run, gate.reason);
     }
     run.status = "waiting_gate";
     run.activeGate = gate;
@@ -1555,27 +1700,50 @@ export class WorkflowRunner {
     const ownerText = gate.humanOnly
       ? "当前关口仅允许主人拍板，请在右侧「工作流」面板选择后续动作。"
       : "当前为 bot-auto 关口，已通知项目 bot 自主判断，主人也可随时在右侧「工作流」面板接管。";
-    this.postMotherRoomNotice(
+    if (!this.quietGateWake(run, gate)) this.postMotherRoomNotice(
       run,
-      `工作流 ${run.runId} 在第 ${gate.round} 轮打开关口（${gate.gateId}）。\n\n依据：${gate.reason}\n${gate.summary}\n\n下一步：${ownerText}`,
+      `工作流 ${run.runId} 在第 ${gate.round} 轮打开关口（${gate.gateId}）。\n\n依据：${gate.reason}\n${gate.rootCauseReport ?? gate.summary}\n\n下一步：${ownerText}`,
       "gate_opened",
     );
 
-    if (!gate.humanOnly && this.deps.wakeProjectBotForGate) {
+    this.enqueueGateWake(run, gate);
+  }
+
+  private quietGateWake(run: WorkflowRunState, gate: WorkflowGateState): boolean {
+    return !gate.humanOnly && (run.options.notificationMode ?? "quiet") === "quiet" &&
+      (gate.gateKind === "bot_intervention" || Boolean(run.botInterventions?.length &&
+        gate.gateKind === "review" && gate.recommendedChoice === "summarize"));
+  }
+
+  recoverGateWakes(): void {
+    for (const run of this.runs.values()) {
+      if (run.status === "waiting_gate" && run.activeGate) this.enqueueGateWake(run, run.activeGate);
+    }
+  }
+
+  private enqueueGateWake(run: WorkflowRunState, gate: WorkflowGateState): void {
+    if (!gate.humanOnly && !this.pendingInterventionVerification(run) && this.deps.wakeProjectBotForGate) {
       const wakeFn = this.deps.wakeProjectBotForGate;
+      const quiet = this.quietGateWake(run, gate);
+      const isolated = quiet || gate.gateKind === "bot_intervention";
       const wakePayload = {
         projectRoomId: run.projectRoomId,
         runId: run.runId,
         gate: structuredClone(gate),
+        quiet,
         prompt: [
           `[工作流关口唤醒] runId=${run.runId} gateId=${gate.gateId} round=${gate.round}`,
-          `原因：${gate.reason}`,
-          `审阅摘要：${gate.summary}`,
+          ...(this.hasCustomReadRestrictions(this.deniedPaths()) ? [] : [`原因：${gate.reason}`, `审阅摘要：${gate.summary}`]),
           `推荐动作：${gate.recommendedChoice}；项目 bot 可选动作：${(gate.authority?.allowedBotChoices ?? gate.allowedChoices).join(", ")}`,
+          ...(gate.gateKind === "bot_intervention" ? [
+            `诊断账本：${this.store.getRunFilePath(run.projectSlug, run.runId)}`,
+            "独立复审前须记录根因、实际改动与验证证据。只允许在本轮隔离工作树内修复，严禁提交、合并、推送或跳过复审。",
+          ] : []),
           ...(gate.gateKind === "host_verification"
             ? ["请先在宿主机补齐实际验证证据，再选择 re-review，并在 reason 提供回执路径和摘要。证据未齐时保持等待。"]
             : []),
-          `请调用 tedcub_workflow(action="answer_gate", runId="${run.runId}", gateId="${gate.gateId}", choice=..., reason=...) 做出决策。`,
+          isolated ? "根据预载诊断证据输出 JSON 决策。" :
+            `请调用 tedcub_workflow(action="answer_gate", runId="${run.runId}", gateId="${gate.gateId}", choice=..., reason=...) 做出决策。`,
         ].join("\n"),
       };
       queueMicrotask(() => wakeFn(wakePayload));
@@ -1618,13 +1786,30 @@ export class WorkflowRunner {
       .join("\n\n");
   }
 
+  private runDirectory(run: WorkflowRunState): string {
+    return path.dirname(this.store.getRunFilePath(run.projectSlug, run.runId));
+  }
+
+  private researchContractPrompt(run: WorkflowRunState): string {
+    const version = run.stages.research.contractVersion;
+    const file = version ? path.join(this.runDirectory(run), `contract-v${version}.md`) : undefined;
+    return [
+      formatResearchContract(run.stages.research),
+      file && fs.existsSync(file) ? `接口契约文件：${file}` : "",
+    ].filter(Boolean).join("\n");
+  }
+
   private buildDevPrompt(
     run: WorkflowRunState,
     role: "backend" | "frontend",
     repairContext?: { review?: WorkflowReviewRecord; instruction?: string; includeNotes?: boolean },
   ): string {
     const cwd = this.resolveStageCwd(run, role);
-    const researchText = formatResearchContract(run.stages.research);
+    const researchText = this.researchContractPrompt(run);
+    const sharedContractRule = `共享契约目录（${(run.options.sharedContractPaths ?? DEFAULT_SHARED_CONTRACT_PATHS).join("、")}）仅允许后端修改。前端按后端快照对齐，不自行修改共享契约。`;
+    const strictMockRule = role === "frontend"
+      ? "API Mock 必须严格校验路径、请求方法和 query/body 键名，拒绝未知键和缺失必填键。分别断言合法 cursor 和错误 offset 等请求，禁止静默吞参。"
+      : "";
     if (repairContext) {
       const findingsBlock = repairContext.review
         ? formatReviewFindingsForRepair(
@@ -1637,6 +1822,8 @@ export class WorkflowRunner {
         `【第 ${run.currentRound} 轮返修 · ${STAGE_LABEL_ZH[role]}】`,
         `你的隔离工作区路径：${cwd}（只允许修改此目录，严禁 git commit / merge / push）`,
         researchText,
+        sharedContractRule,
+        strictMockRule,
         findingsBlock ? `需要修复的审阅问题：\n${findingsBlock}` : "",
         repairContext.instruction ? `定向指示：\n${repairContext.instruction}` : "",
         `请在原工作区完成最小修复并复跑对应测试/构建，汇报修改文件与真实测试输出。`,
@@ -1651,6 +1838,8 @@ export class WorkflowRunner {
       `任务目标：${run.task}`,
       run.constraints ? `附加约束：${run.constraints}` : "",
       researchText,
+      sharedContractRule,
+      strictMockRule,
       role === "backend" ? this.hostCapabilityHint(run) : "",
       `请完成本端实现与针对性测试，汇报改动文件与真实测试结果。`,
       longTaskBriefHint(run.runId, role),
@@ -1660,10 +1849,12 @@ export class WorkflowRunner {
   }
 
   private async buildReviewPrompt(run: WorkflowRunState): Promise<string> {
+    const denied = this.deniedPaths();
+    const allowed = this.allowedWorkflowPaths(run, denied);
     const parts: string[] = [
       `【独立代码审阅 · 第 ${run.currentRound} 轮（只读）】`,
       `任务目标：${run.task}`,
-      formatResearchContract(run.stages.research),
+      this.researchContractPrompt(run),
     ];
 
     const hostEvidence = [...run.gateDecisions].reverse().find((decision) =>
@@ -1671,12 +1862,18 @@ export class WorkflowRunner {
       decision.choice === "re-review" &&
       decision.round === run.currentRound - 1,
     )?.reason;
+    const intervention = this.acceptedInterventionForReview(run);
+    if (intervention && intervention.choice === "re-review") {
+      const changed = intervention.changedFiles;
+      const safeReceipt = changed && [...changed.backend, ...changed.frontend].every(allowed);
+      if (safeReceipt) parts.push(`直接复审说明（独立核对）：\n${intervention.reason}\n实际工作树改动：${JSON.stringify(changed)}\n执行验证：${JSON.stringify(intervention.verification?.checks ?? [])}`);
+    }
     if (hostEvidence) {
       parts.push(`宿主机刚补齐的验证回执与说明（按审阅标准只读核对）：\n${hostEvidence}`);
     }
 
     if (run.worktrees.backend?.status === "active") {
-      const digest = await buildWorktreeDiffDigest(run.worktrees.backend, 8000);
+      const digest = await buildWorktreeDiffDigest(run.worktrees.backend, 8000, allowed);
       parts.push(
         `后端 worktree：${run.worktrees.backend.path}（分支 ${run.worktrees.backend.branch}）\n改动文件：${digest.changedFiles.join(", ") || "（无改动）"}\nDiff 摘要：\n${digest.diffExcerpt || "（空）"}`,
       );
@@ -1685,7 +1882,7 @@ export class WorkflowRunner {
     }
 
     if (run.worktrees.frontend?.status === "active") {
-      const digest = await buildWorktreeDiffDigest(run.worktrees.frontend, 8000);
+      const digest = await buildWorktreeDiffDigest(run.worktrees.frontend, 8000, allowed);
       parts.push(
         `前端 worktree：${run.worktrees.frontend.path}（分支 ${run.worktrees.frontend.branch}）\n改动文件：${digest.changedFiles.join(", ") || "（无改动）"}\nDiff 摘要：\n${digest.diffExcerpt || "（空）"}`,
       );
@@ -1706,6 +1903,7 @@ export class WorkflowRunner {
       longTaskBriefHint(run.runId, "review"),
     );
 
+    this.assertUnchangedReadPolicy(denied);
     return parts.join("\n\n");
   }
 
@@ -1941,7 +2139,7 @@ export class WorkflowRunner {
             review: latestReview,
             instruction: entryPoint.instruction,
             includeNotes: entryPoint.includeNotes,
-            contractUpdated: entryPoint.contractUpdated,
+            serialContractHandoff: entryPoint.serialContractHandoff,
           },
           ctx,
         );
@@ -2046,6 +2244,11 @@ export class WorkflowRunner {
             recordedAt: new Date().toISOString(),
           };
           run.reviews.push(reviewRecord);
+          const pendingIntervention = this.acceptedInterventionForReview(run);
+          if (pendingIntervention) pendingIntervention.reviewResult = {
+            round: reviewRecord.round, verdict: reviewRecord.verdict, blockingCount: reviewRecord.blockingCount,
+            summary: reviewRecord.summary,
+          };
           this.persistRun(run);
           this.emit({
             type: "workflow_review_recorded",
@@ -2180,6 +2383,32 @@ export class WorkflowRunner {
             return;
           }
 
+          const used = run.operationalCounters?.botInterventionsUsed ?? 0;
+          const max = run.options.maxBotInterventions ?? DEFAULT_MAX_BOT_INTERVENTIONS;
+          const afterRound = run.options.botInterventionAfterRound ?? DEFAULT_INTERVENTION_ROUND;
+          const hasPersistentBlocker = persistentCoreBlockers(run.reviews).length > 0;
+          const authorityForIntervention = evaluateReviewGateAuthority({
+            gateMode: run.options.gateMode, needsFix: true, evolution, botAutoGateRoundsUsed, maxBotAutoGateRounds,
+            botInterventionsUsed: used, maxBotInterventions: max, autoRoundsUsed: run.autoRoundsUsed,
+            botInterventionAfterRound: afterRound, hasPersistentBlocker,
+          });
+          if (authorityForIntervention.gateKind === "bot_intervention") {
+            const triggers = interventionTriggers(evolution, hasPersistentBlocker, run.autoRoundsUsed, afterRound);
+            if (used >= max) triggers.push("quota_exhausted");
+            this.interventionPauses.add(run.runId);
+            let quiescent: boolean;
+            try {
+              quiescent = await this.quiesceInterventionWriters(run);
+            } finally {
+              this.interventionPauses.delete(run.runId);
+            }
+            if (ctx.abortController.signal.aborted) return;
+            this.openBotIntervention(run, triggers, quiescent ? authorityForIntervention.recommendedReason :
+              "仍有受管任务未安全退出，需主人处理后再继续。", !quiescent || authorityForIntervention.mustEscalateToHuman,
+              authorityForIntervention, evolution);
+            return;
+          }
+
           // Phase 2 early escalation: consecutive regressions (>= 2) or nitpick-only blockers stop auto-repair loop early
           if (
             evolution.consecutiveRegressionRounds >= 2 ||
@@ -2228,8 +2457,6 @@ export class WorkflowRunner {
           if (run.autoRoundsUsed < run.options.maxRounds) {
             run.autoRoundsUsed += 1;
             run.currentRound += 1;
-            this.persistRun(run);
-
             const owners = Array.from(
               new Set(repairableBlockers.map((f) => f.owner)),
             ) as Array<"contract" | "backend" | "frontend">;
@@ -2321,7 +2548,7 @@ export class WorkflowRunner {
         run.worktrees.frontend,
       );
       if (ctx.abortController.signal.aborted) return;
-      run.finalReview.overlappingFiles = overlappingFiles;
+      run.finalReview.overlappingFiles = overlappingFiles.filter((name) => !isCurrentContractMirror(run, name));
       this.persistRun(run);
 
       const summaryPrompt = await this.buildSummaryPrompt(run);
@@ -2347,6 +2574,7 @@ export class WorkflowRunner {
       run.currentStage = null;
       run.finalReview.summarySubRoomId = summaryRes.subRoomId;
       run.finalReview.summaryExcerpt = excerptText(summaryRes.text, 1600);
+      if (run.botInterventions?.length) run.rootCauseReport = this.interventionReport(run);
 
       // Phase 2 read-only retrospective: extract high-signal lessons draft (degrades gracefully, NEVER blocks).
       const runDir = path.dirname(this.store.getRunFilePath(run.projectSlug, run.runId));
@@ -2380,7 +2608,7 @@ export class WorkflowRunner {
           : "前后端 worktree 无重叠修改文件。";
       this.postMotherRoomNotice(
         run,
-        `工作流 ${run.runId} 已完成全部开发与独立审阅，现停在「提交前总审」等待主人拍板（未执行任何 git commit / merge / push）。\n\n依据：${run.finalReview.summaryExcerpt || "已生成总审报告"}\n${overlapWarning}\n\n下一步：请在右侧「工作流」面板复核详情后选择「标记总审完成」「追加返修指示」或「清理 worktree」。`,
+        `工作流 ${run.runId} 已完成全部开发与独立审阅，现停在「提交前总审」等待主人拍板（未执行任何 git commit / merge / push）。\n\n依据：${run.finalReview.summaryExcerpt || "已生成总审报告"}\n${overlapWarning}\n${run.rootCauseReport ?? ""}\n\n下一步：请在右侧「工作流」面板复核详情后选择「标记总审完成」「追加返修指示」或「清理 worktree」。`,
         "awaiting_final_review",
       );
     } catch (err) {
@@ -2397,7 +2625,7 @@ export class WorkflowRunner {
       review?: WorkflowReviewRecord;
       instruction?: string;
       includeNotes?: boolean;
-      contractUpdated?: boolean;
+      serialContractHandoff?: boolean;
     },
     ctx: RunExecutionContext,
   ): Promise<{
@@ -2414,12 +2642,18 @@ export class WorkflowRunner {
       owners: [...input.owners],
       instruction: input.instruction,
       includeNotes: input.includeNotes,
-      contractUpdated: input.contractUpdated,
+      serialContractHandoff: input.serialContractHandoff,
     };
     ctx.repair = repair;
+    const state = run as RunnerRunState;
+    // Persist the remaining owners before any stage starts. Startup recovery uses this same checkpoint.
+    state.pausedRepair = repair;
     const reviseContract = repair.owners.includes("contract");
     const markBackend = !run.options.skipBackend && (repair.owners.includes("backend") || reviseContract);
     const markFrontend = !run.options.skipFrontend && (repair.owners.includes("frontend") || reviseContract);
+    if (run.options.useWorktree && run.options.repairParallelMode !== "parallel" && markBackend && markFrontend) {
+      repair.serialContractHandoff = true;
+    }
     run.currentStage = "repair";
     if (reviseContract) run.stages.research.status = "awaiting_repair";
     if (markBackend) run.stages.backend.status = "awaiting_repair";
@@ -2438,6 +2672,11 @@ export class WorkflowRunner {
         "research",
         this.buildResearchPrompt(run, contractNote || "请核对并修订前后端接口契约"),
         ctx,
+        { onSuccess: () => {
+          repair.owners = [];
+          if (!run.options.skipBackend) repair.owners.push("backend");
+          if (!run.options.skipFrontend) repair.owners.push("frontend");
+        } },
       );
       if (ctx.abortController.signal.aborted) return { ok: false, aborted: true };
       if (!res.ok) {
@@ -2450,17 +2689,15 @@ export class WorkflowRunner {
           triedCandidates: res.triedCandidates,
         };
       }
-      repair.contractUpdated = true;
-      repair.owners = [];
-      if (!run.options.skipBackend) repair.owners.push("backend");
-      if (!run.options.skipFrontend) repair.owners.push("frontend");
-      this.persistRun(run);
     }
 
     const needBackend =
       !run.options.skipBackend && repair.owners.includes("backend");
     const needFrontend =
       !run.options.skipFrontend && repair.owners.includes("frontend");
+    const finishOwner = (owner: "backend" | "frontend") => {
+      repair.owners = repair.owners.filter((entry) => entry !== owner);
+    };
     type RepairTaskResult = {
       ok: boolean;
       error?: string;
@@ -2484,8 +2721,8 @@ export class WorkflowRunner {
             includeNotes: input.includeNotes,
           }),
           ctx,
+          { onSuccess: () => finishOwner("backend") },
         );
-        if (r.ok) repair.owners = repair.owners.filter((owner) => owner !== "backend");
         return {
           ok: r.ok,
           error: r.ok ? undefined : r.error,
@@ -2499,6 +2736,38 @@ export class WorkflowRunner {
     if (needFrontend) {
       repairTasks.push(async () => {
         if (ctx.abortController.signal.aborted) return { ok: false, aborted: true };
+        let handoff = "";
+        if (repair.serialContractHandoff) {
+          this.interventionPauses.add(run.runId);
+          try {
+            if (!await this.quiesceInterventionWriters(run)) {
+              return { ok: false, error: "双端返修交接前仍有受管任务未安全退出。" };
+            }
+            const signal = ctx.abortController.signal;
+            signal.throwIfAborted();
+            const denied = this.deniedPaths();
+            const checkPolicy = () => this.assertUnchangedReadPolicy(denied);
+            const file = path.join(this.runDirectory(run), `backend-contract-snapshot-r${run.currentRound}.md`);
+            const snapshot = await (this.deps.materializeContractSnapshot ?? materializeContractSnapshot)(run, file, denied, checkPolicy);
+            signal.throwIfAborted();
+            checkPolicy();
+            const existing = run.contractMirrors?.filter((item) => item.round === run.currentRound);
+            const mirrors = existing?.length ? existing : await (this.deps.mirrorCleanSharedContracts ?? mirrorCleanSharedContracts)(
+              run, signal, path.join(this.runDirectory(run), `contract-mirror-intent-r${run.currentRound}.json`), denied, checkPolicy,
+            );
+            signal.throwIfAborted();
+            checkPolicy();
+            if (!existing?.length) {
+              (run.contractMirrors ??= []).push(...mirrors);
+              this.persistRun(run);
+            }
+            const allowed = this.allowedWorkflowPaths(run, denied);
+            handoff = [snapshot, ...mirrors.filter((item) => item.status !== "mirrored" && allowed(item.path)).map((item) =>
+              `共享契约对齐警告：${item.path}（${item.status}）\n${item.reason ?? ""}`)].join("\n\n");
+          } finally {
+            this.interventionPauses.delete(run.runId);
+          }
+        }
         run.stages.frontend.status = "awaiting_repair";
         this.persistRun(run);
         const r = await this.executeStageWithFailover(
@@ -2506,12 +2775,12 @@ export class WorkflowRunner {
           "frontend",
           this.buildDevPrompt(run, "frontend", {
             review: input.review,
-            instruction: input.instruction,
+            instruction: [input.instruction, handoff].filter(Boolean).join("\n\n"),
             includeNotes: input.includeNotes,
           }),
           ctx,
+          { onSuccess: () => finishOwner("frontend") },
         );
-        if (r.ok) repair.owners = repair.owners.filter((owner) => owner !== "frontend");
         return {
           ok: r.ok,
           error: r.ok ? undefined : r.error,
@@ -2525,7 +2794,7 @@ export class WorkflowRunner {
 
     if (repairTasks.length === 0) return { ok: true };
 
-    const results = run.options.useWorktree
+    const results = run.options.useWorktree && !repair.serialContractHandoff
       ? await Promise.all(repairTasks.map((fn) => fn()))
       : await (async () => {
           const out: RepairTaskResult[] = [];
@@ -2539,6 +2808,8 @@ export class WorkflowRunner {
 
     const failed = results.find((r) => !r.ok);
     if (failed) return failed;
+    delete state.pausedRepair;
+    this.persistRun(run);
     return { ok: true };
   }
 
@@ -2603,6 +2874,215 @@ export class WorkflowRunner {
     };
   }
 
+  private acceptedInterventionForReview(run: WorkflowRunState) {
+    const decision = run.gateDecisions.at(-1);
+    if (decision?.gateKind !== "bot_intervention" || decision.round !== run.currentRound - 1 ||
+        decision.choice === "stop" || decision.choice === "escalate") return undefined;
+    return run.botInterventions?.find((record) => record.gateId === decision.gateId && record.resolvedAt && record.choice === decision.choice);
+  }
+
+  private reopenInterventionForHuman(
+    run: WorkflowRunState, gate: WorkflowGateState, reopened: WorkflowGateState, detail: string,
+    securityOverreach = false,
+  ): void {
+    const record = run.botInterventions?.find((item) => item.gateId === gate.gateId);
+    const triggers = [...new Set<WorkflowBotInterventionTrigger>([
+      ...(record?.triggers ?? gate.interventionTriggers ?? []), ...(securityOverreach ? ["security_overreach" as const] : []),
+    ])];
+    if (record && !record.resolvedAt) Object.assign(record, {
+      resolvedAt: reopened.openedAt, diagnosis: detail, escalatedToHuman: true, triggers,
+    });
+    (run.botInterventions ??= []).push({
+      gateId: reopened.gateId, round: gate.round, triggers, openedAt: reopened.openedAt, escalatedToHuman: true,
+    });
+    reopened.interventionTriggers = triggers;
+    reopened.allowedChoices = reopened.allowedChoices.filter((choice) => choice !== "escalate");
+    reopened.reason = detail;
+    reopened.rootCauseReport = run.rootCauseReport = this.interventionReport(run, detail);
+    this.openGate(run, reopened);
+  }
+
+  private rejectInterventionEdits(run: WorkflowRunState, gate: WorkflowGateState, detail: string, reason: string): WorkflowStopResult {
+    if (gate.humanOnly) return { ok: false, statusCode: 403, message: detail };
+    const reopened = checkAndReopenOnBotOverreach({
+      ...gate,
+      authority: gate.authority && {
+        ...gate.authority,
+        allowedBotChoices: gate.authority.allowedBotChoices.filter((choice) => choice !== "re-review"),
+      },
+    }, "re-review", reason).reopenedGate;
+    if (!reopened) return { ok: false, statusCode: 403, message: detail };
+    this.reopenInterventionForHuman(run, gate, reopened, detail, true);
+    return { ok: false, statusCode: 403, message: detail, run: structuredClone(run) };
+  }
+
+  recordGateWakeFailure(runId: string, gateId: string): void {
+    const run = this.runs.get(runId);
+    if (run?.status !== "waiting_gate" || run.activeGate?.gateId !== gateId || run.activeGate.humanOnly) return;
+    const gate = run.activeGate;
+    const message = "后台诊断重试耗尽，仍未提交有效决定。请从工作流详情接管。";
+    const reopened: WorkflowGateState = {
+      ...gate, gateId: `${gateId}-human`, baseGateId: gate.baseGateId ?? gateId, humanOnly: true,
+      openedAt: new Date().toISOString(), reason: message,
+      authority: gate.authority && {
+        ...gate.authority, authority: "human", mustEscalateToHuman: true, allowedBotChoices: [],
+        recommendedAction: "human-review", recommendedReason: message,
+      },
+    };
+    if (gate.gateKind === "bot_intervention") this.reopenInterventionForHuman(run, gate, reopened, message);
+    else this.openGate(run, reopened);
+  }
+
+  private verificationFilesMatch(
+    run: WorkflowRunState, files: NonNullable<WorkflowBotInterventionRecord["verification"]>["files"],
+  ): boolean {
+    const allowed = this.allowedWorkflowPaths(run, this.deniedPaths());
+    return files.length > 0 && files.every((file) => {
+      const tree = run.worktrees[file.role];
+      if (tree?.status !== "active" || !allowed(file.path)) return false;
+      try {
+        return regularFileDigest(safeWorktreePath(tree.path, file.path)) === file.sha256;
+      } catch {
+        return false;
+      }
+    });
+  }
+
+  private verifiedInterventionMatches(run: WorkflowRunState, receipt: NonNullable<WorkflowBotInterventionRecord["verification"]>): boolean {
+    return this.verificationFilesMatch(run, receipt.files) && receipt.checks.length > 0 && receipt.checks.every((check) =>
+      check.passed && this.verificationFilesMatch(run, check.testFiles.map((file, index) => ({
+        role: check.role, path: file, sha256: check.testFileDigests?.[index] ?? "",
+      }))));
+  }
+
+  private pendingInterventionVerification(run: WorkflowRunState): WorkflowBotInterventionRecord | undefined {
+    return run.botInterventions?.find(({ verification }) =>
+      verification?.status === "running" || verification?.status === "recovery_required");
+  }
+
+  private interventionRollbackPath(run: WorkflowRunState): string {
+    return path.join(this.runDirectory(run), "intervention-rollback.json");
+  }
+
+  private clearInterventionRollback(run: WorkflowRunState): void {
+    try {
+      fs.rmSync(this.interventionRollbackPath(run), { force: true });
+    } catch (error) {
+      console.warn(`[WorkflowRunner] Could not remove the completed intervention rollback journal for ${run.runId}`, error);
+    }
+  }
+
+  private recoverInterventionVerification(run: WorkflowRunState): boolean {
+    const record = this.pendingInterventionVerification(run);
+    const receipt = record?.verification;
+    if (!record || !receipt) return true;
+    const unresolved = restoreInterventionEdits(run, this.interventionRollbackPath(run), record.gateId,
+      receipt.files, this.allowedWorkflowPaths(run, this.deniedPaths()));
+    if (unresolved.length === 0 && receipt.files.length > 0) {
+      const previousStatus = receipt.status;
+      receipt.status = "failed";
+      try {
+        this.persistRun(run);
+      } catch (error) {
+        receipt.status = previousStatus;
+        throw error;
+      }
+      this.clearInterventionRollback(run);
+      return true;
+    }
+    if (receipt.status === "recovery_required") return false;
+    receipt.status = "recovery_required";
+    const files = unresolved.map((item) => `${item.role}/${item.path}`).join("、") || "账本未记录改动文件";
+    const detail = `直接修复的验证未完成，无法确认这些文件可安全回滚：${files}。请核查工作树。安全回滚完成前只能停止工作流并保留现场。`;
+    const gate = run.activeGate;
+    if (gate?.gateKind === "bot_intervention") {
+      const reopened: WorkflowGateState = {
+        ...gate, gateId: `${gate.gateId}-recovery`, humanOnly: true, openedAt: new Date().toISOString(),
+        authority: gate.authority && {
+          ...gate.authority, authority: "human", mustEscalateToHuman: true, allowedBotChoices: [],
+          recommendedAction: "human-review", recommendedReason: detail,
+        },
+      };
+      this.reopenInterventionForHuman(run, gate, reopened, detail);
+    } else {
+      run.rootCauseReport = this.interventionReport(run, detail);
+      this.persistRun(run);
+      this.postMotherRoomNotice(run, run.rootCauseReport, "gate_reopened_human");
+    }
+    return false;
+  }
+
+  private async verifyIntervention(
+    run: WorkflowRunState, gate: WorkflowGateState, reason: string, edits: unknown, testInput: unknown,
+  ): Promise<WorkflowStopResult> {
+    const record = run.botInterventions?.find((item) => item.gateId === gate.gateId && !item.resolvedAt);
+    if (!record || !this.hasActiveInterventionWorktree(run) ||
+        record.verification?.status === "passed" || record.verification?.status === "running") {
+      return { ok: false, statusCode: 409, message: "当前关口无法准备新的直接修复，请核对已有回执或选择定向返修。" };
+    }
+    const denied = this.deniedPaths();
+    const allowed = this.allowedWorkflowPaths(run, denied);
+    const requested = testInput as { backend?: unknown; frontend?: unknown } | undefined;
+    const testPlan = new Map<"backend" | "frontend", string[]>();
+    this.interventionVerifications.add(run.runId);
+    try {
+      const prepared = prepareInterventionEdits(run, edits, allowed, (roles) => {
+        for (const role of roles) testPlan.set(role, interventionTestFiles(run, role, requested?.[role], allowed));
+      });
+      prepared.saveRollback(this.interventionRollbackPath(run), gate.gateId);
+      const receipt = record.verification = {
+        status: "running", files: prepared.files, checks: [],
+      } as NonNullable<WorkflowBotInterventionRecord["verification"]>;
+      let passed = false;
+      try {
+        this.persistRun(run);
+        prepared.apply();
+        for (const [role, testFiles] of testPlan) {
+          this.assertUnchangedReadPolicy(denied);
+          const cwd = run.worktrees[role]!.path;
+          const testFileDigests = testFiles.map((file) => regularFileDigest(safeWorktreePath(cwd, file)) ?? "");
+          let testsPassed = 0;
+          try {
+            testsPassed = await (this.deps.runInterventionTests ?? runInterventionTests)({
+              cwd, testFiles, controlDirectory: this.runDirectory(run),
+              isDeniedPath: (absolutePath) => absolutePath !== cwd && !allowed(path.relative(cwd, absolutePath)),
+            });
+          } catch {
+            // Retain a failed receipt without forwarding arbitrary subprocess output.
+          }
+          receipt.checks.push({ role, testFiles, testFileDigests, passed: testsPassed > 0, testsPassed, checkedAt: new Date().toISOString() });
+          if (testsPassed <= 0) break;
+        }
+        this.assertUnchangedReadPolicy(denied);
+        passed = receipt.checks.length === testPlan.size &&
+          this.verifiedInterventionMatches(run, receipt) && run.activeGate === gate;
+      } finally {
+        if (passed) {
+          receipt.status = "passed";
+          try {
+            this.persistRun(run);
+          } catch (error) {
+            receipt.status = "running";
+            throw error;
+          }
+          this.clearInterventionRollback(run);
+        } else {
+          this.recoverInterventionVerification(run);
+        }
+      }
+      return passed
+        ? { ok: true, statusCode: 202, message: `定向测试已通过，请使用同一 gateId 提交直接复审。回执：${JSON.stringify(receipt.checks)}`, run: structuredClone(run) }
+        : { ok: false, statusCode: 409, message: receipt.status === "recovery_required"
+          ? run.activeGate?.reason ?? "直接修复无法安全回滚，请主人核查工作树。"
+          : "定向测试失败、不可运行或修复内容有变，请选择定向返修。", run: structuredClone(run) };
+    } catch (error) {
+      if (error instanceof InterventionEditDenied) return this.rejectInterventionEdits(run, gate, error.message, reason);
+      return { ok: false, statusCode: 409, message: error instanceof Error ? error.message : String(error) };
+    } finally {
+      this.interventionVerifications.delete(run.runId);
+    }
+  }
+
   async answerGate(input: {
     runId: string;
     gateId: string;
@@ -2610,6 +3090,8 @@ export class WorkflowRunner {
     decidedBy: WorkflowGateDecidedBy;
     reason?: string;
     switchModel?: WorkflowModelCandidate;
+    interventionEdits?: unknown;
+    interventionTests?: unknown;
   }): Promise<{ ok: boolean; statusCode: number; message: string; run?: WorkflowRunState }> {
     const run = this.runs.get(input.runId);
     if (!run) {
@@ -2619,15 +3101,26 @@ export class WorkflowRunner {
     if (this.stoppingRuns.has(run.runId) || run.status !== "waiting_gate" || !gate) {
       return { ok: false, statusCode: 409, message: `工作流 ${run.runId} 当前没有打开的关口。` };
     }
+    if (this.interventionVerifications.has(run.runId)) {
+      return { ok: false, statusCode: 409, message: "干预验证仍在运行，请在验证退出后作答。" };
+    }
     const hostGate = gate.gateKind === "host_verification";
+    const interventionGate = gate.gateKind === "bot_intervention";
     const gateMatches =
       gate.gateId === input.gateId ||
-      (!hostGate && input.decidedBy === "human" && Boolean(gate.baseGateId) && gate.baseGateId === input.gateId);
+      (!hostGate && !interventionGate && input.decidedBy === "human" && Boolean(gate.baseGateId) && gate.baseGateId === input.gateId);
     if (!gateMatches) {
       return {
         ok: false,
         statusCode: 409,
         message: `关口 ID 不匹配：当前为 ${gate.gateId}，收到 ${input.gateId}。`,
+      };
+    }
+    if (this.pendingInterventionVerification(run) &&
+        (input.decidedBy !== "human" || (input.choice !== "stop" && !this.recoverInterventionVerification(run)))) {
+      return {
+        ok: false, statusCode: input.decidedBy === "human" ? 409 : 403,
+        message: "直接修复尚未安全回滚，请由主人核查工作树或停止工作流。", run: structuredClone(run),
       };
     }
     const reason = typeof input.reason === "string" ? input.reason.trim() : "";
@@ -2640,6 +3133,13 @@ export class WorkflowRunner {
         : gate;
       const overreach = checkAndReopenOnBotOverreach(permissionGate, input.choice, reason);
       if (overreach.rejected && overreach.reopenedGate) {
+        if (interventionGate && !gate.humanOnly) {
+          const message = overreach.humanMessage ?? "干预动作越权，已升级为主人专属关口。";
+          this.reopenInterventionForHuman(run, gate, overreach.reopenedGate, message, true);
+          return { ok: false, statusCode: 403, message, run: structuredClone(run) };
+        } else if (interventionGate && gate.humanOnly) {
+          return { ok: false, statusCode: 403, message: "当前干预关口仅允许主人作答。" };
+        }
         run.activeGate = overreach.reopenedGate;
         this.persistRun(run);
         this.emit({
@@ -2651,7 +3151,7 @@ export class WorkflowRunner {
         });
         this.postMotherRoomNotice(
           run,
-          overreach.humanMessage || `关口 ${overreach.reopenedGate.gateId} 已升级为主人专属拍板。`,
+          overreach.reopenedGate.rootCauseReport || overreach.humanMessage || `关口 ${overreach.reopenedGate.gateId} 已升级为主人专属拍板。`,
           "gate_reopened_human",
         );
         return {
@@ -2664,7 +3164,7 @@ export class WorkflowRunner {
         };
       }
     }
-    if ((hostGate && input.choice === "fix-all") || (!hostGate && input.choice === "re-review") ||
+    if ((hostGate && input.choice === "fix-all") || (!hostGate && !interventionGate && input.choice === "re-review") ||
         !gate.allowedChoices.includes(input.choice)) {
       return {
         ok: false,
@@ -2674,6 +3174,13 @@ export class WorkflowRunner {
     }
     const directedRepair = input.choice === "instruct-frontend" ||
       input.choice === "instruct-backend" || input.choice === "instruct-contract";
+    if (interventionGate && input.choice !== "stop" && !reason) {
+      return { ok: false, statusCode: 400, message: "干预动作需要在 reason 中提供根因与处理依据。" };
+    }
+    if (interventionGate && input.choice !== "stop" && input.choice !== "escalate" &&
+        (run.longTasks?.some((task) => task.status === "running") || this.pendingLongTaskLaunches.has(run.runId))) {
+      return { ok: false, statusCode: 409, message: "受管任务仍在运行，请先确认任务已退出。" };
+    }
     if (input.choice === "re-review" && !reason) {
       return { ok: false, statusCode: 400, message: "直接复审需要在 reason 中填写宿主机验证回执路径与摘要。" };
     }
@@ -2710,6 +3217,23 @@ export class WorkflowRunner {
           };
         }
       }
+    }
+
+    const prepare = input.interventionEdits !== undefined || input.interventionTests !== undefined;
+    if (prepare && (!interventionGate || input.choice !== "re-review")) {
+      return { ok: false, statusCode: 400, message: "定向验证仅用于干预关口的直接复审。" };
+    }
+    let changedFiles: { backend: string[]; frontend: string[] } | undefined;
+    if (interventionGate && input.choice === "re-review") {
+      if (prepare) return this.verifyIntervention(run, gate, reason, input.interventionEdits, input.interventionTests);
+      const verification = run.botInterventions?.find((record) => record.gateId === gate.gateId)?.verification;
+      if (verification?.status !== "passed" || !this.verifiedInterventionMatches(run, verification)) {
+        return { ok: false, statusCode: 409, message: "直接复审需要当前关口实际改动与通过的定向测试回执，请先提交替换和测试文件，或选择定向返修。" };
+      }
+      changedFiles = {
+        backend: verification.files.filter((file) => file.role === "backend").map((file) => file.path),
+        frontend: verification.files.filter((file) => file.role === "frontend").map((file) => file.path),
+      };
     }
 
     let normalizedSwitchModel: WorkflowModelCandidate | undefined;
@@ -2769,6 +3293,27 @@ export class WorkflowRunner {
     };
 
     run.gateDecisions.push(decision);
+    if (interventionGate) {
+      const record = run.botInterventions?.find((item) => item.gateId === gate.gateId && !item.resolvedAt);
+      if (record) Object.assign(record, {
+        choice: input.choice, decidedBy: input.decidedBy, resolvedAt: decision.decidedAt,
+        reason, diagnosis: reason, changedFiles, escalatedToHuman: input.choice === "escalate" || gate.humanOnly,
+      });
+      if (input.choice === "escalate") {
+        const escalated: WorkflowGateState = {
+          ...gate, gateId: `${gate.gateId}-human`, humanOnly: true, openedAt: decision.decidedAt,
+          authority: gate.authority && {
+            ...gate.authority, authority: "human", mustEscalateToHuman: true, allowedBotChoices: [],
+            recommendedAction: "human-review", recommendedReason: reason,
+          },
+        };
+        this.reopenInterventionForHuman(run, gate, escalated, reason);
+        this.emit({ type: "workflow_gate_resolved", revision: this.globalRevision,
+          runId: run.runId, projectRoomId: run.projectRoomId, gateId: gate.gateId, decision });
+        return { ok: true, statusCode: 200, message: "已提交根因报告并转给主人处理。", run: structuredClone(run) };
+      }
+      delete run.pausedRepair;
+    }
     run.activeGate = null;
 
     if (input.choice === "stop") {
@@ -2776,16 +3321,40 @@ export class WorkflowRunner {
     }
 
     run.status = "running";
+    let repair: RepairEntryPoint | undefined;
+    if (directedRepair || input.choice === "fix-all") {
+      const owners: RepairEntryPoint["owners"] = [];
+      if (input.choice === "instruct-backend") owners.push("backend");
+      else if (input.choice === "instruct-frontend") owners.push("frontend");
+      else if (input.choice === "instruct-contract") owners.push("contract");
+      else {
+        const findings = blockingFindings(run.reviews.at(-1)?.findings);
+        if (findings.some((finding) => finding.category === "environment_blocker")) {
+          owners.push(...new Set(findings.filter((finding) => finding.category !== "environment_blocker")
+            .map((finding) => finding.owner)));
+        } else {
+          if (!run.options.skipBackend) owners.push("backend");
+          if (!run.options.skipFrontend) owners.push("frontend");
+        }
+      }
+      repair = { kind: "repair", owners, instruction: decision.reason, includeNotes: input.choice === "fix-all" };
+      run.pausedRepair = repair;
+      run.currentRound += 1;
+      run.currentStage = "repair";
+    }
     if (input.choice === "re-review") {
       run.currentRound += 1;
       run.currentStage = "review";
     }
+    if (input.choice === "summarize") run.currentStage = "summary";
     run.operationalCounters = run.operationalCounters || {
       botAutoHandoffRetriesUsed: 0,
       botAutoLongTaskContinuesUsed: 0,
     };
     if (input.decidedBy === "project-bot") {
-      if (
+      if (interventionGate) {
+        run.operationalCounters.botInterventionsUsed = (run.operationalCounters.botInterventionsUsed ?? 0) + 1;
+      } else if (
         (gate.gateKind === "review" || !gate.gateKind) &&
         (input.choice === "fix-all" ||
           input.choice === "instruct-backend" ||
@@ -2816,49 +3385,8 @@ export class WorkflowRunner {
       this.launchPipelineLoop(run.runId, "review");
     } else if (input.choice === "summarize") {
       this.launchPipelineLoop(run.runId, "summary");
-    } else if (input.choice === "fix-all") {
-      run.currentRound += 1;
-      this.persistRun(run);
-      const owners: Array<"contract" | "backend" | "frontend"> = [];
-      const findings = blockingFindings(run.reviews.at(-1)?.findings);
-      if (findings.some((finding) => finding.category === "environment_blocker")) {
-        owners.push(...new Set(findings
-          .filter((finding) => finding.category !== "environment_blocker")
-          .map((finding) => finding.owner)));
-      } else {
-        if (!run.options.skipBackend) owners.push("backend");
-        if (!run.options.skipFrontend) owners.push("frontend");
-      }
-      this.launchPipelineLoop(run.runId, {
-        kind: "repair",
-        owners,
-        instruction: decision.reason,
-        includeNotes: true,
-      });
-    } else if (input.choice === "instruct-backend") {
-      run.currentRound += 1;
-      this.persistRun(run);
-      this.launchPipelineLoop(run.runId, {
-        kind: "repair",
-        owners: ["backend"],
-        instruction: decision.reason,
-      });
-    } else if (input.choice === "instruct-frontend") {
-      run.currentRound += 1;
-      this.persistRun(run);
-      this.launchPipelineLoop(run.runId, {
-        kind: "repair",
-        owners: ["frontend"],
-        instruction: decision.reason,
-      });
-    } else if (input.choice === "instruct-contract") {
-      run.currentRound += 1;
-      this.persistRun(run);
-      this.launchPipelineLoop(run.runId, {
-        kind: "repair",
-        owners: ["contract"],
-        instruction: decision.reason,
-      });
+    } else if (repair) {
+      this.launchPipelineLoop(run.runId, repair);
     } else if (input.choice === "switch-model" && gate.failedStage && normalizedSwitchModel) {
       const targetStage = gate.failedStage;
       run.options.models = {
@@ -2905,6 +3433,7 @@ export class WorkflowRunner {
       return ep;
     }
     if (ep === "repair") {
+      if (run.pausedRepair?.owners.length) return run.pausedRepair;
       const owners: Array<"contract" | "backend" | "frontend"> = [];
       if (gate?.failedStage === "research") owners.push("contract");
       else if (gate?.failedStage === "backend") owners.push("backend");
@@ -2959,7 +3488,8 @@ export class WorkflowRunner {
       // The cancelled turn still owns its room and provider slot until its loop exits.
       await settling;
     }
-    if (this.stoppingRuns.has(runId) || run.status !== "paused") {
+    if (this.stoppingRuns.has(runId) || this.interventionPauses.has(runId) || run.status !== "paused" ||
+        !this.recoverInterventionVerification(run)) {
       return {
         ok: false,
         statusCode: 409,
@@ -2984,7 +3514,6 @@ export class WorkflowRunner {
       return state.status === "pending" && attempt?.outcome === "aborted" &&
         attempt.error === USER_PAUSE_ABORT && attempt.subRoomId === state.activeSubRoomId;
     }));
-    delete run.pausedRepair;
     run.status = "running";
     run.pauseReason = null;
     this.persistRun(run);
@@ -2998,6 +3527,36 @@ export class WorkflowRunner {
       message: `工作流 ${runId} 已从「${entryLabel}」阶段恢复执行。`,
       run: structuredClone(run),
     };
+  }
+
+  async pauseForIntervention(runId: string, reason: string): Promise<WorkflowStopResult> {
+    const run = this.runs.get(runId);
+    if (!run) return { ok: false, statusCode: 404, message: "工作流不存在。" };
+    if (!reason.trim()) return { ok: false, statusCode: 400, message: "暂停干预需要说明原因。" };
+    if (run.status !== "running" || this.stoppingRuns.has(runId) || this.interventionPauses.has(runId)) {
+      return { ok: false, statusCode: 409, message: "仅可对当前正在运行的工作流发起干预暂停。" };
+    }
+    const settled = this.execContexts.get(runId)?.settled;
+    this.interventionPauses.add(runId);
+    try {
+      const paused = await this.pauseRun(runId, reason);
+      if (!paused.ok) return paused;
+      await settled;
+      if (this.stoppingRuns.has(runId) || this.runs.get(runId)?.status !== "paused") {
+        return { ok: false, statusCode: 409, message: "等待退场期间工作流状态已变更。" };
+      }
+      const quiet = await this.quiesceInterventionWriters(run);
+      if (this.stoppingRuns.has(runId) || this.runs.get(runId)?.status !== "paused") {
+        return { ok: false, statusCode: 409, message: "等待受管任务期间工作流状态已变更。" };
+      }
+      const exhausted = (run.operationalCounters?.botInterventionsUsed ?? 0) >=
+        (run.options.maxBotInterventions ?? DEFAULT_MAX_BOT_INTERVENTIONS);
+      this.openBotIntervention(run, exhausted ? ["manual_pause", "quota_exhausted"] : ["manual_pause"],
+        quiet ? reason : `${reason}。仍有受管任务未安全退出。`, !quiet || exhausted || run.options.gateMode === "human");
+      return { ok: true, statusCode: 200, message: "已进入项目 Bot 诊断干预关口。", run: structuredClone(run) };
+    } finally {
+      this.interventionPauses.delete(runId);
+    }
   }
 
   async pauseRun(runId: string, reason?: string): Promise<{ ok: boolean; statusCode: number; message: string; run?: WorkflowRunState }> {
@@ -3056,6 +3615,9 @@ export class WorkflowRunner {
     const run = this.runs.get(runId);
     if (!run) {
       return { ok: false, statusCode: 404, message: `未找到工作流 run：${runId}` };
+    }
+    if (this.interventionVerifications.has(runId)) {
+      return { ok: false, statusCode: 409, message: "干预验证仍在运行，请在验证退出后停止。" };
     }
     return this.beginStop(run, reason);
   }
@@ -3181,8 +3743,7 @@ export class WorkflowRunner {
       const stageRoot = fs.realpathSync(stagePath);
       if (stagePath === run.projectRoot) validateExtraAllowedDirectories([stageRoot]);
       else if (stageRoot !== path.resolve(stagePath)) throw new Error("工作树路径已变成符号链接。");
-      writableRoots = [stageRoot,
-        ...validateExtraAllowedDirectories(run.options.extraAllowedDirectories)];
+      writableRoots = [stageRoot, ...this.stageExtraDirectories(run, stage)];
       controlDirectory = fs.realpathSync(this.deps.dataDir);
     } catch (err) {
       return { ok: false, statusCode: 403, message: (err as Error).message };
@@ -3219,6 +3780,7 @@ export class WorkflowRunner {
       return { ok: false, statusCode: 403, message: "只读工作流阶段不能启动受管长任务。" };
     }
     if (this.stoppingRuns.has(run.runId) ||
+      this.interventionPauses.has(run.runId) || run.activeGate?.gateKind === "bot_intervention" ||
       (run.status !== "running" && run.status !== "waiting_gate" && run.status !== "awaiting_final_review")) {
       return { ok: false, statusCode: 409, message: "当前工作流状态不允许启动受管长任务。" };
     }
@@ -3629,6 +4191,64 @@ export class WorkflowRunner {
   }
 
   /** Creates the `WorkflowToolHost` adapter mounted on both Pi Harness and `/api/mcp`. */
+  async inspectRun(runId: string, callerRoomId: string) {
+    const run = this.getRun(runId);
+    if (!run) return { ok: false, statusCode: 404, message: "工作流不存在。" };
+    if (run.projectRoomId !== callerRoomId) return { ok: false, statusCode: 403, message: "仅所属项目母房可以诊断工作流。" };
+    const denied = this.deniedPaths();
+    const restricted = this.hasCustomReadRestrictions(denied);
+    const allowed = this.allowedWorkflowPaths(run, denied);
+    const worktree = async (role: "backend" | "frontend") => {
+      const tree = run.worktrees[role];
+      if (!tree || tree.status !== "active") return null;
+      return { path: tree.path, branch: tree.branch, ...await buildWorktreeDiffDigest(tree, undefined, allowed) };
+    };
+    const dir = this.runDirectory(run);
+    const files = fs.readdirSync(dir, { withFileTypes: true }).filter((entry) => entry.isFile()).map((entry) => entry.name);
+    const artifactPaths = (pattern: RegExp) => files.filter((file) => pattern.test(file)).sort((a, b) =>
+      a.localeCompare(b, "en", { numeric: true })).map((file) => path.join(dir, file));
+    const [backend, frontend] = await Promise.all([worktree("backend"), worktree("frontend")]);
+    this.assertUnchangedReadPolicy(denied);
+    // Historical free text has no file provenance, so it cannot be redacted reliably.
+    const reviews = restricted ? run.reviews.map((review) => ({
+      ...review, summary: "", contractCheck: "", requiredChecks: [],
+      findings: review.findings.filter((finding) => {
+        const locations = normalizedLocations(finding.location);
+        return locations.length && locations.every(allowed);
+      }).map((finding) => ({
+        ...finding, location: normalizedLocations(finding.location).join(", "), problem: "", suggestion: "",
+      })),
+    })) : run.reviews;
+    const gate = run.activeGate;
+    const blocked = createDeniedPathMatcher([...DEFAULT_DENIED_PATHS, ...denied]);
+    return {
+      ok: true, statusCode: 200, message: "工作流诊断快照",
+      data: {
+        runId, status: run.status, revision: run.revision, currentStage: run.currentStage, currentRound: run.currentRound,
+        runYamlPath: this.store.getRunFilePath(run.projectSlug, runId),
+        activeGate: gate && {
+          gateId: gate.gateId, triggers: gate.interventionTriggers,
+          ...(restricted ? {} : { reason: gate.reason, summary: gate.summary }),
+        },
+        contractPaths: artifactPaths(/^contract-v\d+\.md$/).filter((file) => !blocked(file)),
+        backendSnapshotPaths: artifactPaths(/^backend-contract-snapshot-r\d+\.md$/).filter((file) => !blocked(file)),
+        reviews, evolution: analyzeRoundEvolution(reviews),
+        persistentBlockers: persistentCoreBlockers(reviews), worktrees: { backend, frontend },
+        stages: WORKFLOW_STAGE_ORDER.map((stage) => ({
+          stage, activeSubRoomId: run.stages[stage].activeSubRoomId,
+          latestOutputExcerpt: restricted ? "" : run.stages[stage].latestOutputExcerpt ?? "",
+        })),
+        longTasks: (run.longTasks ?? []).map(({ taskId, stage, status, logPath }) =>
+          ({ taskId, stage, status, logPath: blocked(logPath) ? "" : logPath })),
+        botInterventions: restricted ? (run.botInterventions ?? []).map((record) => ({
+          gateId: record.gateId, round: record.round, triggers: record.triggers, openedAt: record.openedAt,
+          choice: record.choice, resolvedAt: record.resolvedAt, escalatedToHuman: record.escalatedToHuman,
+          verificationStatus: record.verification?.status,
+        })) : run.botInterventions ?? [],
+      },
+    };
+  }
+
   createToolHost(): WorkflowToolHost {
     const canManageLongTask = (runId: string, callerRoomId: string, stage?: WorkflowStageId): boolean => {
       const run = this.runs.get(runId);
@@ -3656,6 +4276,13 @@ export class WorkflowRunner {
           const msg = err instanceof Error ? err.message : String(err);
           return { ok: false, message: msg, error: msg };
         }
+      },
+      inspectRun: ({ runId, callerRoomId }) => this.inspectRun(runId, callerRoomId),
+      pauseForIntervention: async ({ runId, callerRoomId, reason }) => {
+        const run = this.runs.get(runId);
+        if (!run) return { ok: false, statusCode: 404, message: "工作流不存在。" };
+        if (run.projectRoomId !== callerRoomId) return { ok: false, statusCode: 403, message: "仅所属项目母房可以暂停干预。" };
+        return this.pauseForIntervention(runId, reason);
       },
       getRunStatus: (runId) => {
         const run = this.getRun(runId);
@@ -3700,6 +4327,8 @@ export class WorkflowRunner {
           choice: req.choice,
           decidedBy: "project-bot",
           reason: req.reason,
+          interventionEdits: req.interventionEdits,
+          interventionTests: req.interventionTests,
         });
         return { ok: res.ok, statusCode: res.statusCode, message: res.message };
       },

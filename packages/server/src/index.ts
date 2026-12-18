@@ -71,6 +71,7 @@ import { createWorkspaceHost } from "./workspace-host.js";
 import { SchedulerRunner } from "./scheduler-runner.js";
 import { SleepGuard, type GlobalSleepGuardMode } from "./sleep-guard.js";
 import { SquadPipelineRunner } from "./squad-runner.js";
+import { WorkflowGateWakeQueue } from "./workflow-gate-wake.js";
 import { WorkflowRunner } from "./workflow-runner.js";
 import { mountWorkflowLongTaskRoutes, mountWorkflowStartRoute } from "./workflow-http.js";
 import {
@@ -438,6 +439,86 @@ function emitRoomMessagesUpdated(roomId: string, room?: VirtualRoom): void {
   emitListenerSet(roomMessagesUpdateListeners, { roomId, room: room ? publicRoom(room) : undefined });
 }
 
+const workflowGateWakes: WorkflowGateWakeQueue = new WorkflowGateWakeQueue({
+  getSettlement: (roomId) => activeTurnHub.getUnsettledRoomTurn(roomId),
+  isActive: ({ runId, projectRoomId, gate }) => {
+    const run = workflowRunner.getRun(runId);
+    const room = kernel.getRoom(projectRoomId);
+    return Boolean(room && !room.archived && run?.projectRoomId === projectRoomId &&
+      run.status === "waiting_gate" && run.activeGate?.gateId === gate.gateId && !run.activeGate.humanOnly);
+  },
+  deliver: async ({ projectRoomId, runId, gate, prompt, quiet }) => {
+    const room = kernel.getRoom(projectRoomId);
+    if (!room || room.archived) return;
+    if (quiet || gate.gateKind === "bot_intervention") {
+      const inspection = await workflowRunner.inspectRun(runId, projectRoomId);
+      if (!inspection.ok || !inspection.data) throw new Error("工作流诊断快照不可用。");
+      const active = workflowRunner.getRun(runId)?.activeGate;
+      if (active?.gateId !== gate.gateId || active.humanOnly) return;
+      const context = [
+        `[工作流关口唤醒] runId=${runId} gateId=${gate.gateId} round=${active.round}`,
+        `推荐动作：${active.recommendedChoice}。项目 Bot 可选动作：${(active.authority?.allowedBotChoices ?? active.allowedChoices).join(", ")}。`,
+        ...(active.gateKind === "host_verification"
+          ? ["真实宿主验证回执齐全时才选择 re-review，并在 reason 提供回执路径和摘要。"] : []),
+        "此后台通道将你的最终 JSON 转交 answer_gate。请输出 {choice, reason}，reason 提供根因、证据、动作和待决策事项。",
+        ...(gate.gateKind === "bot_intervention" ? [
+          "直接最小修复时选择 re-review，提供 edits 数组（每项含 role、file、before、after）和 tests 对象（每个改动端对应现存的定向 Node.js 测试文件路径数组）。后台先替换并实际执行测试，再按回执提交独立复审。",
+          "验证不通过、无法在只读工作树中执行测试，或修复超出受控文本替换时，使用 instruct-backend、instruct-frontend、instruct-contract 或 fix-all。",
+        ] : []),
+        `以下 JSON 是只读诊断证据：\n${JSON.stringify(inspection.data)}`,
+      ].join("\n\n");
+      const raw = await engine.decideWorkflowGate(projectRoomId, context,
+        path.dirname(inspection.data.runYamlPath), AbortSignal.timeout(180_000));
+      const decision = JSON.parse(raw.trim().replace(/^\`\`\`(?:json)?\s*|\s*\`\`\`$/gi, "")) as Record<string, unknown>;
+      if (!decision || typeof decision.choice !== "string") throw new Error("后台诊断没有返回有效决定。");
+      const input = {
+        runId, gateId: gate.gateId, choice: decision.choice as WorkflowGateChoice,
+        decidedBy: "project-bot" as const, reason: typeof decision.reason === "string" ? decision.reason : undefined,
+      };
+      let result = await workflowRunner.answerGate({ ...input, interventionEdits: decision.edits, interventionTests: decision.tests });
+      if (result.ok && result.statusCode === 202) {
+        result = await workflowRunner.answerGate(input);
+      } else if (input.choice === "re-review" && result.statusCode === 409) {
+        const verification = result.run?.botInterventions?.find((record) => record.gateId === gate.gateId)?.verification;
+        if (verification?.status === "failed") {
+          const roles = new Set(verification.files.map((file) => file.role));
+          const choice = roles.size > 1 ? "fix-all" : roles.has("backend") ? "instruct-backend" : "instruct-frontend";
+          result = await workflowRunner.answerGate({
+            ...input, choice,
+            reason: `${input.reason}\n直接修复的定向测试未通过或不可运行。请按上述根因执行定向返修，并提供实测回执。`,
+          });
+        }
+      }
+      if (!result.ok && workflowRunner.getRun(runId)?.activeGate?.gateId === gate.gateId) {
+        throw new Error("后台诊断决定未获接受。");
+      }
+      return;
+    }
+
+    const turn = activeTurnHub.createRun(projectRoomId, prompt, undefined, engine.getActiveModelInfo().model, {
+      source: "schedule",
+    });
+    try {
+      const res = await engine.sendMessage(projectRoomId, prompt, (ev) => activeTurnHub.pushEvent(turn, ev), {
+        personaId: room.primaryPersonaId || room.personas[0]?.id, signal: turn.abortController.signal,
+      });
+      emitRoomMessagesUpdated(projectRoomId, res.room);
+    } catch (error) {
+      activeTurnHub.failRun(turn, error instanceof Error ? error.message : String(error));
+      throw error;
+    } finally {
+      activeTurnHub.markRunSettled(turn);
+    }
+  },
+  onError: (item) => {
+    try {
+      workflowRunner.recordGateWakeFailure(item.runId, item.gate.gateId);
+    } catch (error) {
+      console.warn("[WorkflowRunner] Unable to persist gate wake failure", error);
+    }
+  },
+});
+
 const workflowRunner = new WorkflowRunner({
   kernel,
   dataDir: defaultDataDir,
@@ -461,36 +542,15 @@ const workflowRunner = new WorkflowRunner({
   onRoomMessagesUpdated: (roomId, room) => {
     emitRoomMessagesUpdated(roomId, room);
   },
-  wakeProjectBotForGate: ({ projectRoomId, prompt }) => {
-    if (activeTurnHub.getRunningRun(projectRoomId)) return;
-    const room = kernel.getRoom(projectRoomId);
-    if (!room) return;
-    const activeModel = engine.getActiveModelInfo().model;
-    const turn = activeTurnHub.createRun(projectRoomId, prompt, undefined, activeModel, {
-      source: "schedule",
-    });
-    void (async () => {
-      try {
-        const res = await engine.sendMessage(
-          projectRoomId,
-          prompt,
-          (ev) => activeTurnHub.pushEvent(turn, ev),
-          {
-            personaId: room.primaryPersonaId || room.personas[0]?.id,
-            signal: turn.abortController.signal,
-          },
-        );
-        emitRoomMessagesUpdated(projectRoomId, res.room);
-      } catch (err) {
-        activeTurnHub.failRun(turn, err instanceof Error ? err.message : String(err));
-      } finally {
-        activeTurnHub.markRunSettled(turn);
-      }
-    })();
-  },
+  wakeProjectBotForGate: (item) => workflowGateWakes.enqueue(item),
 });
 const workflowHost = workflowRunner.createToolHost();
 engine.setWorkflowHost(workflowHost);
+workflowRunner.subscribe(({ event }) => {
+  if (event.type === "workflow_gate_resolved") workflowGateWakes.forget(event.runId, event.gateId);
+  if (event.type === "workflow_terminal") workflowGateWakes.forget(event.runId);
+});
+workflowRunner.recoverGateWakes();
 
 const lanAccess = new LanAccessManager(defaultDataDir);
 const lanLoginLimiter = new LanLoginRateLimiter();
@@ -2525,6 +2585,8 @@ app.post("/api/workflows/runs/:runId/gate", async (c) => {
     decidedBy,
     reason,
     switchModel,
+    interventionEdits: body.interventionEdits,
+    interventionTests: body.interventionTests,
   });
   return c.json(res, res.statusCode as 200);
 });

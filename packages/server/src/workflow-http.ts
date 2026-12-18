@@ -44,6 +44,10 @@ export function mountWorkflowStartRoute(
     }
     try {
       const run = await runner.startRun({
+        repairParallelMode: body.repairParallelMode,
+        sharedContractPaths: body.sharedContractPaths,
+        botInterventionAfterRound: body.botInterventionAfterRound,
+        maxBotInterventions: body.maxBotInterventions,
         projectRoomId,
         projectRoot,
         task,

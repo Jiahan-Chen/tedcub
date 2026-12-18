@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type {
+  WorkflowBotInterventionTrigger,
   WorkflowEvolutionTrend,
   WorkflowFindingEvolutionCategory,
   WorkflowGateAuthority,
@@ -110,7 +111,7 @@ export function blockingFindings(findings: WorkflowReviewFinding[] = []): Workfl
   return findings.filter((f) => f.severity === "P0" || f.severity === "P1");
 }
 
-function normalizedLocations(location: string): string[] {
+export function normalizedLocations(location: string): string[] {
   const paths = location.split(/[；;，,]/u).map((entry) => {
     const withoutLine = entry.trim().replace(/:(?:L)?\d+(?::\d+)?(?:-(?:L)?\d+(?::\d+)?)?$/u, "");
     return /^[a-z]:\/$/i.test(withoutLine) ? withoutLine : withoutLine.replace(/^(.+?)\/+$/u, "$1");
@@ -389,12 +390,53 @@ export function analyzeRoundEvolution(
   };
 }
 
+export const BOT_INTERVENTION_CHOICES: WorkflowGateChoice[] = [
+  "instruct-backend", "instruct-frontend", "instruct-contract", "fix-all", "re-review", "escalate", "stop",
+];
+
+export function persistentCoreBlockers(reviews: readonly WorkflowReviewRecord[]) {
+  const counts = new Map<string, { owner: WorkflowReviewFinding["owner"]; location: string; consecutiveRounds: number }>();
+  for (const review of reviews) {
+    const keys = new Set<string>();
+    for (const finding of blockingFindings(review.findings)) {
+      if (finding.category === "environment_blocker" || finding.category === "edge_case_nitpick") continue;
+      for (const location of normalizedLocations(finding.location)) {
+        const key = JSON.stringify([finding.owner, location]);
+        if (keys.has(key)) continue;
+        keys.add(key);
+        counts.set(key, { owner: finding.owner, location, consecutiveRounds: (counts.get(key)?.consecutiveRounds ?? 0) + 1 });
+      }
+    }
+    for (const key of counts.keys()) if (!keys.has(key)) counts.delete(key);
+  }
+  return [...counts.values()].filter((entry) => entry.consecutiveRounds >= 2);
+}
+
+export function interventionTriggers(
+  evolution: WorkflowRoundEvolution,
+  hasPersistentBlocker: boolean,
+  autoRoundsUsed: number,
+  afterRound: number,
+): WorkflowBotInterventionTrigger[] {
+  const triggers: WorkflowBotInterventionTrigger[] = [];
+  if (evolution.stagnantRounds >= 2) triggers.push("stagnant");
+  if (hasPersistentBlocker) triggers.push("persistent_blocker");
+  if (evolution.consecutiveRegressionRounds >= 2) triggers.push("consecutive_regressions");
+  if (autoRoundsUsed >= afterRound) triggers.push("auto_round_threshold");
+  return triggers;
+}
+
 export function evaluateReviewGateAuthority(input: {
   gateMode: "bot-auto" | "human";
   needsFix: boolean;
   evolution: WorkflowRoundEvolution;
   botAutoGateRoundsUsed: number;
   maxBotAutoGateRounds: number;
+  botInterventionsUsed?: number;
+  maxBotInterventions?: number;
+  autoRoundsUsed?: number;
+  botInterventionAfterRound?: number;
+  hasPersistentBlocker?: boolean;
 }): WorkflowGateAuthority {
   const remaining = Math.max(0, input.maxBotAutoGateRounds - input.botAutoGateRoundsUsed);
   const base = {
@@ -442,6 +484,23 @@ export function evaluateReviewGateAuthority(input: {
       ["summarize", "stop"],
       "核心流程和主要验收已通，剩余均为边角挑刺，建议直接收口并将边角项记作备注，不再空转返修。",
     );
+  }
+  if (input.maxBotInterventions !== undefined) {
+    const used = input.botInterventionsUsed ?? 0;
+    const max = input.maxBotInterventions;
+    const triggers = interventionTriggers(input.evolution, input.hasPersistentBlocker ?? false,
+      input.autoRoundsUsed ?? 0, input.botInterventionAfterRound ?? 2);
+    if (triggers.length || (used > 0 && used >= max)) {
+      return {
+        ...(used >= max
+          ? human(["quota_exhausted"], "项目 Bot 干预额度已用尽，仍有核心阻断。")
+          : bot("diagnose", [...BOT_INTERVENTION_CHOICES], "核心阻断持续存在，需要项目 Bot 诊断并定向纠偏。")),
+        gateKind: "bot_intervention",
+        botInterventionsUsed: used,
+        maxBotInterventions: max,
+        botInterventionsRemaining: Math.max(0, max - used),
+      };
+    }
   }
   if (input.evolution.consecutiveRegressionRounds >= 2) {
     return human(

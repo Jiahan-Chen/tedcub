@@ -6,6 +6,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import type { WorkflowRunState, WorkflowWorktreeInfo } from "@chat-sop/sop-kernel";
 import { sanitizeProjectSlug } from "./workflow-store.js";
+import { contractChangedFiles, readWorkflowGit, safeWorktreePath, workflowPathAllowed } from "./workflow-contract.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -224,30 +225,33 @@ export async function fingerprintWorktreeContents(directory: string): Promise<st
 export async function buildWorktreeDiffDigest(
   worktree: WorkflowWorktreeInfo,
   maxChars = 12_000,
+  allowed = workflowPathAllowed([worktree.path]),
 ): Promise<{ changedFiles: string[]; diffExcerpt: string }> {
-  const changedFiles = await listWorktreeChangedFiles(worktree.path, worktree.baseCommit);
-  const diffRes = await runGit(["-C", worktree.path, "diff", worktree.baseCommit]);
-  const parts: string[] = [];
-  if (diffRes.ok && diffRes.stdout) {
-    parts.push(diffRes.stdout);
-  }
+  const changedFiles = (await contractChangedFiles(worktree.path, worktree.baseCommit)).filter((file) => {
+    if (!allowed(file)) return false;
+    try { safeWorktreePath(worktree.path, file); return true; } catch { return false; }
+  });
+  if (!changedFiles.length) return { changedFiles, diffExcerpt: "" };
+  const diff = await readWorkflowGit(worktree.path, "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
+    worktree.baseCommit, "--", ...changedFiles);
+  const parts = [diff];
   // Include untracked files briefly so review sees new files too
-  const untrackedRes = await runGit([
-    "-C",
-    worktree.path,
-    "ls-files",
-    "--others",
-    "--exclude-standard",
-  ]);
-  if (untrackedRes.ok && untrackedRes.stdout) {
-    for (const rel of untrackedRes.stdout.split(/\r?\n/).filter(Boolean).slice(0, 12)) {
-      const full = path.join(worktree.path, rel);
+  const untracked = await readWorkflowGit(worktree.path, "ls-files", "--others", "--exclude-standard", "-z");
+  const included = new Set(changedFiles);
+  for (const rel of untracked.split("\0").filter((file) => included.has(file)).slice(0, 12)) {
+    try {
+      const file = safeWorktreePath(worktree.path, rel);
+      if (!fs.lstatSync(file).isFile()) continue;
+      const descriptor = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
       try {
-        const content = fs.readFileSync(full, "utf8");
-        parts.push(`--- /dev/null\n+++ b/${rel}\n${content.slice(0, 2500)}`);
-      } catch {
-        parts.push(`(new file: ${rel})`);
+        const buffer = Buffer.alloc(2500);
+        const length = fs.readSync(descriptor, buffer);
+        parts.push(`--- /dev/null\n+++ b/${rel}\n${buffer.toString("utf8", 0, length)}`);
+      } finally {
+        fs.closeSync(descriptor);
       }
+    } catch {
+      parts.push(`(new file: ${rel})`);
     }
   }
   const combined = parts.join("\n\n").trim();
