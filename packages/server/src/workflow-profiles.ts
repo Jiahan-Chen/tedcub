@@ -21,12 +21,12 @@ export const WORKFLOW_STAGE_ORDER: WorkflowStageId[] = [
 export const MAGPIE_DEFAULT_BASE_URL = "http://127.0.0.1:3425/v1";
 
 export const DEFAULT_CONCURRENCY_LIMITS: Record<string, number> = {
-  "claude-cli": 3,
-  "codex-cli": 3,
-  "gemini-cli": 3,
+  "claude-cli": 6,
+  "codex-cli": 6,
+  "gemini-cli": 6,
   "local-model": 2,
   ollama: 2,
-  "openai-compatible": 4,
+  "openai-compatible": 8,
 };
 
 export const DEFAULT_STAGE_SKILLS: Record<
