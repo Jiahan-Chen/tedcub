@@ -45,6 +45,8 @@ APP_VERSION = "__TEDCUB_VERSION__"
 APP_BUILD = "__TEDCUB_BUILD__"
 CORE_RESTART_EXIT_CODE = 75
 DEFAULT_PORT = 3789
+SPLASH_URI = "about:blank"
+RETRY_URI = "tedcub-retry://boot"
 
 IMAGE_EXTENSIONS = {
     "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg", "heic", "heif", "avif"
@@ -314,6 +316,7 @@ class TedcubLinuxShell:
         self._pending_web_recovery = False
         self._web_crash_times: list[float] = []
         self._pending_recovery_url: str | None = None
+        self._showing_splash = False
 
         self.window = Gtk.Window(title="Tedcub")
         self.window.set_default_size(1220, 820)
@@ -642,10 +645,37 @@ class TedcubLinuxShell:
         except Exception as exc:
             self._resolve_bridge(req_id, False, str(exc))
 
-    def _is_local_uri(self, uri: str) -> bool:
-        parsed = urllib.parse.urlparse(uri)
-        host = (parsed.hostname or "").lower()
-        return host in {"127.0.0.1", "localhost", "::1"}
+    @staticmethod
+    def _http_destination(uri: str) -> tuple[tuple[str, str, int], str] | None:
+        if not uri or any(char.isspace() or ord(char) < 32 or char == "\\" for char in uri):
+            return None
+        try:
+            parsed = urllib.parse.urlsplit(uri)
+            if parsed.scheme not in {"http", "https"} or not parsed.hostname or "@" in parsed.netloc:
+                return None
+            port = parsed.port
+        except ValueError:
+            return None
+        if port is None:
+            port = 443 if parsed.scheme == "https" else 80
+        return (parsed.scheme, parsed.hostname, port), parsed.path or "/"
+
+    @staticmethod
+    def _is_attachment_path(path: str) -> bool:
+        return path == "/api/artifacts/raw" or path.startswith("/api/uploads/")
+
+    def _is_app_entry_uri(self, uri: str) -> bool:
+        destination = self._http_destination(uri)
+        target = self._http_destination(self.target_url)
+        if destination is None or target is None:
+            return False
+        origin, path = destination
+        target_origin, target_path = target
+        return (
+            origin == target_origin
+            and not path.startswith("/api/")
+            and path in {"/", "/index.html", target_path}
+        )
 
     def _open_external_uri(self, uri: str) -> None:
         try:
@@ -662,39 +692,73 @@ class TedcubLinuxShell:
                     pass
 
     def _on_decide_policy(self, _wv: Any, decision: Any, decision_type: Any) -> bool:
-        if decision_type not in (
-            WebKit2.PolicyDecisionType.NAVIGATION_ACTION,
-            WebKit2.PolicyDecisionType.NEW_WINDOW_ACTION,
-        ):
+        types = WebKit2.PolicyDecisionType
+        if decision_type == types.RESPONSE:
+            req = decision.get_request()
+            uri = req.get_uri() if req else ""
+            is_main_resource = getattr(decision, "is_main_frame_main_resource", None)
+            if is_main_resource is None:
+                # Older WebKit cannot prove that an attachment is embedded.
+                destination = self._http_destination(uri)
+                if destination is None or not self._is_attachment_path(destination[1]):
+                    return False
+            elif (
+                not is_main_resource()
+                or self._is_app_entry_uri(uri)
+                or (uri == SPLASH_URI and self._showing_splash)
+            ):
+                return False
+            decision.ignore()
+            return True
+        if decision_type not in (types.NAVIGATION_ACTION, types.NEW_WINDOW_ACTION):
             return False
+
         nav_action = decision.get_navigation_action()
         req = nav_action.get_request() if nav_action else None
         uri = req.get_uri() if req else ""
-        if not uri:
-            return False
-        if uri.startswith("tedcub-retry://"):
+        if decision_type == types.NEW_WINDOW_ACTION:
+            decision.ignore()
+            self._open_external_http_uri(uri)
+            return True
+        if uri == RETRY_URI and self._showing_splash:
             decision.ignore()
             self.start()
             return True
-        if uri.startswith(("http://", "https://")) and not self._is_local_uri(uri):
-            decision.ignore()
+        if self._is_app_entry_uri(uri) or (uri == SPLASH_URI and self._showing_splash):
+            return False
+
+        destination = self._http_destination(uri)
+        target = self._http_destination(self.target_url)
+        if (
+            destination is not None
+            and target is not None
+            and destination[0] == target[0]
+            and self._is_attachment_path(destination[1])
+            and hasattr(WebKit2.ResponsePolicyDecision, "is_main_frame_main_resource")
+        ):
+            # Navigation policy also runs for iframes. Check the frame at response time.
+            return False
+        decision.ignore()
+        self._open_external_http_uri(uri)
+        return True
+
+    def _open_external_http_uri(self, uri: str) -> None:
+        destination = self._http_destination(uri)
+        target = self._http_destination(self.target_url)
+        if destination is not None and (target is None or destination[0] != target[0]):
             self._open_external_uri(uri)
-            return True
-        return False
 
     def _on_create_webview(self, _wv: Any, nav_action: Any) -> Any:
         req = nav_action.get_request() if nav_action else None
         uri = req.get_uri() if req else ""
-        if uri.startswith(("http://", "https://")):
-            if self._is_local_uri(uri):
-                self.webview.load_uri(uri)
-            else:
-                self._open_external_uri(uri)
+        self._open_external_http_uri(uri)
         return None
 
     def _on_load_changed(self, wv: Any, load_event: Any) -> None:
         if wv is not self.webview:
             return
+        if load_event == WebKit2.LoadEvent.COMMITTED and self._is_app_entry_uri(wv.get_uri()):
+            self._showing_splash = False
         if load_event == WebKit2.LoadEvent.FINISHED:
             self._push_appearance_to_web(self.last_system_appearance)
             self._restore_webview_focus()
@@ -730,7 +794,10 @@ class TedcubLinuxShell:
     def _on_load_failed(self, wv: Any, _event: Any, failing_uri: str, error: Any) -> bool:
         if wv is not self.webview:
             return True
-        if failing_uri.startswith("tedcub-retry://"):
+        if failing_uri == RETRY_URI or error.matches(
+            WebKit2.policy_error_quark(),
+            WebKit2.PolicyError.FRAME_LOAD_INTERRUPTED_BY_POLICY_CHANGE,
+        ):
             return True
         if not failing_uri.startswith(("http://127.0.0.1", "http://localhost")):
             return False
@@ -754,7 +821,7 @@ class TedcubLinuxShell:
             current_uri = wv.get_uri() or ""
         except Exception:
             current_uri = ""
-        if current_uri.startswith(("http://", "https://")) and self._is_local_uri(current_uri):
+        if self._is_app_entry_uri(current_uri):
             self._pending_recovery_url = current_uri
         else:
             self._pending_recovery_url = self.target_url
@@ -826,7 +893,7 @@ class TedcubLinuxShell:
         )
         retry_html = (
             "<div style='margin-top:18px;'>"
-            "<a href='tedcub-retry://boot' style='display:inline-block;padding:8px 16px;"
+            f"<a href='{RETRY_URI}' style='display:inline-block;padding:8px 16px;"
             "border-radius:9px;background:#0ea5e9;color:#fff;text-decoration:none;"
             "font-size:13px;font-weight:500;'>重试连接</a></div>"
             if show_retry
@@ -847,6 +914,7 @@ class TedcubLinuxShell:
             f"<p>{html.escape(title_en)}</p>"
             f"{detail_html}{retry_html}</div></body></html>"
         )
+        self._showing_splash = True
         self.webview.load_html(page, None)
 
     def _is_core_healthy(self) -> bool:
