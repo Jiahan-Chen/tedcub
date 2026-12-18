@@ -47,6 +47,8 @@ export function mountWorkflowStartRoute(
         repairParallelMode: body.repairParallelMode,
         sharedContractPaths: body.sharedContractPaths,
         botInterventionAfterRound: body.botInterventionAfterRound,
+        maxTotalRepairRounds: body.maxTotalRepairRounds,
+        maxConsecutiveStagnantBotInterventions: body.maxConsecutiveStagnantBotInterventions,
         maxBotInterventions: body.maxBotInterventions,
         projectRoomId,
         projectRoot,

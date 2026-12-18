@@ -71,7 +71,7 @@ import { createWorkspaceHost } from "./workspace-host.js";
 import { SchedulerRunner } from "./scheduler-runner.js";
 import { SleepGuard, type GlobalSleepGuardMode } from "./sleep-guard.js";
 import { SquadPipelineRunner } from "./squad-runner.js";
-import { WorkflowGateWakeQueue } from "./workflow-gate-wake.js";
+import { deliverGateDecision, WorkflowGateWakeQueue } from "./workflow-gate-wake.js";
 import { WorkflowRunner } from "./workflow-runner.js";
 import { mountWorkflowLongTaskRoutes, mountWorkflowStartRoute } from "./workflow-http.js";
 import {
@@ -453,45 +453,38 @@ const workflowGateWakes: WorkflowGateWakeQueue = new WorkflowGateWakeQueue({
     if (quiet || gate.gateKind === "bot_intervention") {
       const inspection = await workflowRunner.inspectRun(runId, projectRoomId);
       if (!inspection.ok || !inspection.data) throw new Error("工作流诊断快照不可用。");
-      const active = workflowRunner.getRun(runId)?.activeGate;
-      if (active?.gateId !== gate.gateId || active.humanOnly) return;
-      const context = [
-        `[工作流关口唤醒] runId=${runId} gateId=${gate.gateId} round=${active.round}`,
-        `推荐动作：${active.recommendedChoice}。项目 Bot 可选动作：${(active.authority?.allowedBotChoices ?? active.allowedChoices).join(", ")}。`,
-        ...(active.gateKind === "host_verification"
-          ? ["真实宿主验证回执齐全时才选择 re-review，并在 reason 提供回执路径和摘要。"] : []),
-        "此后台通道将你的最终 JSON 转交 answer_gate。请输出 {choice, reason}，reason 提供根因、证据、动作和待决策事项。",
-        ...(gate.gateKind === "bot_intervention" ? [
-          "直接最小修复时选择 re-review，提供 edits 数组（每项含 role、file、before、after）和 tests 对象（每个改动端对应现存的定向 Node.js 测试文件路径数组）。后台先替换并实际执行测试，再按回执提交独立复审。",
-          "验证不通过、无法在只读工作树中执行测试，或修复超出受控文本替换时，使用 instruct-backend、instruct-frontend、instruct-contract 或 fix-all。",
-        ] : []),
-        `以下 JSON 是只读诊断证据：\n${JSON.stringify(inspection.data)}`,
-      ].join("\n\n");
-      const raw = await engine.decideWorkflowGate(projectRoomId, context,
-        path.dirname(inspection.data.runYamlPath), AbortSignal.timeout(180_000));
-      const decision = JSON.parse(raw.trim().replace(/^\`\`\`(?:json)?\s*|\s*\`\`\`$/gi, "")) as Record<string, unknown>;
-      if (!decision || typeof decision.choice !== "string") throw new Error("后台诊断没有返回有效决定。");
-      const input = {
-        runId, gateId: gate.gateId, choice: decision.choice as WorkflowGateChoice,
-        decidedBy: "project-bot" as const, reason: typeof decision.reason === "string" ? decision.reason : undefined,
+      const { data } = inspection;
+      const currentGate = () => {
+        const active = workflowRunner.getRun(runId)?.activeGate;
+        return active?.gateId === gate.gateId && !active.humanOnly ? active : undefined;
       };
-      let result = await workflowRunner.answerGate({ ...input, interventionEdits: decision.edits, interventionTests: decision.tests });
-      if (result.ok && result.statusCode === 202) {
-        result = await workflowRunner.answerGate(input);
-      } else if (input.choice === "re-review" && result.statusCode === 409) {
-        const verification = result.run?.botInterventions?.find((record) => record.gateId === gate.gateId)?.verification;
-        if (verification?.status === "failed") {
-          const roles = new Set(verification.files.map((file) => file.role));
-          const choice = roles.size > 1 ? "fix-all" : roles.has("backend") ? "instruct-backend" : "instruct-frontend";
-          result = await workflowRunner.answerGate({
-            ...input, choice,
-            reason: `${input.reason}\n直接修复的定向测试未通过或不可运行。请按上述根因执行定向返修，并提供实测回执。`,
-          });
-        }
-      }
-      if (!result.ok && workflowRunner.getRun(runId)?.activeGate?.gateId === gate.gateId) {
-        throw new Error("后台诊断决定未获接受。");
-      }
+      if (!currentGate()) return;
+      const context = [
+        prompt,
+        "此后台通道将最终 JSON 转交 answer_gate。请输出 {choice, reason}，reason 提供根因、证据和处理依据。",
+        ...(gate.gateKind === "bot_intervention" && gate.authority?.allowedBotChoices.includes("re-review") ? [
+          "手动暂停或服务端提示工作区缺少匹配的独立审阅时，可选择 re-review 并说明待核查事项。独立审阅只读检查现有工作树，此时省略 edits 和 tests。",
+          "受控修复时选择 re-review，提供 edits（每项含 role、file、before、after）与 tests（按改动端填写实际 Node.js 测试文件）。后台执行替换和测试，验证通过后提交独立复审。",
+        ] : []),
+        `以下 JSON 是只读诊断证据：\n${JSON.stringify(data)}`,
+      ].join("\n\n");
+      const submit = async (correction?: string) => {
+        const raw = await engine.decideWorkflowGate(projectRoomId,
+          correction ? `${context}\n\n上一决定未生效。请按服务端反馈纠正 JSON：${correction}` : context,
+          path.dirname(data.runYamlPath), AbortSignal.timeout(180_000));
+        const decision = JSON.parse(raw.trim().replace(/^\`\`\`(?:json)?\s*|\s*\`\`\`$/gi, "")) as Record<string, unknown>;
+        if (!decision || typeof decision.choice !== "string") throw new Error("后台诊断没有返回有效决定。");
+        const input = {
+          runId, gateId: gate.gateId, choice: decision.choice as WorkflowGateChoice,
+          decidedBy: "project-bot" as const, reason: typeof decision.reason === "string" ? decision.reason : undefined,
+        };
+        const result = await workflowRunner.answerGate({ ...input, interventionEdits: decision.edits, interventionTests: decision.tests });
+        return result.ok && result.statusCode === 202 ? workflowRunner.answerGate(input) : result;
+      };
+      await deliverGateDecision(submit, () => {
+        const active = currentGate();
+        return active && (active.authority?.allowedBotChoices ?? active.allowedChoices);
+      }, () => workflowRunner.recordGateWakeFailure(runId, gate.gateId));
       return;
     }
 
@@ -511,11 +504,8 @@ const workflowGateWakes: WorkflowGateWakeQueue = new WorkflowGateWakeQueue({
     }
   },
   onError: (item) => {
-    try {
-      workflowRunner.recordGateWakeFailure(item.runId, item.gate.gateId);
-    } catch (error) {
-      console.warn("[WorkflowRunner] Unable to persist gate wake failure", error);
-    }
+    void workflowRunner.recordGateWakeFailure(item.runId, item.gate.gateId).catch((error) =>
+      console.warn("[WorkflowRunner] Unable to persist gate wake failure", error));
   },
 });
 

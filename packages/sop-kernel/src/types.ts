@@ -851,6 +851,8 @@ export interface WorkflowReviewRecord extends WorkflowReviewOutput {
   blockingCount: number;
   noteCount: number;
   recordedAt: string;
+  /** Workspace contents at the start of independent review. */
+  workspaceFingerprint?: string;
 }
 
 export type WorkflowGateChoice =
@@ -926,6 +928,9 @@ export interface WorkflowRoundEvolution {
 }
 
 export interface WorkflowGateAuthority {
+  convergenceFuseTriggered?: boolean;
+  convergenceFuseReason?: "max_total_repair_rounds" | "max_consecutive_stagnant_bot_interventions";
+  fuseSoftRetries?: number;
   gateKind?: WorkflowGateKind;
   botInterventionsUsed?: number;
   maxBotInterventions?: number;
@@ -1023,6 +1028,7 @@ export interface WorkflowRetrospectiveResult {
 }
 
 export interface WorkflowGateState {
+  openedWorkspaceFingerprint?: string;
   interventionTriggers?: WorkflowBotInterventionTrigger[];
   rootCauseReport?: string;
   gateId: string;
@@ -1051,6 +1057,7 @@ export interface WorkflowGateState {
 }
 
 export interface WorkflowGateDecision {
+  baselineBlockingCount?: number;
   gateId: string;
   gateKind?: WorkflowGateKind;
   round: number;
@@ -1109,6 +1116,7 @@ export interface WorkflowWorktreeInfo {
 }
 
 export interface WorkflowFinalReviewState {
+  botSignoff?: { decidedAt: string; round: number; gateId: string; summary: string };
   summarySubRoomId: string | null;
   summaryExcerpt: string | null;
   overlappingFiles: string[];
@@ -1165,6 +1173,8 @@ export interface WorkflowContractMirrorRecord {
 }
 
 export interface WorkflowRunOptions {
+  maxTotalRepairRounds?: number;
+  maxConsecutiveStagnantBotInterventions?: number;
   repairParallelMode?: WorkflowRepairParallelMode;
   sharedContractPaths?: string[];
   botInterventionAfterRound?: number;
@@ -1214,6 +1224,7 @@ export type WorkflowCurrentStage =
   | null;
 
 export interface WorkflowOperationalCounters {
+  consecutiveStagnantBotInterventions?: number;
   botInterventionsUsed?: number;
   botAutoHostReReviewsUsed?: number;
   botAutoHandoffRetriesUsed: number;

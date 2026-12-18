@@ -25,6 +25,8 @@ export interface WorkflowStartToolRequest {
   repairParallelMode?: unknown;
   sharedContractPaths?: unknown;
   botInterventionAfterRound?: unknown;
+  maxTotalRepairRounds?: unknown;
+  maxConsecutiveStagnantBotInterventions?: unknown;
   maxBotInterventions?: unknown;
   gateMode?: "bot-auto" | "human";
   notificationMode?: "quiet" | "verbose";
@@ -171,7 +173,7 @@ export const TEDCUB_WORKFLOW_TOOL: McpToolDefinition = {
       },
       useWorktree: { type: "boolean", description: "是否默认启用独立 git worktree 隔离（默认 true）" },
       baseRef: { type: "string", description: "worktree 起点 Git 引用（默认 HEAD）" },
-      maxRounds: { type: "number", description: "自动审阅返修最大轮次（默认 5）" },
+      maxRounds: { type: "number", description: "单批自动返修轮数（默认 5），到达后交关口审查" },
       gateMode: {
         type: "string",
         enum: ["bot-auto", "human"],
@@ -182,8 +184,10 @@ export const TEDCUB_WORKFLOW_TOOL: McpToolDefinition = {
         enum: ["quiet", "verbose"],
         description: "母房通知模式：quiet（默认，常规阶段进度仅更新右侧工作流面板，仅关口/异常/最终总审通知母房）或 verbose（全量阶段进度通知母房）",
       },
-      maxBotAutoHostReReviews: { type: "number", description: "项目 bot 宿主验证关口直接复审额度（默认 3，0 禁用）" },
-      maxBotAutoGateRounds: { type: "number", description: "项目 bot 自主续修额度（默认 3）" },
+      maxBotAutoHostReReviews: { type: "number", description: "项目 Bot 宿主验证复审软上限（bot-auto 默认 5）" },
+      maxBotAutoHandoffRetries: { type: "number" },
+      maxBotAutoLongTaskContinues: { type: "number" },
+      maxBotAutoGateRounds: { type: "number", description: "项目 Bot 自主续修历史计数配置（默认 3，不触发人工升级）" },
       skillMode: {
         type: "string",
         enum: ["replace", "append"],
@@ -198,6 +202,8 @@ export const TEDCUB_WORKFLOW_TOOL: McpToolDefinition = {
       repairParallelMode: { type: "string", enum: ["serial_on_both", "parallel"] },
       sharedContractPaths: { type: "array", items: { type: "string" } },
       botInterventionAfterRound: { type: "integer", minimum: 1 },
+      maxTotalRepairRounds: { type: "integer", minimum: 1, maximum: 50, description: "累计返修与复审保险丝（默认 15）" },
+      maxConsecutiveStagnantBotInterventions: { type: "integer", minimum: 1, maximum: 20, description: "连续无进展干预保险丝（默认 5）" },
       maxBotInterventions: { type: "integer", minimum: 0 },
       gateId: { type: "string", description: "当前打开的关口 ID（answer_gate 必填）" },
       choice: {
@@ -215,7 +221,7 @@ export const TEDCUB_WORKFLOW_TOOL: McpToolDefinition = {
           "continue",
           "provide-input",
         ],
-        description: "关口决策动作（answer_gate 必填）。宿主验证或项目 Bot 干预关口可以选择 re-review，直接进入独立复审。",
+        description: "关口决策动作（answer_gate 必填）。以当前关口的 allowedBotChoices 为准。summarize 需提供至少 20 字审查结论，且工作树未变；改动后须独立 re-review。保险丝 409 时按返回允许动作在同一关口修正。",
       },
       reason: { type: "string", description: "决策理由或返修指示。暂停干预需要说明原因，干预作答须提供根因与证据（stop 可选）。宿主验证 re-review 需要真实回执路径与摘要。" },
       interventionEdits: {
@@ -425,6 +431,8 @@ export async function executeWorkflowTool(
       repairParallelMode: args.repairParallelMode,
       sharedContractPaths: args.sharedContractPaths,
       botInterventionAfterRound: args.botInterventionAfterRound,
+      maxTotalRepairRounds: args.maxTotalRepairRounds,
+      maxConsecutiveStagnantBotInterventions: args.maxConsecutiveStagnantBotInterventions,
       maxBotInterventions: args.maxBotInterventions,
       projectRoomId,
       projectRoot,
@@ -446,6 +454,8 @@ export async function executeWorkflowTool(
           : undefined,
       maxBotAutoHostReReviews:
         typeof args.maxBotAutoHostReReviews === "number" ? args.maxBotAutoHostReReviews : undefined,
+      maxBotAutoHandoffRetries: typeof args.maxBotAutoHandoffRetries === "number" ? args.maxBotAutoHandoffRetries : undefined,
+      maxBotAutoLongTaskContinues: typeof args.maxBotAutoLongTaskContinues === "number" ? args.maxBotAutoLongTaskContinues : undefined,
       maxBotAutoGateRounds:
         typeof args.maxBotAutoGateRounds === "number" ? args.maxBotAutoGateRounds : undefined,
       skillMode:

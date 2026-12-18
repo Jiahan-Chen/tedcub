@@ -40,6 +40,7 @@ import {
 import {
   analyzeRoundEvolution,
   BOT_INTERVENTION_CHOICES,
+  BOT_CLOSE_CHOICES,
   interventionTriggers,
   normalizedLocations,
   persistentCoreBlockers,
@@ -101,6 +102,8 @@ import {
 import {
   DEFAULT_INTERVENTION_ROUND,
   DEFAULT_MAX_BOT_INTERVENTIONS,
+  DEFAULT_MAX_TOTAL_REPAIR_ROUNDS,
+  DEFAULT_MAX_CONSECUTIVE_STAGNANT_BOT_INTERVENTIONS,
   DEFAULT_SHARED_CONTRACT_PATHS,
   isCurrentContractMirror,
   materializeContractSnapshot,
@@ -207,6 +210,8 @@ export interface StartWorkflowRunInput {
   repairParallelMode?: unknown;
   sharedContractPaths?: unknown;
   botInterventionAfterRound?: unknown;
+  maxTotalRepairRounds?: unknown;
+  maxConsecutiveStagnantBotInterventions?: unknown;
   maxBotInterventions?: unknown;
   gateMode?: "bot-auto" | "human";
   notificationMode?: "quiet" | "verbose";
@@ -422,6 +427,13 @@ export class WorkflowRunner {
     }
     for (const run of recovered.runs) {
       if (run.status === "waiting_gate" || run.status === "paused") this.recoverInterventionVerification(run);
+      this.restoreBotGatePolicy(run);
+      if (run.status === "waiting_gate" && run.activeGate?.authority?.convergenceFuseTriggered &&
+          (run.activeGate.authority.fuseSoftRetries ?? 0) >= 2) {
+        void this.beginStop(run, "防烧光保险丝兜底止损").catch((error) =>
+          console.warn(`[WorkflowRunner] Fuse stop recovery failed for ${run.runId}`, error));
+        continue;
+      }
       if (!run.longTasks?.some((task) => task.status === "running" && task.pendingUnitDescription)) continue;
       const recovery = run.status === "stopped"
         ? this.beginStop(run, run.pauseReason ?? undefined)
@@ -727,6 +739,8 @@ export class WorkflowRunner {
       repairParallelMode: input.repairParallelMode,
       sharedContractPaths: input.sharedContractPaths,
       botInterventionAfterRound: input.botInterventionAfterRound,
+      maxTotalRepairRounds: input.maxTotalRepairRounds,
+      maxConsecutiveStagnantBotInterventions: input.maxConsecutiveStagnantBotInterventions,
       maxBotInterventions: input.maxBotInterventions,
     });
     const skipFrontend = Boolean(input.skipFrontend);
@@ -797,11 +811,11 @@ export class WorkflowRunner {
     );
     const maxBotAutoHandoffRetries = normalizeQuotaCount(
       input.maxBotAutoHandoffRetries,
-      DEFAULT_MAX_BOT_AUTO_HANDOFF_RETRIES,
+      input.gateMode === "human" ? 2 : DEFAULT_MAX_BOT_AUTO_HANDOFF_RETRIES,
     );
     const maxBotAutoLongTaskContinues = normalizeQuotaCount(
       input.maxBotAutoLongTaskContinues,
-      DEFAULT_MAX_BOT_AUTO_LONG_TASK_CONTINUES,
+      input.gateMode === "human" ? 2 : DEFAULT_MAX_BOT_AUTO_LONG_TASK_CONTINUES,
     );
 
     const run: WorkflowRunState = {
@@ -834,7 +848,7 @@ export class WorkflowRunner {
         maxBotAutoGateRounds,
         maxBotAutoHostReReviews: normalizeQuotaCount(
           input.maxBotAutoHostReReviews ?? profile.maxBotAutoHostReReviews,
-          DEFAULT_MAX_BOT_AUTO_HOST_RE_REVIEWS,
+          input.gateMode === "human" ? 3 : DEFAULT_MAX_BOT_AUTO_HOST_RE_REVIEWS,
         ),
         maxBotAutoHandoffRetries,
         maxBotAutoLongTaskContinues,
@@ -850,6 +864,7 @@ export class WorkflowRunner {
       extraBotAutoRepairsUsed: 0,
       operationalCounters: {
         botInterventionsUsed: 0,
+        consecutiveStagnantBotInterventions: 0,
         botAutoHostReReviewsUsed: 0,
         botAutoHandoffRetriesUsed: 0,
         botAutoLongTaskContinuesUsed: 0,
@@ -1622,14 +1637,17 @@ export class WorkflowRunner {
     humanOnly: boolean,
     authority?: WorkflowGateAuthority,
     evolution?: WorkflowGateState["evolution"],
+    openedWorkspaceFingerprint?: string,
   ): void {
     const gateId = `gate-intervention-r${run.currentRound}-${crypto.randomBytes(4).toString("hex")}`;
     const latest = run.reviews.at(-1);
+    const readOnlyReview = !humanOnly && (triggers.includes("manual_pause") ||
+      !this.hasCurrentReviewOf(run, openedWorkspaceFingerprint));
     const allowedChoices = BOT_INTERVENTION_CHOICES.filter((choice) =>
-      !(humanOnly && choice === "escalate") &&
+      !(humanOnly && (choice === "escalate" || choice === "summarize")) &&
       !(choice === "instruct-backend" && run.options.skipBackend) &&
       !(choice === "instruct-frontend" && run.options.skipFrontend) &&
-      !(choice === "re-review" && !this.hasActiveInterventionWorktree(run)));
+      !(choice === "re-review" && !readOnlyReview && !this.hasActiveInterventionWorktree(run)));
     const openedAt = new Date().toISOString();
     (run.botInterventions ??= []).push({
       gateId, round: run.currentRound, triggers, openedAt, ...(humanOnly ? { escalatedToHuman: true } : {}),
@@ -1642,10 +1660,11 @@ export class WorkflowRunner {
       blockingCount: latest?.blockingCount ?? 0, noteCount: latest?.noteCount ?? 0,
       summary: latest ? formatReviewHumanSummary(latest) : reason,
       interventionTriggers: triggers, rootCauseReport, evolution,
+      ...(openedWorkspaceFingerprint ? { openedWorkspaceFingerprint } : {}),
       authority: {
         ...authority, gateKind: "bot_intervention", gateMode: run.options.gateMode,
         authority: humanOnly ? "human" : "project-bot", mustEscalateToHuman: humanOnly,
-        allowedBotChoices: humanOnly ? [] : allowedChoices,
+        allowedBotChoices: humanOnly ? [] : (authority?.allowedBotChoices ?? allowedChoices).filter((choice) => allowedChoices.includes(choice)),
         escalationReasons: authority?.escalationReasons ?? [],
         recommendedAction: humanOnly ? "human-review" : "diagnose", recommendedReason: reason,
       },
@@ -1683,6 +1702,7 @@ export class WorkflowRunner {
       curCtx.running = false;
       this.execContexts.delete(run.runId);
     }
+    this.applyBotGatePolicy(run, gate);
     if (gate.humanOnly && !gate.rootCauseReport && run.botInterventions?.length) {
       gate.rootCauseReport = run.rootCauseReport = this.interventionReport(run, gate.reason);
     }
@@ -1709,9 +1729,139 @@ export class WorkflowRunner {
     this.enqueueGateWake(run, gate);
   }
 
+  private convergenceFuseReason(run: WorkflowRunState): WorkflowGateAuthority["convergenceFuseReason"] {
+    if (run.options.gateMode !== "bot-auto") return undefined;
+    if (run.currentRound >= (run.options.maxTotalRepairRounds ?? DEFAULT_MAX_TOTAL_REPAIR_ROUNDS)) {
+      return "max_total_repair_rounds";
+    }
+    if ((run.operationalCounters?.consecutiveStagnantBotInterventions ?? 0) >=
+        (run.options.maxConsecutiveStagnantBotInterventions ?? DEFAULT_MAX_CONSECUTIVE_STAGNANT_BOT_INTERVENTIONS)) {
+      return "max_consecutive_stagnant_bot_interventions";
+    }
+    return undefined;
+  }
+
+  private applyBotGatePolicy(run: WorkflowRunState, gate: WorkflowGateState, workspaceChanged = false): void {
+    const authority = gate.authority;
+    if (run.options.gateMode !== "bot-auto" || gate.humanOnly || authority?.authority !== "project-bot") return;
+    const reviewGate = gate.gateKind === "review" || gate.gateKind === "bot_intervention" || gate.gateKind === "host_verification";
+    if (gate.gateKind === "review" && !gate.allowedChoices.includes("re-review")) gate.allowedChoices.push("re-review");
+    if (!gate.allowedChoices.includes("escalate")) gate.allowedChoices.push("escalate");
+    if (reviewGate) {
+      authority.allowedBotChoices = authority.allowedBotChoices.filter((choice) =>
+        !(choice === "instruct-backend" && run.options.skipBackend) &&
+        !(choice === "instruct-frontend" && run.options.skipFrontend));
+      const reviewed = !workspaceChanged && this.hasReviewedGateWorkspace(run, gate);
+      const reason = this.convergenceFuseReason(run) ?? authority.convergenceFuseReason;
+      if (reason) {
+        const canSummarize = reviewed && (!authority.convergenceFuseTriggered || authority.allowedBotChoices.includes("summarize"));
+        authority.convergenceFuseTriggered = true;
+        authority.convergenceFuseReason = reason;
+        authority.fuseSoftRetries ??= 0;
+        authority.allowedBotChoices = BOT_CLOSE_CHOICES.filter((choice) => canSummarize || choice !== "summarize");
+        authority.recommendedAction = "force-close-review";
+        authority.recommendedReason = canSummarize
+          ? "防烧光保险丝已触发，请核对审阅证据后总结、停止或主动升级。"
+          : "防烧光保险丝已触发，当前工作区缺少匹配的独立审阅，请停止或主动升级。";
+        gate.reason = authority.recommendedReason;
+      } else if (!reviewed) {
+        authority.allowedBotChoices = authority.allowedBotChoices.filter((choice) => choice !== "summarize");
+        const hostBudgetExhausted = gate.gateKind === "host_verification" && authority.botAutoHostReReviewsRemaining === 0;
+        const knownDrift = workspaceChanged || Boolean(gate.openedWorkspaceFingerprint && run.reviews.at(-1)?.workspaceFingerprint);
+        // Changed code needs a fresh review even when repeat host verification is capped.
+        if ((!hostBudgetExhausted || knownDrift) && !authority.allowedBotChoices.includes("re-review")) {
+          authority.allowedBotChoices.unshift("re-review");
+        }
+        if (authority.allowedBotChoices.includes("re-review")) {
+          if (!gate.allowedChoices.includes("re-review")) gate.allowedChoices.push("re-review");
+          gate.recommendedChoice = "re-review";
+          authority.recommendedAction = "re-review";
+          authority.recommendedReason = "工作区缺少匹配的独立审阅，请复审当前内容后再决定是否总结。";
+        }
+      }
+    }
+    if (!authority.allowedBotChoices.includes(gate.recommendedChoice) || authority.convergenceFuseTriggered) {
+      gate.recommendedChoice = authority.allowedBotChoices[0] ?? "stop";
+    }
+  }
+
+  private restoreBotGatePolicy(run: WorkflowRunState): void {
+    const gate = run.activeGate;
+    if (run.status !== "waiting_gate" || run.options.gateMode !== "bot-auto" || !gate?.authority ||
+        this.pendingInterventionVerification(run)) return;
+    const oldAuthority = gate.authority;
+    const wasHumanOnly = gate.humanOnly || oldAuthority.mustEscalateToHuman || oldAuthority.authority === "human";
+    const oldPolicyReasons = new Set([
+      "quota_exhausted", "consecutive_regressions", "bot_auto_limit_exhausted", "stagnant_core_blockers",
+      "bot_auto_host_re_review_limit_exhausted", "bot_auto_handoff_limit_exhausted",
+      "bot_auto_longtask_continue_limit_exhausted",
+    ]);
+    if (wasHumanOnly) {
+      if (gate.interventionTriggers?.includes("security_overreach") ||
+          !oldAuthority.escalationReasons.length ||
+          !oldAuthority.escalationReasons.every((reason) => oldPolicyReasons.has(reason))) return;
+      if (gate.gateKind === "bot_intervention") {
+        // Legacy automatic interventions reused quota escalation metadata when writer cleanup failed.
+        const quotaOnlyReason = "项目 Bot 干预额度已用尽，仍有核心阻断。";
+        if (gate.reason !== quotaOnlyReason || oldAuthority.recommendedReason !== quotaOnlyReason ||
+            run.longTasks?.some((task) => task.status === "running" || task.pendingUnitDescription ||
+              (task.cleanupRequestedAt && !task.completedAt))) return;
+      }
+    }
+    let authority: WorkflowGateAuthority;
+    if (gate.gateKind === "host_verification") {
+      authority = this.hostVerificationAuthority(run);
+    } else if (gate.gateKind === "handoff" && (oldAuthority.escalationReasons.length === 0 ||
+        oldAuthority.escalationReasons.includes("bot_auto_handoff_limit_exhausted"))) {
+      authority = evaluateHandoffGateAuthority({
+        gateMode: "bot-auto", pending: ["termination"], workspaceConflicts: [],
+        botAutoHandoffRetriesUsed: oldAuthority.botAutoHandoffRetriesUsed ?? 0,
+        maxBotAutoHandoffRetries: oldAuthority.maxBotAutoHandoffRetries ?? DEFAULT_MAX_BOT_AUTO_HANDOFF_RETRIES,
+      });
+    } else if (gate.gateKind === "longtask-limit" && (oldAuthority.escalationReasons.length === 0 ||
+        oldAuthority.escalationReasons.includes("bot_auto_longtask_continue_limit_exhausted"))) {
+      authority = evaluateLongTaskLimitAuthority({
+        gateMode: "bot-auto", healthy: oldAuthority.allowedBotChoices.includes("continue") || gate.humanOnly,
+        botAutoLongTaskContinuesUsed: oldAuthority.botAutoLongTaskContinuesUsed ?? 0,
+        maxBotAutoLongTaskContinues: oldAuthority.maxBotAutoLongTaskContinues ?? DEFAULT_MAX_BOT_AUTO_LONG_TASK_CONTINUES,
+      });
+    } else if (gate.gateKind === "review" || gate.gateKind === "bot_intervention") {
+      const evolution = gate.evolution ?? analyzeRoundEvolution(run.reviews);
+      authority = evaluateReviewGateAuthority({
+        gateMode: "bot-auto", needsFix: gate.blockingCount > 0, evolution,
+        botAutoGateRoundsUsed: run.extraBotAutoRepairsUsed ?? 0,
+        maxBotAutoGateRounds: run.options.maxBotAutoGateRounds ?? DEFAULT_MAX_BOT_AUTO_GATE_ROUNDS,
+      });
+      if (gate.gateKind === "bot_intervention") {
+        if (gate.interventionTriggers?.includes("manual_pause")) {
+          if (!authority.allowedBotChoices.includes("re-review")) authority.allowedBotChoices.push("re-review");
+        } else if (!this.hasActiveInterventionWorktree(run)) {
+          authority.allowedBotChoices = authority.allowedBotChoices.filter((choice) => choice !== "re-review");
+        }
+      }
+    } else {
+      return;
+    }
+    const updated = structuredClone(gate);
+    updated.authority = wasHumanOnly
+      ? { ...oldAuthority, ...authority, gateKind: gate.gateKind }
+      : { ...oldAuthority, allowedBotChoices: oldAuthority.convergenceFuseTriggered
+        ? oldAuthority.allowedBotChoices : authority.allowedBotChoices };
+    updated.humanOnly = authority.mustEscalateToHuman;
+    if (!updated.humanOnly && authority.allowedBotChoices.includes("summarize") && !updated.allowedChoices.includes("summarize")) {
+      updated.allowedChoices.push("summarize");
+    }
+    if (gate.gateKind === "bot_intervention" && gate.interventionTriggers?.includes("manual_pause") &&
+        !updated.allowedChoices.includes("re-review")) updated.allowedChoices.push("re-review");
+    this.applyBotGatePolicy(run, updated);
+    if (JSON.stringify(updated) === JSON.stringify(gate)) return;
+    run.activeGate = updated;
+    this.persistRun(run);
+  }
+
   private quietGateWake(run: WorkflowRunState, gate: WorkflowGateState): boolean {
     return !gate.humanOnly && (run.options.notificationMode ?? "quiet") === "quiet" &&
-      (gate.gateKind === "bot_intervention" || Boolean(run.botInterventions?.length &&
+      (gate.authority?.convergenceFuseTriggered || gate.gateKind === "bot_intervention" || Boolean(run.botInterventions?.length &&
         gate.gateKind === "review" && gate.recommendedChoice === "summarize"));
   }
 
@@ -1735,12 +1885,18 @@ export class WorkflowRunner {
           `[工作流关口唤醒] runId=${run.runId} gateId=${gate.gateId} round=${gate.round}`,
           ...(this.hasCustomReadRestrictions(this.deniedPaths()) ? [] : [`原因：${gate.reason}`, `审阅摘要：${gate.summary}`]),
           `推荐动作：${gate.recommendedChoice}；项目 bot 可选动作：${(gate.authority?.allowedBotChoices ?? gate.allowedChoices).join(", ")}`,
+          `累计轮次：${run.currentRound}/${run.options.maxTotalRepairRounds ?? DEFAULT_MAX_TOTAL_REPAIR_ROUNDS}；连续无进展：${run.operationalCounters?.consecutiveStagnantBotInterventions ?? 0}/${run.options.maxConsecutiveStagnantBotInterventions ?? DEFAULT_MAX_CONSECUTIVE_STAGNANT_BOT_INTERVENTIONS}。`,
+          "你可以自主处理中间关口。请核对历轮证据，避免原样重派已经失败的返修。",
+          "summarize 需要至少 20 字审查结论与遗留风险说明。独立审阅、打开关口和提交签署时的工作区内容必须一致。改代码必须独立复审，禁止 Git 提交、合并和推送。",
+          ...(gate.authority?.convergenceFuseTriggered ? ["防烧光保险丝已触发，不得继续返修或复审；按允许动作收口。"] : []),
           ...(gate.gateKind === "bot_intervention" ? [
             `诊断账本：${this.store.getRunFilePath(run.projectSlug, run.runId)}`,
-            "独立复审前须记录根因、实际改动与验证证据。只允许在本轮隔离工作树内修复，严禁提交、合并、推送或跳过复审。",
+            "受控修复须记录根因、实际改动和定向测试回执，再进入独立复审。只允许在本轮隔离工作树内修复，严禁提交、合并、推送或跳过复审。",
           ] : []),
-          ...(gate.gateKind === "host_verification"
-            ? ["请先在宿主机补齐实际验证证据，再选择 re-review，并在 reason 提供回执路径和摘要。证据未齐时保持等待。"]
+          ...(gate.gateKind === "host_verification" && gate.authority?.allowedBotChoices.includes("re-review")
+            ? [this.hasReviewedGateWorkspace(run, gate)
+              ? "请先在宿主机补齐实际验证证据，再选择 re-review，并在 reason 提供回执路径和摘要。证据未齐时保持等待。"
+              : "请说明工作区版本问题并选择 re-review。环境验证仍需实际回执。"]
             : []),
           isolated ? "根据预载诊断证据输出 JSON 决策。" :
             `请调用 tedcub_workflow(action="answer_gate", runId="${run.runId}", gateId="${gate.gateId}", choice=..., reason=...) 做出决策。`,
@@ -1867,6 +2023,9 @@ export class WorkflowRunner {
       const changed = intervention.changedFiles;
       const safeReceipt = changed && [...changed.backend, ...changed.frontend].every(allowed);
       if (safeReceipt) parts.push(`直接复审说明（独立核对）：\n${intervention.reason}\n实际工作树改动：${JSON.stringify(changed)}\n执行验证：${JSON.stringify(intervention.verification?.checks ?? [])}`);
+      if (!changed && !this.hasCustomReadRestrictions(denied)) {
+        parts.push(`独立复审指示（只读核对当前工作树）：\n${intervention.reason}`);
+      }
     }
     if (hostEvidence) {
       parts.push(`宿主机刚补齐的验证回执与说明（按审阅标准只读核对）：\n${hostEvidence}`);
@@ -1950,7 +2109,11 @@ export class WorkflowRunner {
     const run = this.runs.get(runId);
     if (!run) return;
 
-    const failToHumanGate = (reason: string) => {
+    const handlePipelineFailure = async (reason: string) => {
+      if (run.options.gateMode === "bot-auto") {
+        await this.beginStop(run, reason);
+        return;
+      }
       this.openGate(run, {
         gateId: `gate-err-r${run.currentRound}-${Date.now().toString(36).slice(-3)}`,
         gateKind: "error",
@@ -2029,7 +2192,7 @@ export class WorkflowRunner {
             if (res.exhausted) {
               openSwitchGate("research", "research", res.error, res.triedCandidates);
             } else {
-              failToHumanGate(res.error);
+              await handlePipelineFailure(res.error);
             }
           }
           return;
@@ -2115,7 +2278,7 @@ export class WorkflowRunner {
                 failed.triedCandidates,
               );
             } else {
-              failToHumanGate(failed.error || `${failed.role} 开发阶段失败`);
+              await handlePipelineFailure(failed.error || `${failed.role} 开发阶段失败`);
             }
           }
           return;
@@ -2154,7 +2317,7 @@ export class WorkflowRunner {
                 repairOk.triedCandidates,
               );
             } else {
-              failToHumanGate(repairOk.error || "定向返修失败");
+              await handlePipelineFailure(repairOk.error || "定向返修失败");
             }
           }
           return;
@@ -2167,6 +2330,8 @@ export class WorkflowRunner {
           run.currentStage = "review";
           this.persistRun(run);
 
+          const workspaceFingerprint = run.options.gateMode === "bot-auto" ? await this.captureWorkspaceFingerprint(run) : undefined;
+          if (ctx.abortController.signal.aborted) return;
           const reviewPrompt = await this.buildReviewPrompt(run);
           if (ctx.abortController.signal.aborted) return;
           const reviewStageSubId = run.stages.review.activeSubRoomId;
@@ -2222,7 +2387,7 @@ export class WorkflowRunner {
                   reviewRes.triedCandidates,
                 );
               } else {
-                failToHumanGate(`审阅阶段失败（严禁降级为 PASS）：${reviewRes.error}`);
+                await handlePipelineFailure(`审阅阶段失败（严禁降级为 PASS）：${reviewRes.error}`);
               }
             }
             return;
@@ -2242,7 +2407,20 @@ export class WorkflowRunner {
             blockingCount: parsed.blockingCount,
             noteCount: parsed.noteCount,
             recordedAt: new Date().toISOString(),
+            ...(workspaceFingerprint ? { workspaceFingerprint } : {}),
           };
+          const blockers = blockingFindings(reviewRecord.findings);
+          const repairableBlockers = blockers.filter((finding) => finding.category !== "environment_blocker");
+          const precedingDecision = [...run.gateDecisions].reverse().find((decision) =>
+            decision.round === run.currentRound - 1 && decision.decidedBy === "project-bot" &&
+            decision.baselineBlockingCount !== undefined);
+          if (precedingDecision?.baselineBlockingCount !== undefined &&
+              !run.reviews.some((review) => review.round === run.currentRound)) {
+            const counters = run.operationalCounters ??= { botAutoHandoffRetriesUsed: 0, botAutoLongTaskContinuesUsed: 0 };
+            counters.consecutiveStagnantBotInterventions =
+              repairableBlockers.length === 0 || repairableBlockers.length < precedingDecision.baselineBlockingCount
+                ? 0 : (counters.consecutiveStagnantBotInterventions ?? 0) + 1;
+          }
           run.reviews.push(reviewRecord);
           const pendingIntervention = this.acceptedInterventionForReview(run);
           if (pendingIntervention) pendingIntervention.reviewResult = {
@@ -2258,6 +2436,7 @@ export class WorkflowRunner {
             round: reviewRecord.round,
             review: structuredClone(reviewRecord),
           });
+          if (ctx.abortController.signal.aborted) return;
 
           const maxBotAutoGateRounds = normalizeQuotaCount(
             run.options.maxBotAutoGateRounds,
@@ -2265,15 +2444,20 @@ export class WorkflowRunner {
           );
           const botAutoGateRoundsUsed = run.extraBotAutoRepairsUsed || 0;
 
-          const blockers = blockingFindings(reviewRecord.findings);
-          const repairableBlockers = blockers.filter((finding) => finding.category !== "environment_blocker");
+          const openReviewGate = async (gate: WorkflowGateState) => {
+            if (!gate.humanOnly) {
+              const fingerprint = await this.captureWorkspaceFingerprint(run);
+              if (fingerprint) gate.openedWorkspaceFingerprint = fingerprint;
+            }
+            if (!ctx.abortController.signal.aborted && run.status === "running") this.openGate(run, gate);
+          };
           if (blockers.length > 0 && repairableBlockers.length === 0) {
             const authority = this.hostVerificationAuthority(run);
             const gateId = `gate-r${run.currentRound}`;
             const allowedChoices: WorkflowGateChoice[] = ["re-review", "summarize", "stop", "instruct-contract"];
             if (!run.options.skipBackend) allowedChoices.push("instruct-backend");
             if (!run.options.skipFrontend) allowedChoices.push("instruct-frontend");
-            this.openGate(run, {
+            await openReviewGate({
               gateId,
               baseGateId: gateId,
               gateKind: "host_verification",
@@ -2314,7 +2498,7 @@ export class WorkflowRunner {
               maxBotAutoGateRounds,
             });
             const gateId = `gate-orphan-r${run.currentRound}`;
-            this.openGate(run, {
+            await openReviewGate({
               gateId,
               baseGateId: gateId,
               gateKind: "review",
@@ -2355,7 +2539,7 @@ export class WorkflowRunner {
             const reason = parsed.changesRequestedWithoutBlockers
               ? `第 ${run.currentRound} 轮审阅无 P0/P1 阻断（模型标记了 CHANGES_REQUESTED），按规则不自动返修，交由关口确认收口`
               : `第 ${run.currentRound} 轮独立审阅通过（${reviewRecord.verdict}，P0/P1 为 0）`;
-            this.openGate(run, {
+            await openReviewGate({
               gateId,
               baseGateId: gateId,
               gateKind: "review",
@@ -2394,7 +2578,6 @@ export class WorkflowRunner {
           });
           if (authorityForIntervention.gateKind === "bot_intervention") {
             const triggers = interventionTriggers(evolution, hasPersistentBlocker, run.autoRoundsUsed, afterRound);
-            if (used >= max) triggers.push("quota_exhausted");
             this.interventionPauses.add(run.runId);
             let quiescent: boolean;
             try {
@@ -2402,15 +2585,17 @@ export class WorkflowRunner {
             } finally {
               this.interventionPauses.delete(run.runId);
             }
-            if (ctx.abortController.signal.aborted) return;
+            const openedWorkspaceFingerprint = quiescent ? await this.captureWorkspaceFingerprint(run) : undefined;
+            if (ctx.abortController.signal.aborted || run.status !== "running") return;
             this.openBotIntervention(run, triggers, quiescent ? authorityForIntervention.recommendedReason :
               "仍有受管任务未安全退出，需主人处理后再继续。", !quiescent || authorityForIntervention.mustEscalateToHuman,
-              authorityForIntervention, evolution);
+              authorityForIntervention, evolution, openedWorkspaceFingerprint);
             return;
           }
 
-          // Phase 2 early escalation: consecutive regressions (>= 2) or nitpick-only blockers stop auto-repair loop early
+          // Close on the fuse or pause the automatic batch for a focused decision.
           if (
+            this.convergenceFuseReason(run) ||
             evolution.consecutiveRegressionRounds >= 2 ||
             evolution.allCurrentBlockersAreNitpick
           ) {
@@ -2424,8 +2609,10 @@ export class WorkflowRunner {
             const gateId = `gate-r${run.currentRound}`;
             const reason = evolution.allCurrentBlockersAreNitpick
               ? `第 ${run.currentRound} 轮核心流程已通，剩余 ${reviewRecord.blockingCount} 项均为边角挑刺，停止空转返修并交由关口决定收口`
-              : `连续 ${evolution.consecutiveRegressionRounds} 轮返修引入新回归，触发硬停交由主人拍板`;
-            this.openGate(run, {
+              : run.options.gateMode === "human"
+                ? `连续 ${evolution.consecutiveRegressionRounds} 轮返修引入新回归，交由主人拍板`
+                : `连续 ${evolution.consecutiveRegressionRounds} 轮返修引入新回归，交由项目 Bot 定向诊断`;
+            await openReviewGate({
               gateId,
               baseGateId: gateId,
               gateKind: "review",
@@ -2483,7 +2670,7 @@ export class WorkflowRunner {
                     repairRes.triedCandidates,
                   );
                 } else {
-                  failToHumanGate(repairRes.error || "自动返修阶段失败");
+                  await handlePipelineFailure(repairRes.error || "自动返修阶段失败");
                 }
               }
               return;
@@ -2511,7 +2698,7 @@ export class WorkflowRunner {
                     ? "instruct-contract"
                     : "instruct-backend"
                 : "fix-all";
-          this.openGate(run, {
+          await openReviewGate({
             gateId,
             baseGateId: gateId,
             gateKind: "review",
@@ -2564,7 +2751,7 @@ export class WorkflowRunner {
               summaryRes.triedCandidates,
             );
           } else {
-            failToHumanGate(`最终总结阶段失败：${summaryRes.error}`);
+            await handlePipelineFailure(`最终总结阶段失败：${summaryRes.error}`);
           }
         }
         return;
@@ -2613,7 +2800,7 @@ export class WorkflowRunner {
       );
     } catch (err) {
       if (!ctx.abortController.signal.aborted) {
-        failToHumanGate(`工作流运行异常：${err instanceof Error ? err.message : String(err)}`);
+        await handlePipelineFailure(`工作流运行异常：${err instanceof Error ? err.message : String(err)}`);
       }
     }
   }
@@ -2853,24 +3040,38 @@ export class WorkflowRunner {
     return evaluateHostVerificationGateAuthority({
       gateMode: run.options.gateMode ?? "bot-auto",
       botAutoHostReReviewsUsed: run.operationalCounters?.botAutoHostReReviewsUsed ?? 0,
-      maxBotAutoHostReReviews: normalizeQuotaCount(run.options.maxBotAutoHostReReviews, DEFAULT_MAX_BOT_AUTO_HOST_RE_REVIEWS),
+      maxBotAutoHostReReviews: normalizeQuotaCount(run.options.maxBotAutoHostReReviews,
+        run.options.gateMode === "human" ? 3 : DEFAULT_MAX_BOT_AUTO_HOST_RE_REVIEWS),
     });
+  }
+
+  private async captureWorkspaceFingerprint(run: WorkflowRunState): Promise<string | undefined> {
+    const roles = (["backend", "frontend"] as const).filter((role) =>
+      role === "backend" ? !run.options.skipBackend : !run.options.skipFrontend);
+    if (run.options.useWorktree && roles.some((role) => run.worktrees[role]?.status !== "active")) return undefined;
+    const directories = [...new Set(roles.map((role) => this.resolveStageCwd(run, role)))].sort();
+    if (!directories.length) return undefined;
+    const fingerprints = await Promise.all(directories.map(fingerprintWorktreeContents));
+    if (fingerprints.some((fingerprint) => fingerprint === undefined)) return undefined;
+    return crypto.createHash("sha256").update(JSON.stringify(fingerprints)).digest("hex");
+  }
+
+  private hasCurrentReviewOf(run: WorkflowRunState, fingerprint: string | undefined): boolean {
+    const review = run.reviews.at(-1);
+    return fingerprint !== undefined && review?.round === run.currentRound && review.workspaceFingerprint === fingerprint;
+  }
+
+  private hasReviewedGateWorkspace(run: WorkflowRunState, gate: WorkflowGateState): boolean {
+    return gate.round === run.currentRound && this.hasCurrentReviewOf(run, gate.openedWorkspaceFingerprint);
   }
 
   private async hostVerificationRepairSnapshot(
     run: WorkflowRunState,
   ): Promise<NonNullable<WorkflowGateDecision["hostVerificationRepair"]>> {
-    const writableDirectories = [
-      ...(!run.options.skipBackend ? [this.resolveStageCwd(run, "backend")] : []),
-      ...(!run.options.skipFrontend ? [this.resolveStageCwd(run, "frontend")] : []),
-    ];
-    const directories = writableDirectories.length > 0 ? [...new Set(writableDirectories)].sort() : [run.projectRoot];
-    const fingerprints = await Promise.all(directories.map(fingerprintWorktreeContents));
+    const workspaceFingerprint = await this.captureWorkspaceFingerprint(run);
     return {
       hostAccess: run.options.hostAccess === true,
-      ...(fingerprints.every((fingerprint) => fingerprint !== undefined)
-        ? { workspaceFingerprint: crypto.createHash("sha256").update(JSON.stringify(fingerprints)).digest("hex") }
-        : {}),
+      ...(workspaceFingerprint ? { workspaceFingerprint } : {}),
     };
   }
 
@@ -2916,21 +3117,14 @@ export class WorkflowRunner {
     return { ok: false, statusCode: 403, message: detail, run: structuredClone(run) };
   }
 
-  recordGateWakeFailure(runId: string, gateId: string): void {
+  async recordGateWakeFailure(runId: string, gateId: string): Promise<void> {
     const run = this.runs.get(runId);
-    if (run?.status !== "waiting_gate" || run.activeGate?.gateId !== gateId || run.activeGate.humanOnly) return;
-    const gate = run.activeGate;
-    const message = "后台诊断重试耗尽，仍未提交有效决定。请从工作流详情接管。";
-    const reopened: WorkflowGateState = {
-      ...gate, gateId: `${gateId}-human`, baseGateId: gate.baseGateId ?? gateId, humanOnly: true,
-      openedAt: new Date().toISOString(), reason: message,
-      authority: gate.authority && {
-        ...gate.authority, authority: "human", mustEscalateToHuman: true, allowedBotChoices: [],
-        recommendedAction: "human-review", recommendedReason: message,
-      },
-    };
-    if (gate.gateKind === "bot_intervention") this.reopenInterventionForHuman(run, gate, reopened, message);
-    else this.openGate(run, reopened);
+    if (run?.status !== "waiting_gate" || run.activeGate?.gateId !== gateId || run.activeGate.humanOnly ||
+        this.stoppingRuns.has(runId) || this.interventionVerifications.has(runId) ||
+        this.pendingInterventionVerification(run)) return;
+    const message = "后台诊断重试耗尽，未提交有效决定，工作流已停止并保留现场。";
+    run.rootCauseReport = this.interventionReport(run, message);
+    await this.beginStop(run, message);
   }
 
   private verificationFilesMatch(
@@ -3124,48 +3318,56 @@ export class WorkflowRunner {
       };
     }
     const reason = typeof input.reason === "string" ? input.reason.trim() : "";
-    if (input.decidedBy === "project-bot") {
-      const hostAuthority = hostGate ? this.hostVerificationAuthority(run) : undefined;
-      const alreadyHumanOnly = gate.humanOnly || gate.authority?.authority === "human" ||
-        gate.authority?.mustEscalateToHuman;
-      const permissionGate = hostAuthority && (!alreadyHumanOnly || !gate.authority)
-        ? { ...gate, authority: hostAuthority }
-        : gate;
-      const overreach = checkAndReopenOnBotOverreach(permissionGate, input.choice, reason);
-      if (overreach.rejected && overreach.reopenedGate) {
-        if (interventionGate && !gate.humanOnly) {
-          const message = overreach.humanMessage ?? "干预动作越权，已升级为主人专属关口。";
-          this.reopenInterventionForHuman(run, gate, overreach.reopenedGate, message, true);
-          return { ok: false, statusCode: 403, message, run: structuredClone(run) };
-        } else if (interventionGate && gate.humanOnly) {
-          return { ok: false, statusCode: 403, message: "当前干预关口仅允许主人作答。" };
+    const bot = input.decidedBy === "project-bot";
+    if (bot) {
+      const authority = gate.authority;
+      if (run.options.gateMode === "human" || gate.humanOnly || authority?.mustEscalateToHuman ||
+          authority?.authority === "human" || gate.gateKind === "switch" || gate.gateKind === "longtask-input") {
+        const rejection = checkAndReopenOnBotOverreach({ ...gate, humanOnly: true }, input.choice, reason);
+        if (rejection.reopenedGate) {
+          if (interventionGate) {
+            gate.rejectedBotAnswers = rejection.reopenedGate.rejectedBotAnswers;
+            this.persistRun(run);
+          } else {
+            this.openGate(run, rejection.reopenedGate);
+          }
         }
-        run.activeGate = overreach.reopenedGate;
-        this.persistRun(run);
-        this.emit({
-          type: "workflow_gate_opened",
-          revision: this.globalRevision,
-          runId: run.runId,
-          projectRoomId: run.projectRoomId,
-          gate: structuredClone(overreach.reopenedGate),
+        return { ok: false, statusCode: 403, message: "当前关口仅允许主人作答。", run: structuredClone(run) };
+      }
+      if (!(authority?.allowedBotChoices ?? gate.allowedChoices).includes(input.choice)) {
+        const missingReview = input.choice === "summarize" && !this.hasReviewedGateWorkspace(run, gate);
+        const message = (missingReview ? "工作区缺少匹配的独立审阅，无法签署。" : "") +
+          `允许动作：${(authority?.allowedBotChoices ?? gate.allowedChoices).join("、")}。请在同一关口修正。`;
+        if (!authority?.convergenceFuseTriggered) {
+          return { ok: false, statusCode: 409, message, run: structuredClone(run) };
+        }
+        const continuationChoices: WorkflowGateChoice[] = ["fix-all", "instruct-backend", "instruct-frontend", "instruct-contract", "re-review"];
+        if (!continuationChoices.includes(input.choice)) {
+          return { ok: false, statusCode: 409, message, run: structuredClone(run) };
+        }
+        const now = new Date().toISOString();
+        (gate.rejectedBotAnswers ??= []).push({
+          wait: gate.gateId, choice: input.choice, reason: reason || undefined,
+          cause: [authority.convergenceFuseReason ?? "convergence_fuse"], rejectedAt: now,
         });
-        this.postMotherRoomNotice(
-          run,
-          overreach.reopenedGate.rootCauseReport || overreach.humanMessage || `关口 ${overreach.reopenedGate.gateId} 已升级为主人专属拍板。`,
-          "gate_reopened_human",
-        );
-        return {
-          ok: false,
-          statusCode: 403,
-          message:
-            overreach.humanMessage ||
-            `权限拒绝：关口 ${gate.gateId} 已重开为 ${overreach.reopenedGate.gateId} 并锁定为主人专属。`,
-          run: structuredClone(run),
-        };
+        authority.fuseSoftRetries = (authority.fuseSoftRetries ?? 0) + 1;
+        if (authority.fuseSoftRetries >= 2) {
+          const stopReason = "防烧光保险丝兜底止损";
+          const decision: WorkflowGateDecision = {
+            gateId: gate.gateId, gateKind: gate.gateKind, round: gate.round, choice: "stop", decidedBy: "project-bot",
+            reason: stopReason, decidedAt: now, rejectedBotAnswers: structuredClone(gate.rejectedBotAnswers),
+          };
+          run.gateDecisions.push(decision);
+          const evolution = gate.evolution ?? analyzeRoundEvolution(run.reviews);
+          run.rootCauseReport = `${this.interventionReport(run, stopReason)}\n\n${renderEvolutionSummary(evolution, authority)}`;
+          this.persistRun(run, false);
+          return this.beginStop(run, stopReason, decision);
+        }
+        this.persistRun(run);
+        return { ok: false, statusCode: 409, message: `防烧光保险丝已触发。${message}`, run: structuredClone(run) };
       }
     }
-    if ((hostGate && input.choice === "fix-all") || (!hostGate && !interventionGate && input.choice === "re-review") ||
-        !gate.allowedChoices.includes(input.choice)) {
+    if ((hostGate && input.choice === "fix-all") || !gate.allowedChoices.includes(input.choice)) {
       return {
         ok: false,
         statusCode: 400,
@@ -3182,7 +3384,9 @@ export class WorkflowRunner {
       return { ok: false, statusCode: 409, message: "受管任务仍在运行，请先确认任务已退出。" };
     }
     if (input.choice === "re-review" && !reason) {
-      return { ok: false, statusCode: 400, message: "直接复审需要在 reason 中填写宿主机验证回执路径与摘要。" };
+      return { ok: false, statusCode: 400, message: hostGate
+        ? "直接复审需要在 reason 中填写宿主机验证回执路径与摘要。"
+        : "直接复审需要在 reason 中填写复审依据与验证证据。" };
     }
     if (directedRepair && !reason) {
       return {
@@ -3190,6 +3394,32 @@ export class WorkflowRunner {
         statusCode: 400,
         message: `选择 ${input.choice} 时必须在 reason 中写明具体返修或修订指示。`,
       };
+    }
+
+    if (bot && input.choice === "summarize") {
+      if (Array.from(reason).length < 20) {
+        return { ok: false, statusCode: 400, message: "summarize 的审查结论至少需要 20 字。" };
+      }
+      const fingerprint = await this.captureWorkspaceFingerprint(run);
+      if (this.stoppingRuns.has(run.runId) || run.status !== "waiting_gate" || run.activeGate !== gate ||
+          this.interventionVerifications.has(run.runId) || this.pendingInterventionVerification(run)) {
+        return { ok: false, statusCode: 409, message: "关口或验证状态已变更，请重新读取当前状态。" };
+      }
+      const verification = run.botInterventions?.find((record) => record.gateId === gate.gateId)?.verification;
+      const workspaceMatches = this.hasReviewedGateWorkspace(run, gate) && fingerprint === gate.openedWorkspaceFingerprint;
+      const summarizeAllowed = (gate.authority?.allowedBotChoices ?? gate.allowedChoices).includes("summarize");
+      if (!workspaceMatches || !summarizeAllowed || verification?.status === "passed" ||
+          run.longTasks?.some((task) => task.status === "running") || this.pendingLongTaskLaunches.has(run.runId)) {
+        if (!workspaceMatches && gate.authority) {
+          this.applyBotGatePolicy(run, gate, true);
+          this.persistRun(run);
+        }
+        const canReview = gate.authority?.allowedBotChoices.includes("re-review");
+        const message = "工作区内容变化、无法核实或仍有写入任务。" + (canReview
+          ? "请确认写入已退出，再进入独立 re-review。"
+          : "当前 Bot 无法启动复审，请选择 stop 或 escalate。");
+        return { ok: false, statusCode: 409, message, run: structuredClone(run) };
+      }
     }
 
     let hostVerificationRepair: WorkflowGateDecision["hostVerificationRepair"];
@@ -3227,13 +3457,28 @@ export class WorkflowRunner {
     if (interventionGate && input.choice === "re-review") {
       if (prepare) return this.verifyIntervention(run, gate, reason, input.interventionEdits, input.interventionTests);
       const verification = run.botInterventions?.find((record) => record.gateId === gate.gateId)?.verification;
-      if (verification?.status !== "passed" || !this.verifiedInterventionMatches(run, verification)) {
+      let readOnlyReview = false;
+      if (!verification && bot) {
+        readOnlyReview = Boolean(gate.interventionTriggers?.includes("manual_pause")) || !this.hasReviewedGateWorkspace(run, gate);
+        if (!readOnlyReview) {
+          const fingerprint = await this.captureWorkspaceFingerprint(run);
+          if (this.stoppingRuns.has(run.runId) || run.status !== "waiting_gate" || run.activeGate !== gate ||
+              this.interventionVerifications.has(run.runId) || this.pendingInterventionVerification(run) ||
+              run.botInterventions?.find((record) => record.gateId === gate.gateId)?.verification ||
+              run.longTasks?.some((task) => task.status === "running") || this.pendingLongTaskLaunches.has(run.runId)) {
+            return { ok: false, statusCode: 409, message: "关口、任务或验证状态已变更，请重新读取当前状态。" };
+          }
+          readOnlyReview = fingerprint !== gate.openedWorkspaceFingerprint;
+        }
+      }
+      if (verification?.status === "passed" && this.verifiedInterventionMatches(run, verification)) {
+        changedFiles = {
+          backend: verification.files.filter((file) => file.role === "backend").map((file) => file.path),
+          frontend: verification.files.filter((file) => file.role === "frontend").map((file) => file.path),
+        };
+      } else if (!readOnlyReview) {
         return { ok: false, statusCode: 409, message: "直接复审需要当前关口实际改动与通过的定向测试回执，请先提交替换和测试文件，或选择定向返修。" };
       }
-      changedFiles = {
-        backend: verification.files.filter((file) => file.role === "backend").map((file) => file.path),
-        frontend: verification.files.filter((file) => file.role === "frontend").map((file) => file.path),
-      };
     }
 
     let normalizedSwitchModel: WorkflowModelCandidate | undefined;
@@ -3279,6 +3524,10 @@ export class WorkflowRunner {
       choice: input.choice,
       decidedBy: input.decidedBy,
       ...(reason ? { reason } : {}),
+      ...(bot && (directedRepair || input.choice === "fix-all" || input.choice === "re-review") ? {
+        baselineBlockingCount: blockingFindings(run.reviews.at(-1)?.findings)
+          .filter((finding) => finding.category !== "environment_blocker").length,
+      } : {}),
       ...(hostVerificationRepair ? { hostVerificationRepair } : {}),
       ...(normalizedSwitchModel ? { switchModel: normalizedSwitchModel } : {}),
       ...(gate.authority ? { authority: gate.authority.authority } : {}),
@@ -3299,20 +3548,28 @@ export class WorkflowRunner {
         choice: input.choice, decidedBy: input.decidedBy, resolvedAt: decision.decidedAt,
         reason, diagnosis: reason, changedFiles, escalatedToHuman: input.choice === "escalate" || gate.humanOnly,
       });
-      if (input.choice === "escalate") {
-        const escalated: WorkflowGateState = {
-          ...gate, gateId: `${gate.gateId}-human`, humanOnly: true, openedAt: decision.decidedAt,
-          authority: gate.authority && {
-            ...gate.authority, authority: "human", mustEscalateToHuman: true, allowedBotChoices: [],
-            recommendedAction: "human-review", recommendedReason: reason,
-          },
-        };
-        this.reopenInterventionForHuman(run, gate, escalated, reason);
-        this.emit({ type: "workflow_gate_resolved", revision: this.globalRevision,
-          runId: run.runId, projectRoomId: run.projectRoomId, gateId: gate.gateId, decision });
-        return { ok: true, statusCode: 200, message: "已提交根因报告并转给主人处理。", run: structuredClone(run) };
-      }
-      delete run.pausedRepair;
+      if (input.choice !== "escalate") delete run.pausedRepair;
+    }
+    if (input.choice === "escalate") {
+      const detail = reason || "项目 Bot 主动请求主人处理。";
+      const escalated: WorkflowGateState = {
+        ...gate, gateId: `${gate.gateId}-human`, humanOnly: true, openedAt: decision.decidedAt,
+        reason: detail, rootCauseReport: run.rootCauseReport = this.interventionReport(run, detail),
+        allowedChoices: gate.allowedChoices.filter((choice) => choice !== "escalate"),
+        authority: gate.authority && {
+          ...gate.authority, authority: "human", mustEscalateToHuman: true, allowedBotChoices: [],
+          escalationReasons: ["bot_requested_escalation"],
+          recommendedAction: "human-review", recommendedReason: detail,
+        },
+      };
+      if (interventionGate) this.reopenInterventionForHuman(run, gate, escalated, detail);
+      else this.openGate(run, escalated);
+      this.emit({ type: "workflow_gate_resolved", revision: this.globalRevision,
+        runId: run.runId, projectRoomId: run.projectRoomId, gateId: gate.gateId, decision });
+      return { ok: true, statusCode: 200, message: "已提交根因报告并转给主人处理。", run: structuredClone(run) };
+    }
+    if (bot && input.choice === "summarize") {
+      run.finalReview.botSignoff = { decidedAt: decision.decidedAt, round: gate.round, gateId: gate.gateId, summary: reason };
     }
     run.activeGate = null;
 
@@ -3362,7 +3619,7 @@ export class WorkflowRunner {
           input.choice === "instruct-contract")
       ) {
         run.extraBotAutoRepairsUsed = (run.extraBotAutoRepairsUsed || 0) + 1;
-      } else if (input.choice === "re-review") {
+      } else if (hostGate && input.choice === "re-review") {
         run.operationalCounters.botAutoHostReReviewsUsed = (run.operationalCounters.botAutoHostReReviewsUsed ?? 0) + 1;
       } else if (gate.gateKind === "handoff" && input.choice === "retry") {
         run.operationalCounters.botAutoHandoffRetriesUsed += 1;
@@ -3549,10 +3806,16 @@ export class WorkflowRunner {
       if (this.stoppingRuns.has(runId) || this.runs.get(runId)?.status !== "paused") {
         return { ok: false, statusCode: 409, message: "等待受管任务期间工作流状态已变更。" };
       }
-      const exhausted = (run.operationalCounters?.botInterventionsUsed ?? 0) >=
-        (run.options.maxBotInterventions ?? DEFAULT_MAX_BOT_INTERVENTIONS);
-      this.openBotIntervention(run, exhausted ? ["manual_pause", "quota_exhausted"] : ["manual_pause"],
-        quiet ? reason : `${reason}。仍有受管任务未安全退出。`, !quiet || exhausted || run.options.gateMode === "human");
+      const humanOnly = !quiet || run.options.gateMode === "human";
+      const fingerprint = humanOnly ? undefined : await this.captureWorkspaceFingerprint(run);
+      if (this.stoppingRuns.has(runId) || this.runs.get(runId)?.status !== "paused") {
+        return { ok: false, statusCode: 409, message: "采集工作区指纹期间工作流状态已变更。" };
+      }
+      const detail = !quiet ? `${reason}。仍有受管任务未安全退出，工作区写入状态未核实。`
+        : !humanOnly && !this.hasCurrentReviewOf(run, fingerprint)
+          ? `${reason}。当前工作区缺少匹配的独立审阅，收口前须完成审阅。` : reason;
+      this.openBotIntervention(run, ["manual_pause"],
+        detail, humanOnly, undefined, undefined, fingerprint);
       return { ok: true, statusCode: 200, message: "已进入项目 Bot 诊断干预关口。", run: structuredClone(run) };
     } finally {
       this.interventionPauses.delete(runId);
@@ -4006,11 +4269,11 @@ export class WorkflowRunner {
         botAutoHandoffRetriesUsed: counters.botAutoHandoffRetriesUsed,
         maxBotAutoHandoffRetries: normalizeQuotaCount(
           run.options.maxBotAutoHandoffRetries,
-          DEFAULT_MAX_BOT_AUTO_HANDOFF_RETRIES,
+          run.options.gateMode === "human" ? 2 : DEFAULT_MAX_BOT_AUTO_HANDOFF_RETRIES,
         ),
       });
       allowedChoices = ["retry", "stop"];
-      recommendedChoice = authority.mustEscalateToHuman ? "stop" : "retry";
+      recommendedChoice = authority.recommendedAction === "retry" ? "retry" : "stop";
     } else if (input.gateKind === "longtask-limit") {
       authority = evaluateLongTaskLimitAuthority({
         gateMode: run.options.gateMode,
@@ -4019,11 +4282,11 @@ export class WorkflowRunner {
         botAutoLongTaskContinuesUsed: counters.botAutoLongTaskContinuesUsed,
         maxBotAutoLongTaskContinues: normalizeQuotaCount(
           run.options.maxBotAutoLongTaskContinues,
-          DEFAULT_MAX_BOT_AUTO_LONG_TASK_CONTINUES,
+          run.options.gateMode === "human" ? 2 : DEFAULT_MAX_BOT_AUTO_LONG_TASK_CONTINUES,
         ),
       });
       allowedChoices = ["continue", "stop"];
-      recommendedChoice = authority.mustEscalateToHuman ? "stop" : "continue";
+      recommendedChoice = !authority.mustEscalateToHuman && authority.recommendedAction === "continue" ? "continue" : "stop";
     } else if (input.gateKind === "switch") {
       authority = evaluateSwitchGateAuthority(run.options.gateMode);
       allowedChoices = ["retry", "stop"];
@@ -4118,6 +4381,7 @@ export class WorkflowRunner {
         return { ok: false, statusCode: 400, message: "追加返修必须在 instruction 中写明修改要求。" };
       }
       run.status = "running";
+      delete run.finalReview.botSignoff;
       run.currentRound += 1;
       this.persistRun(run);
       const owners: Array<"contract" | "backend" | "frontend"> = [];

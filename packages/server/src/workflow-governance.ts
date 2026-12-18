@@ -20,9 +20,9 @@ import type {
 } from "@chat-sop/sop-kernel";
 
 export const DEFAULT_MAX_BOT_AUTO_GATE_ROUNDS = 3;
-export const DEFAULT_MAX_BOT_AUTO_HOST_RE_REVIEWS = 3;
-export const DEFAULT_MAX_BOT_AUTO_HANDOFF_RETRIES = 2;
-export const DEFAULT_MAX_BOT_AUTO_LONG_TASK_CONTINUES = 2;
+export const DEFAULT_MAX_BOT_AUTO_HOST_RE_REVIEWS = 5;
+export const DEFAULT_MAX_BOT_AUTO_HANDOFF_RETRIES = 5;
+export const DEFAULT_MAX_BOT_AUTO_LONG_TASK_CONTINUES = 5;
 
 const OWNER_ZH: Record<string, string> = {
   frontend: "前端",
@@ -391,8 +391,10 @@ export function analyzeRoundEvolution(
 }
 
 export const BOT_INTERVENTION_CHOICES: WorkflowGateChoice[] = [
-  "instruct-backend", "instruct-frontend", "instruct-contract", "fix-all", "re-review", "escalate", "stop",
+  "instruct-backend", "instruct-frontend", "instruct-contract", "fix-all", "re-review", "summarize", "escalate", "stop",
 ];
+
+export const BOT_CLOSE_CHOICES: WorkflowGateChoice[] = ["summarize", "stop", "escalate"];
 
 export function persistentCoreBlockers(reviews: readonly WorkflowReviewRecord[]) {
   const counts = new Map<string, { owner: WorkflowReviewFinding["owner"]; location: string; consecutiveRounds: number }>();
@@ -474,17 +476,20 @@ export function evaluateReviewGateAuthority(input: {
   if (!input.needsFix) {
     return bot(
       "summarize",
-      ["summarize", "fix-all", "instruct-frontend", "instruct-backend", "instruct-contract", "stop"],
+      [...BOT_INTERVENTION_CHOICES],
       "没有必须修的阻断问题，可直接收口进入最终总结并停在提交前等主人总审。",
     );
   }
   if (input.evolution.allCurrentBlockersAreNitpick) {
     return bot(
       "summarize",
-      ["summarize", "stop"],
+      [...BOT_CLOSE_CHOICES],
       "核心流程和主要验收已通，剩余均为边角挑刺，建议直接收口并将边角项记作备注，不再空转返修。",
     );
   }
+  const hasRegression = input.evolution.consecutiveRegressionRounds >= 2 ||
+    input.evolution.newlyIntroducedBreakdown.realRegressionCount > 0;
+  const repairChoices = BOT_INTERVENTION_CHOICES.filter((choice) => !hasRegression || choice !== "fix-all");
   if (input.maxBotInterventions !== undefined) {
     const used = input.botInterventionsUsed ?? 0;
     const max = input.maxBotInterventions;
@@ -492,9 +497,7 @@ export function evaluateReviewGateAuthority(input: {
       input.autoRoundsUsed ?? 0, input.botInterventionAfterRound ?? 2);
     if (triggers.length || (used > 0 && used >= max)) {
       return {
-        ...(used >= max
-          ? human(["quota_exhausted"], "项目 Bot 干预额度已用尽，仍有核心阻断。")
-          : bot("diagnose", [...BOT_INTERVENTION_CHOICES], "核心阻断持续存在，需要项目 Bot 诊断并定向纠偏。")),
+        ...bot("diagnose", repairChoices, "核心阻断持续存在，需要项目 Bot 诊断并定向纠偏。"),
         gateKind: "bot_intervention",
         botInterventionsUsed: used,
         maxBotInterventions: max,
@@ -502,32 +505,17 @@ export function evaluateReviewGateAuthority(input: {
       };
     }
   }
-  if (input.evolution.consecutiveRegressionRounds >= 2) {
-    return human(
-      ["consecutive_regressions"],
-      "连续两轮返修都引入了新的回归，需要主人拍板收窄范围、回退还是停止。",
-    );
-  }
-  if (remaining <= 0) {
-    return human(
-      [
-        "bot_auto_limit_exhausted",
-        ...(input.evolution.stagnantRounds >= 2 ? ["stagnant_core_blockers"] : []),
-      ],
-      "项目 bot 的自主续修额度已用完，是否继续修必须由主人决定。",
-    );
-  }
-  if (input.evolution.newlyIntroducedBreakdown.realRegressionCount > 0) {
+  if (hasRegression) {
     return bot(
       "instruct-narrow",
-      ["instruct-backend", "instruct-frontend", "instruct-contract", "summarize", "stop"],
+      repairChoices,
       "本轮返修引入了新回归，禁止整体盲目重修，请定向下发收窄指示让对应端回退过度改动、只修核心问题。",
     );
   }
   return bot(
     "fix-all",
-    ["fix-all", "instruct-backend", "instruct-frontend", "instruct-contract", "summarize", "stop"],
-    "核心问题仍在收敛中且自主额度有余，项目 bot 可继续安排一轮返修。",
+    repairChoices,
+    "核心问题仍在收敛，项目 Bot 可继续安排一轮返修。",
   );
 }
 
@@ -539,7 +527,7 @@ export function evaluateHostVerificationGateAuthority(input: {
   const remaining = Math.max(0, input.maxBotAutoHostReReviews - input.botAutoHostReReviewsUsed);
   const escalationReasons = [
     ...(input.gateMode === "human" ? ["explicit_human_gate_mode"] : []),
-    ...(remaining === 0 ? ["bot_auto_host_re_review_limit_exhausted"] : []),
+    ...(input.gateMode === "human" && remaining === 0 ? ["bot_auto_host_re_review_limit_exhausted"] : []),
   ];
   const humanOnly = escalationReasons.length > 0;
   return {
@@ -548,11 +536,12 @@ export function evaluateHostVerificationGateAuthority(input: {
     authority: humanOnly ? "human" : "project-bot",
     mustEscalateToHuman: humanOnly,
     escalationReasons,
-    allowedBotChoices: humanOnly ? [] : ["re-review"],
-    recommendedAction: "re-review",
+    allowedBotChoices: humanOnly ? [] : remaining === 0 ? [...BOT_CLOSE_CHOICES] : ["re-review", "stop", "escalate"],
+    recommendedAction: !humanOnly && remaining === 0 ? "force-close-review" : "re-review",
     recommendedReason: humanOnly
       ? "由主人提供宿主机验证回执后直接复审。"
-      : "项目 bot 补齐宿主机验证回执后可直接发起只读复审。",
+      : remaining === 0 ? "已达宿主复审软上限，请说明验证局限后总结、停止或主动升级。"
+        : "项目 Bot 补齐宿主机验证回执后可直接发起只读复审。",
   };
 }
 
@@ -583,9 +572,9 @@ export function evaluateHandoffGateAuthority(input: {
     !reasons.includes("workspace_unverified") &&
     !isPureTermination
   ) {
-    reasons.push("handoff_not_pure_termination");
+    reasons.push(input.gateMode === "human" ? "handoff_not_pure_termination" : "workspace_unverified");
   }
-  if (remaining <= 0) reasons.push("bot_auto_handoff_limit_exhausted");
+  if (input.gateMode === "human" && remaining <= 0) reasons.push("bot_auto_handoff_limit_exhausted");
   if (reasons.length > 0) {
     return {
       ...base,
@@ -604,9 +593,10 @@ export function evaluateHandoffGateAuthority(input: {
     authority: "project-bot",
     mustEscalateToHuman: false,
     escalationReasons: [],
-    allowedBotChoices: ["retry"],
-    recommendedAction: "retry",
-    recommendedReason: "工作区无冲突，仅等待原对话自然收尾；项目 bot 核实空闲后可提交 retry 放行。",
+    allowedBotChoices: remaining === 0 ? ["stop", "escalate"] : ["retry", "stop", "escalate"],
+    recommendedAction: remaining === 0 ? "stop" : "retry",
+    recommendedReason: remaining === 0 ? "已达交接重试软上限，请停止或主动升级。"
+      : "工作区无冲突，仅等待原对话自然收尾。核实空闲后可重试。",
   };
 }
 
@@ -631,8 +621,8 @@ export function evaluateLongTaskLimitAuthority(input: {
   if (input.gateMode === "human") reasons.push("explicit_human_gate_mode");
   if (input.registrationError) reasons.push("longtask_invalid_handoff");
   else if (!input.healthy) reasons.push("longtask_unhealthy");
-  if (remaining <= 0) reasons.push("bot_auto_longtask_continue_limit_exhausted");
-  if (reasons.length > 0) {
+  if (input.gateMode === "human" && remaining <= 0) reasons.push("bot_auto_longtask_continue_limit_exhausted");
+  if (input.gateMode === "human") {
     return {
       ...base,
       authority: "human",
@@ -648,9 +638,11 @@ export function evaluateLongTaskLimitAuthority(input: {
     authority: "project-bot",
     mustEscalateToHuman: false,
     escalationReasons: [],
-    allowedBotChoices: ["continue"],
-    recommendedAction: "continue",
-    recommendedReason: "原长任务仍在正常运行且未报错，项目 bot 可在自主续等额度内选择 continue 继续等待。",
+    allowedBotChoices: input.healthy && !input.registrationError ? ["continue", "stop", "escalate"] : ["stop", "escalate"],
+    recommendedAction: input.healthy && !input.registrationError ? "continue" : "stop",
+    recommendedReason: input.healthy && !input.registrationError
+      ? "长任务正常运行，项目 Bot 可继续等待、停止或主动升级。"
+      : "长任务状态不健康或登记无效，请停止或主动升级。",
   };
 }
 
@@ -687,9 +679,8 @@ export function evaluateLongTaskInputAuthority(
 }
 
 /**
- * Checks whether a project-bot answer violates gate authority or allowedBotChoices.
- * When violated, records the rejection and reopens the gate as `<baseGateId>-human-<k>`
- * locked strictly to human-only authority.
+ * Records a hard boundary rejection or a denied controlled edit. Routine
+ * Bot action validation and fuse correction stay on the original gate.
  */
 export function checkAndReopenOnBotOverreach(
   gate: WorkflowGateState,
@@ -707,7 +698,7 @@ export function checkAndReopenOnBotOverreach(
     Boolean(auth?.mustEscalateToHuman) ||
     (auth ? auth.authority === "human" : false);
   const disallowedChoice =
-    Boolean(auth && auth.allowedBotChoices.length > 0 && !auth.allowedBotChoices.includes(choice));
+    Boolean(auth && !auth.allowedBotChoices.includes(choice));
 
   if (!disallowedByAuthority && !disallowedChoice) {
     return { rejected: false, causes: [] };
@@ -786,7 +777,9 @@ export function renderEvolutionSummary(
       : "- 本轮未引入新的阻断问题",
     `- 演化趋势：${TREND_TEXT_ZH[evolution.trend] || evolution.trend}（连续回归 ${evolution.consecutiveRegressionRounds} 轮，停滞 ${evolution.stagnantRounds} 轮）`,
   ];
-  if (authority && typeof authority.botAutoGateRoundsUsed === "number") {
+  if (authority?.gateMode === "bot-auto" && typeof authority.botAutoGateRoundsUsed === "number") {
+    lines.push(`- 项目 Bot 已自主安排续修 ${authority.botAutoGateRoundsUsed} 次。`);
+  } else if (authority && typeof authority.botAutoGateRoundsUsed === "number") {
     lines.push(
       `- 自主续修额度：已用 ${authority.botAutoGateRoundsUsed}/${authority.maxBotAutoGateRounds ?? DEFAULT_MAX_BOT_AUTO_GATE_ROUNDS} 次，剩余 ${authority.botAutoGateRoundsRemaining ?? 0} 次；裁决归属：${authority.mustEscalateToHuman ? "须主人拍板" : "项目 bot 可自主作答"}`,
     );

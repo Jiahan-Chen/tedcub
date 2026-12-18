@@ -7,10 +7,10 @@ import test, { type TestContext } from "node:test";
 import { setImmediate, setTimeout } from "node:timers/promises";
 import { promisify } from "node:util";
 import { ChatSopEngine, executeWorkflowTool } from "@chat-sop/harness-pi";
-import { SopKernel, type WorkflowGateState, type WorkflowReviewFinding } from "@chat-sop/sop-kernel";
+import { SopKernel, type WorkflowGateState, type WorkflowReviewFinding, type WorkflowRunState } from "@chat-sop/sop-kernel";
 import { materializeContractSnapshot, mirrorCleanSharedContracts, workflowContractOptions } from "./workflow-contract.js";
 import { analyzeRoundEvolution, evaluateReviewGateAuthority } from "./workflow-governance.js";
-import { WorkflowGateWakeQueue, type PendingGateWake } from "./workflow-gate-wake.js";
+import { deliverGateDecision, WorkflowGateWakeQueue, type PendingGateWake } from "./workflow-gate-wake.js";
 import { interventionTestFiles, runInterventionTests } from "./workflow-intervention-edits.js";
 import { WorkflowRunner, type WorkflowRunnerDeps } from "./workflow-runner.js";
 import { WorkflowRunStore } from "./workflow-store.js";
@@ -192,7 +192,7 @@ test("all four sentinel triggers choose intervention independently and retain hu
   assert.notEqual(evaluateReviewGateAuthority({ ...common, autoRoundsUsed: 1 }).gateKind, "bot_intervention");
   const exhausted = evaluateReviewGateAuthority({ ...common, hasPersistentBlocker: true, botInterventionsUsed: 3 });
   assert.equal(exhausted.gateKind, "bot_intervention");
-  assert.equal(exhausted.mustEscalateToHuman, true);
+  assert.equal(exhausted.mustEscalateToHuman, false);
 });
 
 test("an unchanged route registration still hands off edited request and response fields", async (t) => {
@@ -306,7 +306,7 @@ test("contract revision and backend completion survive a restart during serial h
   assert.equal(final?.contractMirrors?.length, 1);
 });
 
-test("quiet intervention inspects without writes, re-reviews direct edits and fuses after three decisions", async (t) => {
+test("quiet intervention preserves direct-edit verification and fuses on stagnant reviews", async (t) => {
   const prompts: string[] = [];
   let devs = 0;
   const { runner, mother, source, wakes, notices, start, deps } = await fixture(t, async (req) => {
@@ -317,7 +317,7 @@ test("quiet intervention inspects without writes, re-reviews direct edits and fu
     if (req.stage === "backend") devs++;
     return done;
   });
-  const initial = await start({ skipFrontend: true, maxRounds: 4, botInterventionAfterRound: 50 });
+  const initial = await start({ skipFrontend: true, maxRounds: 4, botInterventionAfterRound: 50, maxConsecutiveStagnantBotInterventions: 3 });
   let state = (await runner.waitForSettled(initial.runId, 8000))!;
   let gate = state.activeGate!;
   assert.equal(gate.gateKind, "bot_intervention");
@@ -355,6 +355,11 @@ test("quiet intervention inspects without writes, re-reviews direct edits and fu
     assert.equal(prepared.statusCode, 202, prepared.message);
     assert.equal(prepared.run?.status, "waiting_gate");
     assert.equal(prepared.run?.operationalCounters?.botInterventionsUsed, attempt - 1);
+    if (attempt === 1) {
+      const premature = await runner.answerGate({ ...decision, choice: "summarize" });
+      assert.equal(premature.statusCode, 409);
+      assert.match(premature.message, /re-review/);
+    }
     const accepted = attempt === 1
       ? await executeWorkflowTool(deps.kernel, mother.id, { action: "answer_gate", ...decision, decidedBy: "human" }, runner.createToolHost())
       : await runner.answerGate(decision);
@@ -365,17 +370,17 @@ test("quiet intervention inspects without writes, re-reviews direct edits and fu
     assert.ok(prompts.at(-1)?.includes(reason));
     assert.match(prompts.at(-1)!, /index\.ts/);
     assert.equal(state.operationalCounters?.botInterventionsUsed, attempt);
-    assert.equal(gate.humanOnly, attempt === 3);
+    assert.equal(gate.humanOnly, false);
+    assert.equal(state.operationalCounters?.consecutiveStagnantBotInterventions, attempt);
     assert.equal(devs, 2);
   }
-  assert.ok(gate.interventionTriggers?.includes("quota_exhausted"));
-  assert.match(gate.rootCauseReport!, /Root-cause evidence attempt 3/);
-  assert.equal(notices.length, 1);
-  assert.equal(wakes.length, 3);
+  assert.equal(gate.authority?.convergenceFuseReason, "max_consecutive_stagnant_bot_interventions");
+  assert.equal(notices.length, 0);
+  assert.equal(wakes.length, 4);
   assert.equal(fs.readFileSync(path.join(source, "index.ts"), "utf8"), "const version = 1;\n");
   assert.match(fs.readFileSync(path.join(treePath, "index.ts"), "utf8"), /version = 4/);
   assert.equal((await runner.answerGate({ runId: initial.runId, gateId: gate.gateId,
-    choice: "re-review", decidedBy: "project-bot", reason: "fourth" })).statusCode, 403);
+    choice: "re-review", decidedBy: "project-bot", reason: "fourth" })).statusCode, 409);
 });
 
 test("the second automatic repair triggers quiet diagnosis, then successful review reaches final review", async (t) => {
@@ -400,7 +405,7 @@ test("the second automatic repair triggers quiet diagnosis, then successful revi
   assert.deepEqual(wakes.map(({ quiet }) => quiet), [true, true]);
   assert.equal(notices.length, 0);
   assert.equal((await runner.answerGate({ runId: initial.runId, gateId: pass.activeGate!.gateId,
-    choice: "summarize", decidedBy: "project-bot" })).ok, true);
+    choice: "summarize", decidedBy: "project-bot", reason: "Independent review confirmed all core blockers are resolved." })).ok, true);
   const final = await runner.waitForSettled(initial.runId, 8000);
   assert.equal(final?.status, "awaiting_final_review");
   assert.match(final?.rootCauseReport ?? "", /contract version mismatch/);
@@ -426,7 +431,7 @@ test("a failed backend repair prevents the serial frontend repair and handoff ar
   assert.deepEqual((await runner.inspectRun(initial.runId, mother.id)).data?.backendSnapshotPaths, []);
 });
 
-for (const choice of ["escalate", "summarize", "stop", "unsafe_edit"] as const) {
+for (const choice of ["escalate", "summarize", "re-review", "stop", "unsafe_edit"] as const) {
   test(`manual intervention waits for the previous writer and handles ${choice}`, async (t) => {
     const entered = barrier();
     const canceled = barrier();
@@ -454,6 +459,11 @@ for (const choice of ["escalate", "summarize", "stop", "unsafe_edit"] as const) 
     const paused = await pending;
     const gate = paused.run!.activeGate!;
     assert.deepEqual(gate.interventionTriggers, ["manual_pause"]);
+    if (choice === "summarize" || choice === "re-review") {
+      assert.ok(gate.openedWorkspaceFingerprint);
+      assert.equal(gate.authority?.allowedBotChoices.includes("summarize"), false);
+      assert.ok(gate.authority?.allowedBotChoices.includes("re-review"));
+    }
     assert.equal((await runner.resumeRun(initial.runId)).statusCode, 409);
     assert.equal(notices.length, 0);
     const result = await runner.answerGate({ runId: initial.runId, gateId: gate.gateId,
@@ -462,17 +472,26 @@ for (const choice of ["escalate", "summarize", "stop", "unsafe_edit"] as const) 
         interventionEdits: [{ role: "backend", file: "../index.ts", before: "version = 1", after: "version = 2" }],
       } : {}) });
     const state = runner.getRun(initial.runId)!;
-    assert.equal(state.operationalCounters?.botInterventionsUsed, 0);
+    assert.equal(state.operationalCounters?.botInterventionsUsed, choice === "re-review" ? 1 : 0);
     if (choice === "stop") {
       assert.equal(result.ok, true);
       assert.equal(state.status, "stopped");
+    } else if (choice === "summarize") {
+      assert.equal(result.statusCode, 409);
+      assert.equal(state.activeGate?.humanOnly, false);
+      assert.equal(state.activeGate?.gateId, gate.gateId);
+    } else if (choice === "re-review") {
+      assert.equal(result.statusCode, 200, result.message);
+      const reviewed = await runner.waitForSettled(initial.runId, 8000);
+      assert.equal(reviewed?.reviews.at(-1)?.round, 1);
+      assert.match(reviewPrompt, /独立代码审阅.*只读/);
     } else {
       assert.equal(result.statusCode, choice === "escalate" ? 200 : 403);
       assert.equal(state.activeGate?.humanOnly, true);
       assert.ok(state.activeGate?.rootCauseReport);
       assert.equal((await runner.answerGate({ runId: initial.runId, gateId: gate.gateId,
         choice: "stop", decidedBy: "human" })).statusCode, 409);
-      if (choice === "summarize" || choice === "unsafe_edit") {
+      if (choice === "unsafe_edit") {
         const human = state.activeGate!;
         assert.equal(human.rejectedBotAnswers?.[0]?.wait, gate.gateId);
         assert.equal(state.botInterventions?.[0]?.choice, undefined);
@@ -492,6 +511,87 @@ for (const choice of ["escalate", "summarize", "stop", "unsafe_edit"] as const) 
     }
   });
 }
+
+for (const edit of ["none", "after-pause", "before-pause"] as const) {
+  test(`manual pause with a current review checks the reviewed worktree (${edit})`, async (t) => {
+    const { runner, start } = await fixture(t, async ({ stage }) => stage === "review" ? review([]) : done);
+    const pauseRequested = barrier();
+    let pause: ReturnType<WorkflowRunner["pauseForIntervention"]> | undefined;
+    const unsubscribe = runner.subscribe(({ event }) => {
+      if (event.type !== "workflow_review_recorded" || event.review.round !== 0) return;
+      if (edit === "before-pause") {
+        const tree = runner.getRun(event.runId)!.worktrees.backend!.path;
+        fs.appendFileSync(path.join(tree, "index.ts"), "// after independent review\n");
+      }
+      pause = runner.pauseForIntervention(event.runId, "Review evidence is ready for diagnosis");
+      pauseRequested.resolve();
+    });
+    t.after(unsubscribe);
+    const { runId } = await start({ skipFrontend: true });
+    await pauseRequested.promise;
+    const result = (await pause)!;
+    assert.equal(result.statusCode, 200);
+    const gate = result.run?.activeGate;
+    assert.ok(gate?.openedWorkspaceFingerprint);
+    assert.equal(gate.authority?.allowedBotChoices.includes("summarize"), edit !== "before-pause");
+    if (edit === "after-pause") {
+      fs.appendFileSync(path.join(result.run!.worktrees.backend!.path, "index.ts"), "// after pause\n");
+    }
+    const input = { runId, gateId: gate.gateId, decidedBy: "project-bot" as const,
+      reason: "Independent review and completed checks support final review." };
+    const summarize = await runner.answerGate({ ...input, choice: "summarize" });
+    if (edit === "none") {
+      assert.equal(summarize.statusCode, 200, summarize.message);
+      const final = await runner.waitForSettled(runId, 8000);
+      assert.equal(final?.status, "awaiting_final_review");
+      assert.equal(final.finalReview.botSignoff?.summary, input.reason);
+      return;
+    }
+    assert.equal(summarize.statusCode, 409);
+    assert.match(summarize.message, /re-review/);
+    assert.equal(runner.getRun(runId)?.finalReview.botSignoff, undefined);
+    const rereview = await runner.answerGate({ ...input, choice: "re-review" });
+    assert.equal(rereview.statusCode, 200, rereview.message);
+    const reviewed = await runner.waitForSettled(runId, 8000);
+    assert.equal(reviewed?.reviews.at(-1)?.round, 1);
+  });
+}
+
+test("manual pause cannot reopen a gate after a concurrent stop during fingerprint capture", async (t) => {
+  const writer = barrier();
+  const writerRelease = barrier();
+  const entered = barrier();
+  const release = barrier();
+  const { runner, start, wakes } = await fixture(t, async ({ stage }) => {
+    if (stage === "backend") {
+      writer.resolve();
+      await writerRelease.promise;
+    }
+    return done;
+  });
+  const { runId } = await start({ skipFrontend: true });
+  await writer.promise;
+  const capture = runner as unknown as { captureWorkspaceFingerprint: (run: WorkflowRunState) => Promise<string | undefined> };
+  const original = capture.captureWorkspaceFingerprint.bind(runner);
+  t.mock.method(capture, "captureWorkspaceFingerprint", async (run: WorkflowRunState) => {
+    entered.resolve();
+    await release.promise;
+    return original(run);
+  });
+  const pending = runner.pauseForIntervention(runId, "Wait for the worktree fingerprint");
+  writerRelease.resolve();
+  try {
+    assert.equal(await Promise.race([entered.promise.then(() => "capture"), pending.then(() => "finished")]), "capture");
+    assert.equal((await runner.stopRun(runId, "Owner stopped during capture")).statusCode, 200);
+  } finally {
+    release.resolve();
+  }
+  const outcome = await pending;
+  assert.equal(outcome?.statusCode, 409);
+  assert.equal(runner.getRun(runId)?.status, "stopped");
+  assert.equal(runner.getRun(runId)?.activeGate, null);
+  assert.equal(wakes.length, 0);
+});
 
 test("room wake waits for settlement, skips stale gates and deduplicates delivery", async () => {
   const busy = barrier();
@@ -556,7 +656,7 @@ for (const outcome of ["transient", "exhausted", "takeover"] as const) {
   });
 }
 
-test("exhausted silent diagnosis opens an audited human takeover and notifies once", async (t) => {
+test("exhausted silent diagnosis stops and preserves evidence without an artificial human gate", async (t) => {
   const { runner, start, notices } = await fixture(t, async ({ stage }) =>
     stage === "review" ? review([issue("backend")]) : done);
   const run = await start({ skipFrontend: true });
@@ -565,14 +665,16 @@ test("exhausted silent diagnosis opens an audited human takeover and notifies on
   assert.equal(gate.gateKind, "bot_intervention");
   assert.equal(gate.humanOnly, false);
   assert.equal(notices.length, 0);
-  runner.recordGateWakeFailure(run.runId, gate.gateId);
-  runner.recordGateWakeFailure(run.runId, gate.gateId);
-  const escalated = runner.getRun(run.runId)!;
-  assert.equal(escalated.activeGate?.humanOnly, true);
-  assert.equal(escalated.activeGate?.gateId, escalated.botInterventions?.at(-1)?.gateId);
-  assert.match(escalated.activeGate?.rootCauseReport ?? "", /重试耗尽/);
-  assert.equal(escalated.operationalCounters?.botInterventionsUsed, 0);
-  assert.equal(notices.length, 1);
+  await Promise.all([
+    runner.recordGateWakeFailure(run.runId, gate.gateId),
+    runner.recordGateWakeFailure(run.runId, gate.gateId),
+  ]);
+  const stopped = runner.getRun(run.runId)!;
+  assert.equal(stopped.status, "stopped");
+  assert.equal(stopped.activeGate, null);
+  assert.match(stopped.rootCauseReport ?? "", /重试耗尽/);
+  assert.equal(stopped.operationalCounters?.botInterventionsUsed, 0);
+  assert.equal(notices.length, 0);
 });
 
 test("isolated diagnosis does not try an alternate API or accept resolver fallback", async () => {
@@ -868,4 +970,379 @@ test("direct verification runs real Node tests in a read-only worktree when bubb
   });
   assert.equal(testsPassed, 1);
   assert.equal(fs.readFileSync(restricted, "utf8"), "synthetic fixture");
+});
+
+test("repair fuse stops automatic repair and audits two invalid Bot choices across restart", async (t) => {
+  let reviews = 0;
+  const { runner, start, deps, notices } = await fixture(t, async ({ stage }) =>
+    stage === "review" ? review([issue("backend", `backend/distinct-${++reviews}.ts:1`)]) : done);
+  const { runId } = await start({ skipFrontend: true, maxTotalRepairRounds: 1 });
+  const waiting = (await runner.waitForSettled(runId, 8000))!;
+  const gate = waiting.activeGate!;
+  assert.equal(waiting.currentRound, 1);
+  assert.equal(reviews, 2);
+  assert.equal(gate.humanOnly, false);
+  assert.equal(gate.authority?.convergenceFuseReason, "max_total_repair_rounds");
+  assert.deepEqual(gate.authority?.allowedBotChoices, ["summarize", "stop", "escalate"]);
+  const input = { runId, gateId: gate.gateId, choice: "fix-all" as const, decidedBy: "project-bot" as const };
+  const first = await runner.answerGate(input);
+  assert.equal(first.statusCode, 409);
+  assert.equal(first.run?.activeGate?.gateId, gate.gateId);
+  assert.equal(first.run?.activeGate?.authority?.fuseSoftRetries, 1);
+  const restarted = new WorkflowRunner(deps);
+  t.after(() => restarted.dispose());
+  const second = await restarted.answerGate(input);
+  assert.equal(second.statusCode, 200);
+  assert.equal(second.run?.status, "stopped");
+  assert.equal(second.run?.gateDecisions.at(-1)?.rejectedBotAnswers?.length, 2);
+  assert.match(second.run?.pauseReason ?? "", /防烧光保险丝兜底止损/);
+  assert.equal(notices.length, 0);
+  assert.match(second.run?.rootCauseReport ?? "", /多轮返修演化监测/);
+});
+
+test("Bot signoff requires twenty characters and unchanged reviewed worktrees", async (t) => {
+  const { runner, start, deps, mother } = await fixture(t, async ({ stage }) => stage === "review" ? review([]) : done);
+  const { runId } = await start();
+  const waiting = (await runner.waitForSettled(runId, 8000))!;
+  const input = { runId, gateId: waiting.activeGate!.gateId, choice: "summarize" as const,
+    decidedBy: "project-bot" as const, reason: "审".repeat(20) };
+  assert.equal((await runner.answerGate({ ...input, reason: "审".repeat(19) })).statusCode, 400);
+  const added = path.join(waiting.worktrees.frontend!.path, "new-file.ts");
+  fs.writeFileSync(added, "export {};\n");
+  const changed = await runner.answerGate(input);
+  assert.equal(changed.statusCode, 409);
+  assert.match(changed.message, /re-review/);
+  assert.equal(runner.getRun(runId)?.finalReview.botSignoff, undefined);
+  const rereview = await runner.answerGate({ ...input, choice: "re-review" });
+  assert.equal(rereview.statusCode, 200, rereview.message);
+  const reviewed = (await runner.waitForSettled(runId, 8000))!;
+  const approved = { ...input, gateId: reviewed.activeGate!.gateId };
+  const replies = await Promise.all([runner.answerGate(approved), runner.answerGate(approved)]);
+  assert.deepEqual(replies.map((reply) => reply.statusCode).sort(), [200, 409]);
+  const final = (await runner.waitForSettled(runId, 8000))!;
+  assert.equal(final.status, "awaiting_final_review");
+  assert.equal(final.finalReview.finalizedBy, null);
+  assert.equal(final.finalReview.botSignoff?.summary, input.reason);
+  assert.equal((await executeWorkflowTool(deps.kernel, mother.id,
+    { action: "finalize", runId }, runner.createToolHost())).ok, false);
+  assert.equal(runner.getRun(runId)?.status, "awaiting_final_review");
+  const restarted = new WorkflowRunner(deps);
+  t.after(() => restarted.dispose());
+  assert.deepEqual(restarted.getRun(runId)?.finalReview.botSignoff, final.finalReview.botSignoff);
+  const more = await restarted.finalizeRun({ runId, action: "request_changes", instruction: "Recheck edge cases." });
+  assert.equal(more.statusCode, 200);
+  assert.equal(more.run?.finalReview.botSignoff, undefined);
+  assert.equal(more.run?.gateDecisions.at(-1)?.reason, input.reason);
+  await restarted.waitForSettled(runId, 8000);
+});
+
+for (const kind of ["review", "host_verification", "bot_intervention", "fused review"] as const) {
+  for (const edit of ["unchanged", "before gate", "after gate"] as const) {
+    test(`${kind} signs off only if both worktrees still match the independent review (${edit})`, async (t) => {
+      const gateRound = kind === "bot_intervention" || kind === "fused review" ? 1 : 0;
+      let round = -1;
+      const { runner, start, deps } = await fixture(t, async ({ stage }) => {
+        if (stage !== "review") return done;
+        round++;
+        if (kind === "host_verification" && round === 0) {
+          return review([{ ...issue("backend"), category: "environment_blocker" }]);
+        }
+        return review(gateRound === 1 && round <= gateRound
+          ? [issue("backend", kind === "fused review" ? `backend/round-${round}.ts:1` : undefined)] : []);
+      });
+      const changeFrontend = (state: WorkflowRunState) =>
+        fs.appendFileSync(path.join(state.worktrees.frontend!.path, "index.ts"), "// changed after independent review\n");
+      const unsubscribe = runner.subscribe(({ event }) => {
+        if (edit === "before gate" && event.type === "workflow_review_recorded" && event.review.round === gateRound) {
+          changeFrontend(runner.getRun(event.runId)!);
+        }
+      });
+      t.after(unsubscribe);
+      const { runId } = await start({
+        botInterventionAfterRound: kind === "bot_intervention" ? 1 : 3,
+        ...(kind === "host_verification" ? { maxBotAutoHostReReviews: 0 } : {}),
+        maxTotalRepairRounds: kind === "fused review" ? 1 : 15,
+      });
+      const state = (await runner.waitForSettled(runId, 8000))!;
+      const gate = state.activeGate!;
+      assert.equal(gate.gateKind, kind === "fused review" ? "review" : kind);
+      assert.equal(gate.round, gateRound);
+      assert.equal(gate.authority?.convergenceFuseTriggered ?? false, kind === "fused review");
+      assert.ok(state.reviews.at(-1)?.workspaceFingerprint);
+      assert.ok(gate.openedWorkspaceFingerprint);
+      assert.equal(gate.openedWorkspaceFingerprint === state.reviews.at(-1)?.workspaceFingerprint, edit !== "before gate");
+      if (edit === "after gate") changeFrontend(state);
+      const input = { runId, gateId: gate.gateId, choice: "summarize" as const, decidedBy: "project-bot" as const,
+        reason: "The independent review and validation evidence support proceeding to final review." };
+      const summary = await runner.answerGate(input);
+      assert.equal(summary.statusCode, edit === "unchanged" ? 200 : 409, summary.message);
+      if (edit === "unchanged") {
+        const settled = (await runner.waitForSettled(runId, 8000))!;
+        assert.equal(settled.status, "awaiting_final_review");
+        assert.equal(settled.finalReview.botSignoff?.summary, input.reason);
+      } else if (kind === "fused review") {
+        assert.equal(runner.getRun(runId)?.finalReview.botSignoff, undefined);
+        assert.deepEqual(summary.run?.activeGate?.authority?.allowedBotChoices, ["stop", "escalate"]);
+        const restarted = new WorkflowRunner(deps);
+        t.after(() => restarted.dispose());
+        assert.deepEqual(restarted.getRun(runId)?.activeGate?.authority?.allowedBotChoices, ["stop", "escalate"]);
+        const stopped = await restarted.answerGate({ ...input, choice: "stop" });
+        assert.equal(stopped.run?.status, "stopped");
+      } else {
+        assert.equal(runner.getRun(runId)?.finalReview.botSignoff, undefined);
+        assert.match(summary.message, /re-review/);
+        const answer = await runner.answerGate({ ...input, choice: "re-review" });
+        assert.equal(answer.statusCode, 200, answer.message);
+        const checked = (await runner.waitForSettled(runId, 8000))!;
+        assert.equal(checked.reviews.at(-1)?.round, gateRound + 1);
+        const fingerprint = checked.reviews.at(-1)?.workspaceFingerprint;
+        assert.ok(fingerprint);
+        assert.equal(fingerprint === gate.openedWorkspaceFingerprint, edit === "before gate");
+      }
+    });
+  }
+}
+
+test("silent delivery corrects the same fuse gate once using the server's allowed choices", async () => {
+  const allowed = ["summarize", "stop", "escalate"];
+  let active = true;
+  const submissions: Array<string | undefined> = [];
+  await deliverGateDecision(async (correction) => {
+    submissions.push(correction);
+    if (!correction) return { ok: false, statusCode: 409, message: "防烧光保险丝已触发。" };
+    active = false;
+    return { ok: true, statusCode: 200, message: "已停止" };
+  }, () => active ? allowed : undefined, async () => assert.fail("Successful correction must not stop twice"));
+  assert.equal(submissions.length, 2);
+  assert.match(submissions[1]!, /summarize、stop、escalate/);
+});
+
+test("stagnation resets on progress and manual escalation remains human-only after the fuse", async (t) => {
+  const counts = [3, 3, 2, 2, 2];
+  const findings = ["backend/a.ts:1", "backend/b.ts:1", "backend/c.ts:1"].map((location) => issue("backend", location));
+  const { runner, start } = await fixture(t, async ({ stage }) =>
+    stage === "review" ? review(findings.slice(0, counts.shift())) : done);
+  const { runId } = await start({ skipFrontend: true, maxRounds: 0, maxBotInterventions: 0,
+    maxBotAutoGateRounds: 0, maxConsecutiveStagnantBotInterventions: 2 });
+  for (const expected of [0, 1, 0, 1]) {
+    const state = (await runner.waitForSettled(runId, 8000))!;
+    assert.equal(state.operationalCounters?.consecutiveStagnantBotInterventions, expected);
+    assert.equal(state.activeGate?.authority?.mustEscalateToHuman, false);
+    const next = await runner.answerGate({ runId, gateId: state.activeGate!.gateId,
+      choice: "instruct-backend", decidedBy: "project-bot", reason: "Narrow the repair to the failing request path." });
+    assert.equal(next.statusCode, 200, next.message);
+  }
+  const fused = (await runner.waitForSettled(runId, 8000))!;
+  assert.equal(fused.operationalCounters?.consecutiveStagnantBotInterventions, 2);
+  assert.equal(fused.activeGate?.authority?.convergenceFuseReason, "max_consecutive_stagnant_bot_interventions");
+  const handoff = await runner.answerGate({ runId, gateId: fused.activeGate!.gateId,
+    choice: "escalate", decidedBy: "project-bot", reason: "The project owner must decide the acceptance criteria." });
+  assert.equal(handoff.statusCode, 200);
+  assert.equal(handoff.run?.activeGate?.humanOnly, true);
+  assert.equal((await runner.answerGate({ runId, gateId: handoff.run!.activeGate!.gateId,
+    choice: "stop", decidedBy: "project-bot" })).statusCode, 403);
+});
+
+test("start thresholds reject explicit invalid values and expose defaults", async (t) => {
+  const { runner, start } = await fixture(t, async ({ stage }) => stage === "review" ? review([]) : done);
+  for (const [key, max] of [["maxTotalRepairRounds", 50], ["maxConsecutiveStagnantBotInterventions", 20]] as const) {
+    for (const invalid of ["2", null, 1.5, -1, 0, max + 1]) {
+      await assert.rejects(start({ [key]: invalid }), new RegExp(key));
+    }
+  }
+  const state = await start();
+  assert.equal(state.options.maxTotalRepairRounds, 15);
+  assert.equal(state.options.maxConsecutiveStagnantBotInterventions, 5);
+  assert.equal(state.options.maxBotAutoHostReReviews, 5);
+  assert.equal(state.options.maxBotAutoHandoffRetries, 5);
+  assert.equal(state.options.maxBotAutoLongTaskContinues, 5);
+  await runner.waitForSettled(state.runId, 8000);
+});
+
+for (const action of ["retry", "switch-model"] as const) {
+  for (const remaining of [2, 1, 0]) {
+    test(`review after ${action} settles Bot stagnation with ${remaining} blockers`, async (t) => {
+      let completedReviews = 0;
+      let exhaustReview = false;
+      const findings = [issue("backend", "backend/a.ts:1"), issue("backend", "backend/b.ts:1")];
+      const { runner, start } = await fixture(t, async ({ stage }) => {
+        if (stage !== "review") return done;
+        if (exhaustReview) return { ok: true, text: "You've hit your weekly limit" };
+        completedReviews += 1;
+        if (completedReviews === 1 && action === "switch-model") {
+          return review([issue("backend", "backend/c.ts:1"), issue("backend", "backend/d.ts:1")]);
+        }
+        return review(findings.slice(0, completedReviews < 3 ? 2 : remaining));
+      });
+      const { runId } = await start({ skipFrontend: true, maxRounds: 0, maxConsecutiveStagnantBotInterventions: 2 });
+      for (const expected of [0, 1]) {
+        const state = (await runner.waitForSettled(runId, 8000))!;
+        assert.equal(state.operationalCounters?.consecutiveStagnantBotInterventions, expected);
+        exhaustReview = expected === 1;
+        const answer = await runner.answerGate({ runId, gateId: state.activeGate!.gateId,
+          choice: action === "switch-model" ? "re-review" : "instruct-backend", decidedBy: "project-bot",
+          reason: "Check the still failing backend paths and collect evidence." });
+        assert.equal(answer.statusCode, 200, answer.message);
+      }
+      const exhausted = (await runner.waitForSettled(runId, 8000))!;
+      assert.equal(exhausted.activeGate?.gateKind, "switch");
+      assert.equal(exhausted.activeGate.humanOnly, true);
+      assert.equal(exhausted.currentRound, 2);
+      exhaustReview = false;
+      const resumed = await runner.answerGate({ runId, gateId: exhausted.activeGate.gateId,
+        choice: action, decidedBy: "human", switchModel: { mode: "openai-compatible", model: "replacement" } });
+      assert.equal(resumed.statusCode, 200, resumed.message);
+      const settled = (await runner.waitForSettled(runId, 8000))!;
+      assert.equal(settled.gateDecisions.at(-1)?.choice, action);
+      assert.equal(settled.reviews.at(-1)?.round, 2);
+      assert.equal(settled.reviews.at(-1)?.blockingCount, remaining);
+      assert.equal(settled.operationalCounters?.consecutiveStagnantBotInterventions, remaining === 2 ? 2 : 0);
+      assert.equal(settled.activeGate?.authority?.convergenceFuseReason,
+        remaining === 2 ? "max_consecutive_stagnant_bot_interventions" : undefined);
+      if (remaining === 2) assert.deepEqual(settled.activeGate?.authority?.allowedBotChoices, ["summarize", "stop", "escalate"]);
+    });
+  }
+}
+
+test("a legacy intervention with escalate activates the default fuse on restart", async (t) => {
+  const { runner, start, deps } = await fixture(t, async ({ stage }) =>
+    stage === "review" ? review([issue("backend")]) : done);
+  const { runId } = await start({ skipFrontend: true, botInterventionAfterRound: 1 });
+  const state = (await runner.waitForSettled(runId, 8000))!;
+  const gate = state.activeGate!;
+  assert.equal(gate.gateKind, "bot_intervention");
+  state.currentRound = gate.round = 15;
+  delete state.options.maxTotalRepairRounds;
+  delete state.options.maxConsecutiveStagnantBotInterventions;
+  delete state.operationalCounters?.consecutiveStagnantBotInterventions;
+  delete gate.openedWorkspaceFingerprint;
+  const legacyChoices = ["instruct-backend", "instruct-contract", "fix-all", "re-review", "escalate", "stop"] as const;
+  gate.allowedChoices = [...legacyChoices];
+  gate.authority!.allowedBotChoices = [...legacyChoices];
+  gate.recommendedChoice = "fix-all";
+  new WorkflowRunStore(deps.dataDir).saveRun(state);
+  const restarted = new WorkflowRunner(deps);
+  t.after(() => restarted.dispose());
+  const fix = { runId, gateId: gate.gateId, choice: "fix-all" as const, decidedBy: "project-bot" as const,
+    reason: "Attempt one more repair on the remaining blocker." };
+  const first = await restarted.answerGate(fix);
+  assert.equal(first.statusCode, 409);
+  assert.equal(first.run?.currentRound, 15);
+  assert.equal(first.run?.activeGate?.gateId, gate.gateId);
+  assert.equal(first.run?.activeGate?.openedWorkspaceFingerprint, undefined);
+  assert.equal(first.run?.activeGate?.authority?.fuseSoftRetries, 1);
+  assert.equal(first.run?.activeGate?.authority?.convergenceFuseReason, "max_total_repair_rounds");
+  const reloaded = new WorkflowRunner(deps);
+  t.after(() => reloaded.dispose());
+  const second = await reloaded.answerGate(fix);
+  assert.equal(second.statusCode, 200);
+  assert.equal(second.run?.status, "stopped");
+  assert.equal(second.run?.currentRound, 15);
+  assert.equal(second.run?.gateDecisions.at(-1)?.rejectedBotAnswers?.length, 2);
+});
+
+test("old quota-only gates recover to Bot authority without fabricating a fingerprint", async (t) => {
+  const { runner, start, deps } = await fixture(t, async ({ stage }) => stage === "review" ? review([]) : done);
+  const { runId } = await start({ skipFrontend: true });
+  const state = (await runner.waitForSettled(runId, 8000))!;
+  const oldGate = state.activeGate!;
+  delete state.options.maxTotalRepairRounds;
+  delete state.options.maxConsecutiveStagnantBotInterventions;
+  delete state.operationalCounters?.consecutiveStagnantBotInterventions;
+  delete oldGate.openedWorkspaceFingerprint;
+  oldGate.humanOnly = true;
+  Object.assign(oldGate.authority!, { authority: "human", mustEscalateToHuman: true,
+    escalationReasons: ["bot_auto_limit_exhausted"], allowedBotChoices: [] });
+  const store = new WorkflowRunStore(deps.dataDir);
+  store.saveRun(state);
+  const restarted = new WorkflowRunner(deps);
+  t.after(() => restarted.dispose());
+  const reopened = restarted.getRun(runId)!.activeGate!;
+  assert.equal(reopened.humanOnly, false);
+  assert.equal(reopened.openedWorkspaceFingerprint, undefined);
+  assert.equal((await restarted.answerGate({ runId, gateId: reopened.gateId, choice: "summarize",
+    decidedBy: "project-bot", reason: "Independent review and completed checks support final review." })).statusCode, 409);
+});
+
+for (const mode of ["quota-only", "cleanup failure", "failed cleanup with running writer",
+  "recorded running writer", "uncertain systemd dispatch"] as const) {
+  test(`legacy intervention restores Bot authority only for a confirmed quota-only lock (${mode})`, async (t) => {
+    const { runner, start, deps, wakes } = await fixture(t, async ({ stage }) =>
+      stage === "review" ? review([issue("backend")]) : done);
+    const { runId } = await start({ skipFrontend: true, botInterventionAfterRound: 1 });
+    const state = (await runner.waitForSettled(runId, 8000))!;
+    const gate = state.activeGate!;
+    assert.equal(gate.gateKind, "bot_intervention");
+    const quota = "项目 Bot 干预额度已用尽，仍有核心阻断。";
+    const unsafe = "仍有受管任务未安全退出，需主人处理后再继续。";
+    gate.humanOnly = true;
+    gate.reason = mode === "cleanup failure" || mode === "failed cleanup with running writer" ? unsafe : quota;
+    gate.allowedChoices = ["instruct-backend", "instruct-contract", "fix-all", "re-review", "stop"];
+    delete gate.openedWorkspaceFingerprint;
+    delete state.reviews.at(-1)!.workspaceFingerprint;
+    Object.assign(gate.authority!, { authority: "human", mustEscalateToHuman: true,
+      escalationReasons: ["quota_exhausted"], allowedBotChoices: [], recommendedReason: gate.reason });
+    if (mode !== "quota-only" && mode !== "cleanup failure") {
+      const cwd = state.worktrees.backend!.path;
+      state.longTasks = [{
+        taskId: "legacy-writer", runId, stage: "backend", command: "node writer.js", cwd,
+        launchMode: "systemd-user", logPath: path.join(cwd, "writer.log"), metaPath: path.join(cwd, "writer.json"),
+        status: mode === "uncertain systemd dispatch" ? "failed" : "running", ownedByRun: true, startedAt: gate.openedAt,
+        ...(mode === "uncertain systemd dispatch" ? { pendingUnitDescription: "unverified writer" } : {}),
+      }];
+    }
+    new WorkflowRunStore(deps.dataDir).saveRun(state);
+    wakes.length = 0;
+    const restarted = new WorkflowRunner(deps);
+    t.after(() => restarted.dispose());
+    restarted.recoverGateWakes();
+    await setImmediate();
+    const recovered = restarted.getRun(runId)!.activeGate!;
+    assert.equal(recovered.humanOnly, mode !== "quota-only");
+    assert.equal(wakes.length, mode === "quota-only" ? 1 : 0);
+    const answer = await restarted.answerGate({ runId, gateId: gate.gateId, choice: "stop", decidedBy: "project-bot" });
+    assert.equal(answer.statusCode, mode === "quota-only" ? 200 : 403);
+    assert.equal(restarted.getRun(runId)?.status, mode === "quota-only" ? "stopped" : "waiting_gate");
+  });
+}
+
+test("operational budgets retain Bot decisions while conflicts, switch, and business input stay human-only", async (t) => {
+  const { runner, start } = await fixture(t, async ({ stage }) => stage === "review" ? review([]) : done);
+  const { runId } = await start({ maxBotAutoHandoffRetries: 0, maxBotAutoLongTaskContinues: 0 });
+  await runner.waitForSettled(runId, 8000);
+  const open = (options: Omit<Parameters<WorkflowRunner["openOperationalGate"]>[0], "runId" | "reason" | "summary">) =>
+    runner.openOperationalGate({ runId, reason: "Operational handoff", summary: "Operational evidence", ...options }).gate!;
+  const handoff = open({ gateId: "handoff", gateKind: "handoff" });
+  assert.equal(handoff.humanOnly, false);
+  assert.deepEqual(handoff.authority?.allowedBotChoices, ["stop", "escalate"]);
+  const longtask = open({ gateId: "task", gateKind: "longtask-limit", healthy: true });
+  assert.equal(longtask.humanOnly, false);
+  assert.deepEqual(longtask.authority?.allowedBotChoices, ["continue", "stop", "escalate"]);
+  const humanGates: Array<Parameters<typeof open>[0]> = [
+    { gateId: "conflict", gateKind: "handoff", workspaceConflicts: ["backend"] },
+    { gateId: "switch", gateKind: "switch" },
+    { gateId: "input", gateKind: "longtask-input" },
+  ];
+  for (const gate of humanGates) {
+    const hard = open(gate);
+    assert.equal(hard.humanOnly, true);
+    assert.equal((await runner.answerGate({ runId, gateId: hard.gateId,
+      choice: "stop", decidedBy: "project-bot" })).statusCode, 403);
+  }
+});
+
+test("an unchanged intervention can summarize with unresolved findings recorded for final review", async (t) => {
+  const { runner, start } = await fixture(t, async ({ stage }) =>
+    stage === "review" ? review([issue("backend")]) : done);
+  const { runId } = await start({ skipFrontend: true, maxRounds: 3, botInterventionAfterRound: 1 });
+  const state = (await runner.waitForSettled(runId, 8000))!;
+  assert.equal(state.activeGate?.gateKind, "bot_intervention");
+  const reason = "The independent review recorded the remaining finding and its impact for the owner to assess.";
+  const result = await runner.answerGate({ runId, gateId: state.activeGate!.gateId, choice: "summarize",
+    decidedBy: "project-bot", reason });
+  assert.equal(result.statusCode, 200, result.message);
+  const final = (await runner.waitForSettled(runId, 8000))!;
+  assert.equal(final.status, "awaiting_final_review");
+  assert.equal(final.finalReview.botSignoff?.summary, reason);
+  assert.equal(final.finalReview.finalizedBy, null);
 });

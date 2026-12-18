@@ -308,7 +308,7 @@ test("environment service conflicts require disjoint explicit resources of the s
   assert.equal(matches("inference.service", "database.service", "core_blocker"), 1);
 });
 
-test("Phase 2.1: review gate authority machine-checks quota & escalations, and reopens on bot overreach", async () => {
+test("Phase 2.1: review gate authority permits directed repair after regression and exhausted quota", async () => {
   const dataDir = mkTempDir("tedcub-wf2-gov-data-");
   const repoDir = await initTempGitRepo();
   const worktreeBaseDir = mkTempDir("tedcub-wf2-gov-wt-");
@@ -353,9 +353,9 @@ test("Phase 2.1: review gate authority machine-checks quota & escalations, and r
       botAutoGateRoundsUsed: 2,
       maxBotAutoGateRounds: 2,
     });
-    assert.equal(authQuotaZero.mustEscalateToHuman, true);
-    assert.equal(authQuotaZero.authority, "human");
-    assert.ok(authQuotaZero.escalationReasons.includes("bot_auto_limit_exhausted"));
+    assert.equal(authQuotaZero.mustEscalateToHuman, false);
+    assert.equal(authQuotaZero.authority, "project-bot");
+    assert.deepEqual(authQuotaZero.escalationReasons, []);
 
     const overreach = checkAndReopenOnBotOverreach(
       {
@@ -470,20 +470,18 @@ test("Phase 2.1: review gate authority machine-checks quota & escalations, and r
       reason: "Blind retry",
     });
     assert.equal(rejected.ok, false);
-    assert.equal(rejected.statusCode, 403);
-    assert.ok(rejected.run?.activeGate?.humanOnly, "Gate must reopen locked to humanOnly");
-    assert.match(rejected.run?.activeGate?.gateId || "", /-human-1$/);
-    assert.equal(rejected.run?.activeGate?.rejectedBotAnswers?.length, 1);
+    assert.equal(rejected.statusCode, 409);
+    assert.equal(rejected.run?.activeGate?.humanOnly, false);
+    assert.equal(rejected.run?.activeGate?.gateId, atGate?.activeGate?.gateId);
 
-    // 2) Human steps in and approves fix-all -> round 3 passes -> review-pass gate opens for bot-auto
-    const humanRes = await runner.answerGate({
+    const repaired = await runner.answerGate({
       runId: run.runId,
       gateId: rejected.run!.activeGate!.gateId,
-      choice: "fix-all",
-      decidedBy: "human",
+      choice: "instruct-backend",
+      decidedBy: "project-bot",
       reason: "Finish Bug B",
     });
-    assert.equal(humanRes.ok, true);
+    assert.equal(repaired.ok, true);
 
     const passGate = await runner.waitForSettled(run.runId, 15_000);
     assert.equal(passGate?.status, "waiting_gate");
@@ -972,7 +970,7 @@ test("Phase A.1: built-in 11 hub-* skills & 5-stage default available whitelists
 
 test("Phase A.2: tedcub_workflow exposes start_longtask / list_longtasks / stop_longtask with cwd boundary, stage scoping, and ownedByRun guard", async () => {
   const dataDir = mkTempDir("tedcub-wfa-lt-data-");
-  const repoDir = mkTempDir("tedcub-wfa-lt-project-");
+  const repoDir = await initTempGitRepo();
   const outsideDir = mkTempDir("tedcub-wfa-outside-");
   const hubLessonsDir = mkTempDir("tedcub-wfa-lessons-");
   const kernel = new SopKernel({
@@ -1015,7 +1013,7 @@ test("Phase A.2: tedcub_workflow exposes start_longtask / list_longtasks / stop_
           gateId: gate.gateId,
           choice: gate.recommendedChoice,
           decidedBy: "project-bot",
-          reason: `按推荐动作 ${gate.recommendedChoice} 推进`,
+          reason: "已核验独立审阅及核心验收证据，本轮阻断均已解决，提请总审。",
         });
       },
       executeTurn: async (req) => {
