@@ -1509,6 +1509,7 @@ test("WorkflowRunner notificationMode quiet suppresses routine mother-room progr
       gateId: quietGate.gateId,
       choice: "summarize",
       decidedBy: "project-bot",
+      reason: "Independent review and the recorded checks support final review.",
     });
     const settledQuiet = await runner.waitForSettled(quietRun.runId, 15_000);
     assert.equal(settledQuiet?.status, "awaiting_final_review");
@@ -1542,6 +1543,7 @@ test("WorkflowRunner notificationMode quiet suppresses routine mother-room progr
       gateId: verboseGate.gateId,
       choice: "summarize",
       decidedBy: "project-bot",
+      reason: "Independent review and the recorded checks support final review.",
     });
     const settledVerbose = await runner.waitForSettled(verboseRun.runId, 15_000);
     assert.equal(settledVerbose?.status, "awaiting_final_review");
@@ -1704,15 +1706,11 @@ test("workflow host permissions are persisted and scoped to each stage", async (
     const runId = result.text;
     const atGate = await runner.waitForSettled(runId, 5_000);
     assert.equal(atGate?.status, "waiting_gate", JSON.stringify(atGate?.stages));
-    const wrongGate = await runner.answerGate({
-      runId, gateId: atGate!.activeGate!.gateId, choice: "re-review", reason: "evidence.md", decidedBy: "human",
-    });
-    assert.equal(wrongGate.statusCode, 400);
     await runner.answerGate({
       runId,
       gateId: atGate!.activeGate!.gateId,
       choice: "summarize",
-      decidedBy: "project-bot",
+      decidedBy: "human",
     });
     const finished = (await runner.waitForSettled(runId, 5_000))!;
     assert.equal(finished.status, "awaiting_final_review");
@@ -1813,7 +1811,7 @@ test("workflow host permissions are persisted and scoped to each stage", async (
       assert.equal(kernel.getRoom(backendId)?.authState?.preset, "workspace");
       assert.deepEqual(kernel.getRoom(backendId)?.authState?.allowedDirectories, [projectRoot, extra]);
       await runner.answerGate({
-        runId, gateId: atRepairGate.activeGate!.gateId, choice: "summarize", decidedBy: "project-bot",
+        runId, gateId: atRepairGate.activeGate!.gateId, choice: "summarize", decidedBy: "human",
       });
       assert.equal((await runner.waitForSettled(runId, 5_000))?.status, "awaiting_final_review");
     }
@@ -1897,8 +1895,8 @@ async function startHostVerificationScenario(
 ) {
   const root = makeTempDir("tedcub-host-verification-");
   const repo = path.join(root, "repo");
-  if (options.useWorktree) await initSandboxGitRepo(repo);
-  else fs.mkdirSync(repo);
+  // A project-root run still needs Git evidence for Bot signoff.
+  await initSandboxGitRepo(repo);
   const dataDir = path.join(root, "data");
   const kernel = makeKernel(dataDir);
   const room = kernel.createRoom({ name: "Host evidence", kind: "direct" });
@@ -1963,8 +1961,8 @@ async function startHostVerificationScenario(
   return { runner, deps, calls, repo, runId: run.runId, settled, wakes };
 }
 
-test("host evidence gate directly re-reviews, persists evidence, and hands off after three bot approvals", async (t) => {
-  const { runner, deps, calls, runId, settled } = await startHostVerificationScenario(t, { hostFindingOwner: "frontend" });
+test("host evidence gate directly re-reviews and offers autonomous closure at the soft quota", async (t) => {
+  const { runner, deps, calls, runId, settled } = await startHostVerificationScenario(t, { hostFindingOwner: "frontend", maxBotAutoHostReReviews: 3 });
   let state = await settled();
   assert.equal(state.activeGate?.gateKind, "host_verification");
   assert.equal(state.activeGate?.blockingCount, 1);
@@ -2004,12 +2002,13 @@ test("host evidence gate directly re-reviews, persists evidence, and hands off a
     const prompt = calls.filter((entry) => entry.stage === "review").at(-1)!.prompt;
     assert.ok(prompt.includes(reason));
     if (attempt > 1) assert.ok(!prompt.includes(`gpu-receipt-${attempt - 1}.md`));
-    assert.equal(state.activeGate?.humanOnly, attempt === 3);
+    assert.equal(state.activeGate?.humanOnly, false);
     assert.equal(state.activeGate?.authority?.botAutoHostReReviewsRemaining, 3 - attempt);
     assert.equal(state.activeGate?.evolution, undefined);
   }
   assert.equal((await reloaded.answerGate({ runId, gateId: firstGateId, choice: "re-review", reason: "stale", decidedBy: "human" })).statusCode, 409);
-  assert.equal((await decide("re-review", "Another receipt", "project-bot")).statusCode, 403);
+  assert.deepEqual(state.activeGate?.authority?.allowedBotChoices, ["summarize", "stop", "escalate"]);
+  assert.equal((await decide("re-review", "Another receipt", "project-bot")).statusCode, 409);
   state = await settled(reloaded);
   assert.equal((await decide("re-review", "Human receipt")).statusCode, 200);
   state = await settled(reloaded);
@@ -2028,8 +2027,8 @@ test("mixed review only repairs the legacy code blocker and honors zero bot revi
   const { calls, settled, runner, runId } = await startHostVerificationScenario(t, { mixed: "code", maxBotAutoHostReReviews: 0 });
   const state = await settled();
   assert.equal(state.activeGate?.gateKind, "host_verification");
-  assert.equal(state.activeGate?.humanOnly, true);
-  assert.deepEqual(state.activeGate?.authority?.allowedBotChoices, []);
+  assert.equal(state.activeGate?.humanOnly, false);
+  assert.deepEqual(state.activeGate?.authority?.allowedBotChoices, ["summarize", "stop", "escalate"]);
   const repairs = calls.filter((entry) => entry.stage === "backend");
   assert.equal(repairs.length, 2);
   assert.match(repairs[1].prompt, /Wrong sum/);

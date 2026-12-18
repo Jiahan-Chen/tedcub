@@ -54,9 +54,12 @@ export function safeWorktreePath(root: string, relative: string): string {
   return target;
 }
 
-export function workflowContractOptions(root: string, input: Record<
-  "repairParallelMode" | "sharedContractPaths" | "botInterventionAfterRound" | "maxBotInterventions", unknown
->): Pick<WorkflowRunOptions, keyof typeof input> {
+export const DEFAULT_MAX_TOTAL_REPAIR_ROUNDS = 15;
+export const DEFAULT_MAX_CONSECUTIVE_STAGNANT_BOT_INTERVENTIONS = 5;
+
+export function workflowContractOptions(root: string, input: Partial<Record<
+  "repairParallelMode" | "sharedContractPaths" | "botInterventionAfterRound" | "maxBotInterventions" | "maxTotalRepairRounds" | "maxConsecutiveStagnantBotInterventions", unknown
+>>): Pick<WorkflowRunOptions, keyof typeof input> {
   const mode = input.repairParallelMode === undefined ? "serial_on_both" : input.repairParallelMode;
   if (mode !== "serial_on_both" && mode !== "parallel") throw new Error("repairParallelMode 无效。");
   const paths = input.sharedContractPaths === undefined ? [] : input.sharedContractPaths;
@@ -67,10 +70,10 @@ export function workflowContractOptions(root: string, input: Record<
     const stat = fs.statSync(safeWorktreePath(realRoot, name), { throwIfNoEntry: false });
     if (stat && !stat.isDirectory()) throw new Error(`共享契约路径必须为目录：${name}`);
   }
-  const count = (key: "botInterventionAfterRound" | "maxBotInterventions", fallback: number, min: number) => {
+  const count = (key: keyof typeof input, fallback: number, min: number, max = Number.MAX_SAFE_INTEGER) => {
     const value = input[key] === undefined ? fallback : input[key];
-    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min) {
-      throw new Error(`${key} 必须为不小于 ${min} 的安全整数。`);
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min || value > max) {
+      throw new Error(`${key} 必须为 ${min}～${max} 的整数。`);
     }
     return value;
   };
@@ -78,6 +81,8 @@ export function workflowContractOptions(root: string, input: Record<
     repairParallelMode: mode,
     sharedContractPaths,
     botInterventionAfterRound: count("botInterventionAfterRound", DEFAULT_INTERVENTION_ROUND, 1),
+    maxTotalRepairRounds: count("maxTotalRepairRounds", DEFAULT_MAX_TOTAL_REPAIR_ROUNDS, 1, 50),
+    maxConsecutiveStagnantBotInterventions: count("maxConsecutiveStagnantBotInterventions", DEFAULT_MAX_CONSECUTIVE_STAGNANT_BOT_INTERVENTIONS, 1, 20),
     maxBotInterventions: count("maxBotInterventions", DEFAULT_MAX_BOT_INTERVENTIONS, 0),
   };
 }

@@ -65,3 +65,19 @@ export class WorkflowGateWakeQueue {
     }
   }
 }
+
+// Business rejections get one correction in the original delivery. Transport
+// failures still propagate to the queue's bounded retry handler.
+export async function deliverGateDecision(
+  submit: (correction?: string) => Promise<{ ok: boolean; statusCode: number; message: string }>,
+  allowedChoices: () => readonly string[] | undefined,
+  stop: () => Promise<void>,
+): Promise<void> {
+  let result = await submit();
+  const allowed = allowedChoices();
+  if (result.ok || !allowed) return;
+  if (result.statusCode === 409 || result.statusCode === 400) {
+    result = await submit(`${result.message} 当前允许动作：${allowed.join("、")}。`);
+  }
+  if (!result.ok && allowedChoices()) await stop();
+}
