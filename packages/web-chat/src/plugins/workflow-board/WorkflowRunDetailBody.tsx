@@ -18,18 +18,24 @@ import {
 import {
   api,
   type VirtualRoom,
-  type WorkflowGateChoice,
   type WorkflowModelCandidate,
   type WorkflowRunState,
   type WorkflowStageId,
 } from "../../api";
 import {
   ACTIVE_WORKFLOW_STATUSES,
+  HOST_VERIFICATION_READY_HINT_ZH,
   STAGE_META,
   formatDurationMs,
+  getGateAllowedChoices,
+  getHostVerificationQuota,
   getLatestReviewCounts,
+  isEnvironmentBlockerFinding,
+  isHostVerificationGate,
+  isRunWaitingHostVerification,
   runStatusBadge,
   stageStatusVisual,
+  type WorkflowGateChoiceCompat,
   type WorkflowStageLivePatch,
 } from "./workflow-view-helpers";
 
@@ -118,8 +124,19 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
   const [actionError, setActionError] = useState<string | null>(null);
   const [confirmingStop, setConfirmingStop] = useState(false);
 
+  const activeGate = run.activeGate;
+  const activeGateId = activeGate?.gateId ?? null;
+  const isHostVerification = isHostVerificationGate(activeGate);
+  const isWaitingHostVerification = isRunWaitingHostVerification(run);
+  const effectiveAllowedChoices = getGateAllowedChoices(activeGate);
+  const canReReview = isHostVerification && effectiveAllowedChoices.includes("re-review");
+  const hostQuota = isHostVerification ? getHostVerificationQuota(run) : null;
+
   // Gate & finalize inline prompt states
-  const [pendingGateChoice, setPendingGateChoice] = useState<WorkflowGateChoice | null>(null);
+  const [pendingGateChoice, setPendingGateChoice] = useState<WorkflowGateChoiceCompat | null>(() =>
+    canReReview ? "re-review" : null,
+  );
+  const [reReviewReason, setReReviewReason] = useState("");
   const [gateReason, setGateReason] = useState("");
   const [showRequestChanges, setShowRequestChanges] = useState(false);
   const [requestChangesText, setRequestChangesText] = useState("");
@@ -128,10 +145,18 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
   const [showReviewHistory, setShowReviewHistory] = useState(false);
 
   const gateCardRef = useRef<HTMLDivElement | null>(null);
+  const reReviewTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const pendingFocusReReviewRef = useRef(false);
   const finalReviewCardRef = useRef<HTMLDivElement | null>(null);
   const mountedRef = useRef(true);
   const activeRunIdRef = useRef(run.runId);
   activeRunIdRef.current = run.runId;
+  const activeGateKey = `${run.runId}:${activeGateId ?? ""}`;
+  const activeGateKeyRef = useRef(activeGateKey);
+  activeGateKeyRef.current = activeGateKey;
+  const prevGateKeyRef = useRef(activeGateKey);
+  const submittingGateRef = useRef(false);
+  const preserveErrorFromGateKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -145,10 +170,19 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
     [],
   );
 
+  const isStillCurrentGate = useCallback(
+    (requestRunId: string, requestGateId: string) =>
+      mountedRef.current && activeGateKeyRef.current === `${requestRunId}:${requestGateId}`,
+    [],
+  );
+
   // Reset per-run transient state when switching runs (defense-in-depth even if parent omits key={run.runId})
   useEffect(() => {
+    submittingGateRef.current = false;
+    preserveErrorFromGateKeyRef.current = null;
     setBusyAction(null);
-    setPendingGateChoice(null);
+    setPendingGateChoice(canReReview ? "re-review" : null);
+    setReReviewReason("");
     setGateReason("");
     setShowRequestChanges(false);
     setRequestChangesText("");
@@ -157,6 +191,23 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
     setConfirmingStop(false);
   }, [run.runId]);
 
+  // Isolate gate form drafts and inflight busy state by runId + gateId
+  useEffect(() => {
+    if (prevGateKeyRef.current === activeGateKey) return;
+    const prevKey = prevGateKeyRef.current;
+    prevGateKeyRef.current = activeGateKey;
+    submittingGateRef.current = false;
+    setBusyAction((prev) => (prev?.startsWith("gate:") ? null : prev));
+    setPendingGateChoice(canReReview ? "re-review" : null);
+    setReReviewReason("");
+    setGateReason("");
+    if (preserveErrorFromGateKeyRef.current === prevKey) {
+      preserveErrorFromGateKeyRef.current = null;
+    } else {
+      setActionError(null);
+    }
+  }, [activeGateKey, canReReview]);
+
   useEffect(() => {
     if (!focusSection || focusSectionSeq <= 0) return;
     const target =
@@ -164,7 +215,22 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
     if (target) {
       target.scrollIntoView({ behavior: "smooth", block: "nearest" });
     }
-  }, [focusSection, focusSectionSeq]);
+    if (focusSection === "gate" && canReReview) {
+      setPendingGateChoice("re-review");
+      if (reReviewTextareaRef.current) {
+        reReviewTextareaRef.current.focus();
+      } else {
+        pendingFocusReReviewRef.current = true;
+      }
+    }
+  }, [focusSection, focusSectionSeq, canReReview]);
+
+  useEffect(() => {
+    if (pendingGateChoice === "re-review" && pendingFocusReReviewRef.current) {
+      pendingFocusReReviewRef.current = false;
+      reReviewTextareaRef.current?.focus();
+    }
+  }, [pendingGateChoice]);
 
   const copyText = useCallback(
     (text: string, label: string) => {
@@ -175,47 +241,98 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
   );
 
   const handleGateSubmit = useCallback(
-    async (choice: WorkflowGateChoice, reason?: string, switchModel?: WorkflowModelCandidate) => {
+    async (
+      choice: WorkflowGateChoiceCompat,
+      reason?: string,
+      switchModel?: WorkflowModelCandidate,
+    ) => {
       if (!run.activeGate) return;
+      if (submittingGateRef.current) return;
       const requestRunId = run.runId;
+      const requestGateId = run.activeGate.gateId;
+      const requestGateKey = `${requestRunId}:${requestGateId}`;
+      const trimmedReason = (reason || "").trim();
+
+      if (choice === "re-review") {
+        if (!isHostVerificationGate(run.activeGate)) {
+          setActionError("当前关口不支持直接复审。");
+          return;
+        }
+        if (!trimmedReason) {
+          setPendingGateChoice("re-review");
+          setActionError("请填写宿主机验证回执路径与摘要后再提交直接复审。");
+          if (reReviewTextareaRef.current) {
+            reReviewTextareaRef.current.focus();
+          } else {
+            pendingFocusReReviewRef.current = true;
+          }
+          return;
+        }
+      }
+
       if (
         (choice === "instruct-backend" ||
           choice === "instruct-frontend" ||
           choice === "instruct-contract") &&
-        !(reason || "").trim()
+        !trimmedReason
       ) {
         setPendingGateChoice(choice);
         return;
       }
+
+      submittingGateRef.current = true;
+      preserveErrorFromGateKeyRef.current = null;
       setBusyAction(`gate:${choice}`);
       setActionError(null);
       try {
         const res = await api.answerWorkflowGate(requestRunId, {
-          gateId: run.activeGate.gateId,
+          gateId: requestGateId,
           choice,
           decidedBy: "human",
-          reason: (reason || "").trim() || undefined,
+          reason: trimmedReason || undefined,
           ...(switchModel ? { switchModel } : {}),
         });
-        if (!isStillCurrentRun(requestRunId)) return;
+        if (!isStillCurrentGate(requestRunId, requestGateId)) return;
         if (!res.ok) {
           setActionError(res.message || "关口提交失败");
+          if (res.statusCode === 403 || res.statusCode === 404 || res.statusCode === 409) {
+            preserveErrorFromGateKeyRef.current = requestGateKey;
+            try {
+              await onRefreshRuns();
+            } catch {
+              // Keep the backend error visible if refresh also fails.
+            }
+          }
         } else {
           setPendingGateChoice(null);
           setGateReason("");
+          setReReviewReason("");
           onNotice?.(res.message);
           await onRefreshRuns();
         }
       } catch (err) {
-        if (!isStillCurrentRun(requestRunId)) return;
+        if (!isStillCurrentGate(requestRunId, requestGateId)) return;
         setActionError(err instanceof Error ? err.message : String(err));
+        const status =
+          err && typeof err === "object" && "status" in err
+            ? Number((err as { status?: unknown }).status)
+            : undefined;
+        if (status === 403 || status === 404 || status === 409) {
+          preserveErrorFromGateKeyRef.current = requestGateKey;
+          try {
+            await onRefreshRuns();
+          } catch {
+            // Keep the backend error visible if refresh also fails.
+          }
+        }
       } finally {
-        if (isStillCurrentRun(requestRunId)) {
+        if (isStillCurrentGate(requestRunId, requestGateId)) {
+          submittingGateRef.current = false;
           setBusyAction(null);
         }
       }
     },
-    [run, isStillCurrentRun, onNotice, onRefreshRuns],
+    [run, isStillCurrentGate, onNotice, onRefreshRuns],
   );
 
   const handlePauseRun = useCallback(async () => {
@@ -526,6 +643,11 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
                 >
                   {runStatusBadge(run.status).label}
                 </span>
+                {isWaitingHostVerification && (
+                  <span className="rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[10px] font-medium text-indigo-700">
+                    待宿主验证
+                  </span>
+                )}
                 <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] text-slate-600">
                   {run.profileName}
                 </span>
@@ -713,30 +835,116 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
       {run.activeGate && (
         <div
           ref={gateCardRef}
-          className="space-y-2.5 rounded-xl border-2 border-rose-300 bg-rose-50/60 p-3"
+          className={`space-y-2.5 rounded-xl border-2 p-3 ${
+            isHostVerification && !hostQuota?.humanTakeover
+              ? "border-indigo-300 bg-indigo-50/50"
+              : "border-rose-300 bg-rose-50/60"
+          }`}
         >
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5">
-              <ShieldAlert className="h-4 w-4 text-rose-600" />
-              <span className="text-xs font-semibold text-rose-900">
-                当前关口：{run.activeGate.gateId}
+              <ShieldAlert
+                className={`h-4 w-4 ${
+                  isHostVerification && !hostQuota?.humanTakeover
+                    ? "text-indigo-600"
+                    : "text-rose-600"
+                }`}
+              />
+              <span
+                className={`text-xs font-semibold ${
+                  isHostVerification && !hostQuota?.humanTakeover
+                    ? "text-indigo-950"
+                    : "text-rose-900"
+                }`}
+              >
+                {isHostVerification
+                  ? `宿主机验证关口：${run.activeGate.gateId}`
+                  : `当前关口：${run.activeGate.gateId}`}
               </span>
             </div>
             <span
               className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                run.activeGate.humanOnly
-                  ? "bg-rose-600 text-white"
-                  : "bg-amber-100 text-amber-800"
+                isHostVerification
+                  ? hostQuota?.humanTakeover
+                    ? "bg-rose-600 text-white"
+                    : "bg-indigo-100 text-indigo-800"
+                  : run.activeGate.humanOnly
+                    ? "bg-rose-600 text-white"
+                    : "bg-amber-100 text-amber-800"
               }`}
             >
-              {run.activeGate.humanOnly ? "需主人拍板" : "项目 bot 自主判断中"}
+              {isHostVerification
+                ? hostQuota?.humanTakeover
+                  ? "已由主人接管"
+                  : "项目 bot 可自主复审"
+                : run.activeGate.humanOnly
+                  ? "需主人拍板"
+                  : "项目 bot 自主判断中"}
             </span>
           </div>
-          <div className="text-xs text-rose-900">{run.activeGate.reason}</div>
 
-          {/* Phase 2: Evolution & Authority Governance Panel */}
-          {(run.activeGate.evolution || run.activeGate.authority) && (
-            <div className="space-y-1 rounded-lg border border-rose-200 bg-white/90 p-2 text-[11px] text-slate-700">
+          {isHostVerification && (
+            <div
+              className={`rounded-lg border px-2.5 py-2 text-xs font-medium ${
+                hostQuota?.humanTakeover
+                  ? "border-rose-200 bg-white/95 text-rose-900"
+                  : "border-indigo-200 bg-white/95 text-indigo-900"
+              }`}
+            >
+              {HOST_VERIFICATION_READY_HINT_ZH}
+            </div>
+          )}
+
+          <div
+            className={`text-xs ${
+              isHostVerification && !hostQuota?.humanTakeover
+                ? "text-indigo-950"
+                : "text-rose-900"
+            }`}
+          >
+            {run.activeGate.reason}
+          </div>
+
+          {/* Phase 2 & Host Verification Governance Panel */}
+          {(isHostVerification || run.activeGate.evolution || run.activeGate.authority) && (
+            <div
+              className={`space-y-1 rounded-lg border bg-white/90 p-2 text-[11px] text-slate-700 ${
+                isHostVerification && !hostQuota?.humanTakeover
+                  ? "border-indigo-200"
+                  : "border-rose-200"
+              }`}
+            >
+              {isHostVerification && hostQuota && (
+                <div className="space-y-1 text-[10.5px] text-slate-700">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-medium text-slate-800">
+                      项目 bot 自主复审：已用 {hostQuota.used}/{hostQuota.max} 次（剩余{" "}
+                      {hostQuota.remaining} 次）
+                    </span>
+                    <span
+                      className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                        hostQuota.humanTakeover
+                          ? "bg-rose-100 text-rose-700"
+                          : "bg-indigo-50 text-indigo-700"
+                      }`}
+                    >
+                      {hostQuota.humanTakeover
+                        ? run.options.gateMode === "human"
+                          ? "已由主人接管（human 模式）"
+                          : hostQuota.exhausted
+                            ? "已由主人接管（自主复审额度已用尽）"
+                            : "已由主人接管"
+                        : "bot 可在补齐宿主机证据后自主复审"}
+                    </span>
+                  </div>
+                  {run.activeGate.authority?.escalationReasons &&
+                    run.activeGate.authority.escalationReasons.length > 0 && (
+                      <div className="text-[10px] text-rose-700">
+                        接管原因：{run.activeGate.authority.escalationReasons.join("；")}
+                      </div>
+                    )}
+                </div>
+              )}
               {run.activeGate.evolution && (
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-medium text-slate-800">
@@ -752,7 +960,7 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
                   )}
                 </div>
               )}
-              {run.activeGate.authority && (
+              {!isHostVerification && run.activeGate.authority && (
                 <div className="text-[10px] text-slate-600">
                   裁决权：{run.activeGate.authority.mustEscalateToHuman ? "主人专属" : "项目 bot 可自主"}
                   {typeof run.activeGate.authority.botAutoGateRoundsRemaining === "number" && (
@@ -788,6 +996,11 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
                   >
                     {f.severity}/{f.owner}
                   </span>
+                  {isEnvironmentBlockerFinding(f) && (
+                    <span className="mr-1.5 inline-block rounded bg-indigo-100 px-1 py-0.2 text-[10px] font-medium text-indigo-800">
+                      环境阻塞
+                    </span>
+                  )}
                   <span className="font-mono text-[10px] text-slate-500">{f.location}</span>
                   <div className="mt-0.5 text-slate-700">{f.problem}</div>
                 </div>
@@ -795,7 +1008,7 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
             </div>
           )}
 
-          {run.activeGate.allowedChoices.includes("switch-model") &&
+          {effectiveAllowedChoices.includes("switch-model") &&
             run.activeGate.switchCandidates &&
             run.activeGate.switchCandidates.length > 0 && (
               <div className="space-y-1 rounded-lg border border-indigo-200 bg-white/90 p-2">
@@ -819,7 +1032,25 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
             )}
 
           <div className="flex flex-wrap gap-1.5">
-            {run.activeGate.allowedChoices.includes("summarize") && (
+            {canReReview && (
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={() => {
+                  setPendingGateChoice("re-review");
+                  if (reReviewTextareaRef.current) {
+                    reReviewTextareaRef.current.focus();
+                  } else {
+                    pendingFocusReReviewRef.current = true;
+                  }
+                }}
+                className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
+              >
+                {busyAction === "gate:re-review" && <Loader2 className="h-3 w-3 animate-spin" />}
+                直接复审
+              </button>
+            )}
+            {effectiveAllowedChoices.includes("summarize") && (
               <button
                 type="button"
                 disabled={busyAction !== null}
@@ -829,7 +1060,7 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
                 进入最终总结
               </button>
             )}
-            {run.activeGate.allowedChoices.includes("fix-all") && (
+            {!isHostVerification && effectiveAllowedChoices.includes("fix-all") && (
               <button
                 type="button"
                 disabled={busyAction !== null}
@@ -839,7 +1070,7 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
                 按全部问题再修一轮
               </button>
             )}
-            {run.activeGate.allowedChoices.includes("retry") && (
+            {effectiveAllowedChoices.includes("retry") && (
               <button
                 type="button"
                 disabled={busyAction !== null}
@@ -849,7 +1080,7 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
                 续跑重试
               </button>
             )}
-            {run.activeGate.allowedChoices.includes("continue") && (
+            {effectiveAllowedChoices.includes("continue") && (
               <button
                 type="button"
                 disabled={busyAction !== null}
@@ -859,47 +1090,47 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
                 继续等待长任务
               </button>
             )}
-            {run.activeGate.allowedChoices.includes("provide-input") && (
+            {effectiveAllowedChoices.includes("provide-input") && (
               <button
                 type="button"
                 disabled={busyAction !== null}
                 onClick={() => setPendingGateChoice("provide-input")}
-                className="rounded-lg border border-amber-300 bg-white px-2 py-1 text-[11px] font-medium text-amber-800 hover:bg-amber-50"
+                className="rounded-lg border border-amber-300 bg-white px-2 py-1 text-[11px] font-medium text-amber-800 hover:bg-amber-50 disabled:opacity-50"
               >
                 补充输入
               </button>
             )}
-            {run.activeGate.allowedChoices.includes("instruct-backend") && (
+            {effectiveAllowedChoices.includes("instruct-backend") && (
               <button
                 type="button"
                 disabled={busyAction !== null}
                 onClick={() => setPendingGateChoice("instruct-backend")}
-                className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-700 hover:bg-slate-50"
+                className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-700 hover:bg-slate-50 disabled:opacity-50"
               >
                 指示后端
               </button>
             )}
-            {run.activeGate.allowedChoices.includes("instruct-frontend") && (
+            {effectiveAllowedChoices.includes("instruct-frontend") && (
               <button
                 type="button"
                 disabled={busyAction !== null}
                 onClick={() => setPendingGateChoice("instruct-frontend")}
-                className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-700 hover:bg-slate-50"
+                className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-700 hover:bg-slate-50 disabled:opacity-50"
               >
                 指示前端
               </button>
             )}
-            {run.activeGate.allowedChoices.includes("instruct-contract") && (
+            {effectiveAllowedChoices.includes("instruct-contract") && (
               <button
                 type="button"
                 disabled={busyAction !== null}
                 onClick={() => setPendingGateChoice("instruct-contract")}
-                className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-700 hover:bg-slate-50"
+                className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-700 hover:bg-slate-50 disabled:opacity-50"
               >
                 修订契约
               </button>
             )}
-            {run.activeGate.allowedChoices.includes("stop") && (
+            {effectiveAllowedChoices.includes("stop") && (
               <button
                 type="button"
                 disabled={busyAction !== null}
@@ -911,15 +1142,73 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
             )}
           </div>
 
-          {pendingGateChoice && (
-            <div className="space-y-1.5 rounded-lg border border-slate-200 bg-white p-2">
-              <div className="text-[11px] font-medium text-slate-700">
-                填写 {pendingGateChoice} 具体指示：
-              </div>
+          {pendingGateChoice === "re-review" && canReReview && (
+            <div className="space-y-1.5 rounded-lg border border-indigo-200 bg-white p-2.5">
+              <label
+                htmlFor={`host-evidence-${run.runId}-${run.activeGate.gateId}`}
+                className="block text-[11px] font-medium text-slate-800"
+              >
+                宿主机验证回执路径与摘要（直接复审必填）：
+              </label>
               <textarea
+                id={`host-evidence-${run.runId}-${run.activeGate.gateId}`}
+                ref={reReviewTextareaRef}
+                rows={3}
+                value={reReviewReason}
+                onChange={(e) => {
+                  preserveErrorFromGateKeyRef.current = null;
+                  setReReviewReason(e.target.value);
+                }}
+                placeholder="填写宿主机已完成验证的回执路径、关键输出摘要与验收结论，将自动注入下一轮独立审阅..."
+                className="w-full rounded border border-slate-200 px-2 py-1.5 text-xs outline-none focus:border-indigo-400 focus:ring-1 focus:ring-indigo-400/30"
+              />
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[10px] text-slate-500">
+                  将跳过开发返修，直接进入新一轮只读独立审阅。
+                </span>
+                <div className="flex items-center gap-1.5">
+                  {reReviewReason.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={() => setReReviewReason("")}
+                      className="rounded border border-slate-200 px-2 py-0.5 text-[11px] text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+                    >
+                      清空
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={!reReviewReason.trim() || busyAction !== null}
+                    onClick={() => void handleGateSubmit("re-review", reReviewReason)}
+                    className="inline-flex items-center gap-1 rounded bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
+                  >
+                    {busyAction === "gate:re-review" && (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    )}
+                    {busyAction === "gate:re-review" ? "提交复审中..." : "确认直接复审"}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {pendingGateChoice && pendingGateChoice !== "re-review" && (
+            <div className="space-y-1.5 rounded-lg border border-slate-200 bg-white p-2">
+              <label
+                htmlFor={`gate-instruction-${run.runId}-${run.activeGate.gateId}`}
+                className="block text-[11px] font-medium text-slate-700"
+              >
+                填写 {pendingGateChoice} 具体指示：
+              </label>
+              <textarea
+                id={`gate-instruction-${run.runId}-${run.activeGate.gateId}`}
                 rows={2}
                 value={gateReason}
-                onChange={(e) => setGateReason(e.target.value)}
+                onChange={(e) => {
+                  preserveErrorFromGateKeyRef.current = null;
+                  setGateReason(e.target.value);
+                }}
                 placeholder="写明需要修改的具体位置与要求..."
                 className="w-full rounded border border-slate-200 px-2 py-1 text-xs outline-none focus:border-emerald-400"
               />
@@ -927,7 +1216,7 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    setPendingGateChoice(null);
+                    setPendingGateChoice(canReReview ? "re-review" : null);
                     setGateReason("");
                   }}
                   className="rounded border border-slate-200 px-2 py-0.5 text-[11px] text-slate-600"

@@ -7,7 +7,15 @@ import {
   XCircle,
 } from "lucide-react";
 import type {
+  FindingCategory,
+  WorkflowGateAuthority,
+  WorkflowGateChoice,
+  WorkflowGateKind,
+  WorkflowGateState,
+  WorkflowOperationalCounters,
+  WorkflowReviewFinding,
   WorkflowReviewRecord,
+  WorkflowRunOptions,
   WorkflowRunState,
   WorkflowStageId,
   WorkflowStageRuntimeState,
@@ -188,6 +196,103 @@ export function getLatestReviewCounts(run: WorkflowRunState): {
     else if (f.severity === "P2") p2Count += 1;
   }
   return { latestReview, p0Count, p1Count, p2Count };
+}
+
+export type WorkflowGateKindCompat = WorkflowGateKind | "host_verification";
+export type WorkflowGateChoiceCompat = WorkflowGateChoice | "re-review";
+export type FindingCategoryCompat = FindingCategory | "environment_blocker";
+
+export const HOST_VERIFICATION_READY_HINT_ZH = "代码已就绪，仅待宿主机或外部验证证据";
+export const HOST_VERIFICATION_READY_HINT_EN =
+  "Code is ready; awaiting host or external verification evidence";
+
+export interface HostVerificationQuotaInfo {
+  used: number;
+  max: number;
+  remaining: number;
+  exhausted: boolean;
+  humanTakeover: boolean;
+}
+
+export function isHostVerificationGate(
+  gate: WorkflowGateState | null | undefined,
+): boolean {
+  const kind = gate?.gateKind as WorkflowGateKindCompat | undefined;
+  return kind === "host_verification";
+}
+
+export function isRunWaitingHostVerification(run: WorkflowRunState): boolean {
+  return run.status === "waiting_gate" && isHostVerificationGate(run.activeGate);
+}
+
+export function isEnvironmentBlockerFinding(finding: WorkflowReviewFinding): boolean {
+  const category = finding.category as FindingCategoryCompat | undefined;
+  return category === "environment_blocker";
+}
+
+export function getGateAllowedChoices(
+  gate: WorkflowGateState | null | undefined,
+): WorkflowGateChoiceCompat[] {
+  if (!gate) return [];
+  const raw: ReadonlyArray<WorkflowGateChoiceCompat> = gate.allowedChoices;
+  if (isHostVerificationGate(gate)) {
+    return raw.filter((choice) => choice !== "fix-all");
+  }
+  return raw.filter((choice) => choice !== "re-review");
+}
+
+type HostVerificationAuthorityFields = {
+  botAutoHostReReviewsUsed?: number;
+  maxBotAutoHostReReviews?: number;
+  botAutoHostReReviewsRemaining?: number;
+};
+
+type HostVerificationCounterFields = {
+  botAutoHostReReviewsUsed?: number;
+};
+
+type HostVerificationOptionFields = {
+  maxBotAutoHostReReviews?: number;
+};
+
+function normalizeNonNegativeInt(val: unknown): number | null {
+  if (typeof val !== "number" || !Number.isFinite(val) || val < 0) {
+    return null;
+  }
+  return Math.floor(val);
+}
+
+export function getHostVerificationQuota(run: WorkflowRunState): HostVerificationQuotaInfo {
+  const authority: (WorkflowGateAuthority & HostVerificationAuthorityFields) | undefined =
+    run.activeGate?.authority;
+  const counters: (WorkflowOperationalCounters & HostVerificationCounterFields) | undefined =
+    run.operationalCounters;
+  const options: (WorkflowRunOptions & HostVerificationOptionFields) | undefined = run.options;
+
+  const max =
+    normalizeNonNegativeInt(authority?.maxBotAutoHostReReviews) ??
+    normalizeNonNegativeInt(options?.maxBotAutoHostReReviews) ??
+    3;
+  const used =
+    normalizeNonNegativeInt(authority?.botAutoHostReReviewsUsed) ??
+    normalizeNonNegativeInt(counters?.botAutoHostReReviewsUsed) ??
+    0;
+  const remaining =
+    normalizeNonNegativeInt(authority?.botAutoHostReReviewsRemaining) ??
+    Math.max(0, max - used);
+
+  const humanTakeover = Boolean(
+    run.activeGate?.humanOnly || authority?.mustEscalateToHuman,
+  );
+  const exhausted = max === 0 || remaining === 0 || used >= max;
+
+  return {
+    used,
+    max,
+    remaining,
+    exhausted,
+    humanTakeover,
+  };
 }
 
 export function getActiveLiveStagesForRun(

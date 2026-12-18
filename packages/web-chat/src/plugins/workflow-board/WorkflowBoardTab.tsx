@@ -10,6 +10,8 @@ import {
 import { compareWorkflowRuns, isWorkflowNeedsHuman } from "../../utils/workflow-overview-model";
 import {
   ACTIVE_WORKFLOW_STATUSES,
+  HOST_VERIFICATION_READY_HINT_ZH,
+  isRunWaitingHostVerification,
   runStatusBadge,
   type WorkflowStageLivePatch,
 } from "./workflow-view-helpers";
@@ -217,10 +219,12 @@ export const WorkflowBoardTab: React.FC<{
             {activeRuns.map((run) => {
               const isSelected = selectedRun?.runId === run.runId;
               const needsHuman = isWorkflowNeedsHuman(run);
+              const waitingHost = isRunWaitingHostVerification(run);
               return (
                 <button
                   key={run.runId}
                   type="button"
+                  title={waitingHost ? HOST_VERIFICATION_READY_HINT_ZH : run.task}
                   onClick={() => setSelectedRunId(run.runId)}
                   className={`flex shrink-0 items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] transition-colors ${
                     isSelected
@@ -239,6 +243,17 @@ export const WorkflowBoardTab: React.FC<{
                   />
                   <span className="font-mono text-[10px]">#{run.runId.slice(-4)}</span>
                   <span className="max-w-[110px] truncate">{run.task}</span>
+                  {waitingHost && (
+                    <span
+                      className={`rounded px-1 py-0.2 text-[9.5px] font-medium ${
+                        needsHuman
+                          ? "bg-rose-100 text-rose-700"
+                          : "bg-indigo-100 text-indigo-700"
+                      }`}
+                    >
+                      {needsHuman ? "宿主验证·接管" : "待宿主验证"}
+                    </span>
+                  )}
                 </button>
               );
             })}

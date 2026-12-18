@@ -1,4 +1,8 @@
-import type { WorkflowRunState, WorkflowStageId } from "@chat-sop/sop-kernel/types";
+import type {
+  WorkflowGateKind,
+  WorkflowRunState,
+  WorkflowStageId,
+} from "@chat-sop/sop-kernel/types";
 
 export type WorkflowOverviewGroupBy = "project" | "time";
 
@@ -457,6 +461,16 @@ export function describeWorkflowCurrentStageAndRound(
         : `Done · ${roundsDone} round${roundsDone > 1 ? "s" : ""}`;
     }
     return isZh ? "已完成" : "Done";
+  }
+
+  if (run.status === "waiting_gate") {
+    const gateKind = run.activeGate?.gateKind as
+      | (WorkflowGateKind | "host_verification")
+      | undefined;
+    if (gateKind === "host_verification") {
+      const hostLabel = isZh ? "待宿主验证" : "Host Verification";
+      return `${hostLabel} · ${roundPart}`;
+    }
   }
 
   let stageLabel = "";

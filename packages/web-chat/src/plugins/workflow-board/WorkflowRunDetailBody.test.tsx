@@ -2,8 +2,16 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import React, { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import type { VirtualRoom, WorkflowRunState, WorkflowStageRuntimeState } from "@chat-sop/sop-kernel/types";
+import type {
+  VirtualRoom,
+  WorkflowGateChoice,
+  WorkflowGateState,
+  WorkflowReviewFinding,
+  WorkflowRunState,
+  WorkflowStageRuntimeState,
+} from "@chat-sop/sop-kernel/types";
 import { api } from "../../api";
+import { WorkflowOverviewStage } from "../../components/WorkflowOverviewStage";
 import { WorkflowBoardTab } from "./WorkflowBoardTab";
 import {
   WorkflowRunDetailBody,
@@ -186,8 +194,9 @@ class MiniElement extends MiniNode {
   tagName: string;
   namespaceURI: string;
   attributes = new Map<string, string>();
+  dataset: Record<string, string> = {};
   style: Record<string, string> = {};
-  value = "";
+  private _value = "";
   checked = false;
   disabled = false;
   type = "";
@@ -196,6 +205,13 @@ class MiniElement extends MiniNode {
     super(1, tagName.toUpperCase(), doc);
     this.tagName = tagName.toUpperCase();
     this.namespaceURI = ns;
+  }
+
+  get value(): string {
+    return this._value;
+  }
+  set value(val: string) {
+    this._value = String(val);
   }
 
   get className(): string {
@@ -218,8 +234,30 @@ class MiniElement extends MiniNode {
   hasAttribute(name: string): boolean {
     return this.attributes.has(name);
   }
-  focus() {}
-  blur() {}
+  closest(selector: string): MiniElement | null {
+    const tags = selector
+      .split(",")
+      .map((s) => s.trim().toUpperCase())
+      .filter(Boolean);
+    let cur: MiniNode | null = this;
+    while (cur) {
+      if (cur instanceof MiniElement && tags.includes(cur.tagName)) {
+        return cur;
+      }
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+  focus() {
+    this.ownerDocument.activeElement = this;
+  }
+  blur() {
+    if (this.ownerDocument.activeElement === this) {
+      this.ownerDocument.activeElement = null;
+    }
+  }
+  attachEvent(_eventName: string, _listener: unknown) {}
+  detachEvent(_eventName: string, _listener: unknown) {}
   scrollIntoView() {}
   click() {
     if (this.disabled) return;
@@ -271,11 +309,39 @@ function findButtonsByText(root: MiniNode, textFragment: string): MiniElement[] 
   return out;
 }
 
+function findElementsByTag(root: MiniNode, tagName: string): MiniElement[] {
+  const target = tagName.toUpperCase();
+  const out: MiniElement[] = [];
+  const walk = (node: MiniNode) => {
+    if (node instanceof MiniElement && node.tagName === target) {
+      out.push(node);
+    }
+    for (const child of node.childNodes) walk(child);
+  };
+  walk(root);
+  return out;
+}
+
+function setElementValue(el: MiniElement, nextValue: string) {
+  el.focus();
+  el.dispatchEvent(new MiniEvent("focusin", { bubbles: true, cancelable: false }));
+  const protoSetter = Object.getOwnPropertyDescriptor(MiniElement.prototype, "value")?.set;
+  if (protoSetter) {
+    protoSetter.call(el, nextValue);
+  } else {
+    el.value = nextValue;
+  }
+  el.dispatchEvent(new MiniEvent("input", { bubbles: true, cancelable: true }));
+  el.dispatchEvent(new MiniEvent("keyup", { bubbles: true, cancelable: true }));
+  el.dispatchEvent(new MiniEvent("change", { bubbles: true, cancelable: true }));
+}
+
 function withMiniDom<T>(fn: (doc: MiniDocument, container: MiniElement) => Promise<T>): Promise<T> {
   const g = globalThis as Record<string, unknown>;
   const saved = {
     window: g.window,
     document: g.document,
+    navigator: g.navigator,
     HTMLElement: g.HTMLElement,
     HTMLIFrameElement: g.HTMLIFrameElement,
     Node: g.Node,
@@ -287,12 +353,23 @@ function withMiniDom<T>(fn: (doc: MiniDocument, container: MiniElement) => Promi
 
   class MiniIFrameElement extends MiniElement {}
   const doc = new MiniDocument();
+  const nav = { userAgent: "node-test", language: "zh-CN", languages: ["zh-CN"] };
+  const activeTimers = new Set<ReturnType<typeof setInterval>>();
   const win: Record<string, unknown> = {
     document: doc,
-    navigator: { userAgent: "node-test" },
+    navigator: nav,
     addEventListener: () => {},
     removeEventListener: () => {},
     dispatchEvent: () => true,
+    setInterval: (cb: () => void, ms?: number) => {
+      const id = setInterval(cb, ms);
+      activeTimers.add(id);
+      return id;
+    },
+    clearInterval: (id: ReturnType<typeof setInterval>) => {
+      activeTimers.delete(id);
+      clearInterval(id);
+    },
     HTMLElement: MiniElement,
     HTMLIFrameElement: MiniIFrameElement,
     Element: MiniElement,
@@ -300,11 +377,23 @@ function withMiniDom<T>(fn: (doc: MiniDocument, container: MiniElement) => Promi
     Event: MiniEvent,
     CustomEvent: MiniEvent,
     getComputedStyle: () => ({}),
+    getSelection: () => ({
+      rangeCount: 0,
+      anchorNode: null,
+      anchorOffset: 0,
+      focusNode: null,
+      focusOffset: 0,
+    }),
   };
   doc.defaultView = win;
 
   g.window = win;
   g.document = doc;
+  try {
+    Object.defineProperty(g, "navigator", { value: nav, configurable: true, writable: true });
+  } catch {
+    // ignore if non-configurable in this runtime
+  }
   g.HTMLElement = MiniElement;
   g.HTMLIFrameElement = MiniIFrameElement;
   g.Element = MiniElement;
@@ -317,11 +406,19 @@ function withMiniDom<T>(fn: (doc: MiniDocument, container: MiniElement) => Promi
   doc.body.appendChild(container);
 
   return fn(doc, container).finally(() => {
+    for (const id of activeTimers) {
+      clearInterval(id);
+    }
+    activeTimers.clear();
     for (const [key, val] of Object.entries(saved)) {
       if (val === undefined) {
         delete g[key];
       } else {
-        g[key] = val;
+        try {
+          g[key] = val;
+        } catch {
+          Object.defineProperty(g, key, { value: val, configurable: true, writable: true });
+        }
       }
     }
   });
@@ -774,4 +871,569 @@ test("jsonFetch extracts human-readable message on 409 pause conflict while pres
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+// ---------------------------------------------------------------------------
+// Host Verification Gate & Direct Re-Review Regressions
+// ---------------------------------------------------------------------------
+
+function makeHostVerificationRun(overrides?: {
+  runId?: string;
+  gateId?: string;
+  task?: string;
+  humanOnly?: boolean;
+  used?: number;
+  max?: number;
+  remaining?: number;
+  allowedChoices?: string[];
+  gateKind?: string;
+  gateMode?: "bot-auto" | "human";
+}): WorkflowRunState {
+  const runId = overrides?.runId ?? "wf_host_ver_1";
+  const gateId = overrides?.gateId ?? "gate-r12";
+  const used = overrides?.used ?? 1;
+  const max = overrides?.max ?? 3;
+  const remaining = overrides?.remaining ?? Math.max(0, max - used);
+  const humanOnly = overrides?.humanOnly ?? false;
+  const gateKind = overrides?.gateKind ?? "host_verification";
+  const allowedChoices = overrides?.allowedChoices ?? [
+    "re-review",
+    "summarize",
+    "stop",
+    "instruct-backend",
+    "instruct-frontend",
+  ];
+
+  const base = makeCleanableRun(runId, overrides?.task ?? "GPU 实机验证任务", "2026-12-18T08:40:00.000Z");
+  const envFinding: WorkflowReviewFinding = {
+    severity: "P1",
+    owner: "backend",
+    location: "evaluation/run_qwen4_nvfp4_regression.py",
+    problem: "沙盒缺少 /dev/nvidia*，待宿主机补齐真机评测回执",
+    suggestion: "在宿主机运行评测并将 result.json 路径填入直接复审说明",
+    category: "environment_blocker" as WorkflowReviewFinding["category"],
+    introducedInRound: false,
+  };
+
+  return {
+    ...base,
+    options: {
+      ...base.options,
+      gateMode: overrides?.gateMode ?? "bot-auto",
+      ...({ maxBotAutoHostReReviews: max } as Record<string, unknown>),
+    },
+    status: "waiting_gate",
+    currentStage: "review",
+    currentRound: 2,
+    operationalCounters: {
+      botAutoHandoffRetriesUsed: 0,
+      botAutoLongTaskContinuesUsed: 0,
+      ...({ botAutoHostReReviewsUsed: used } as Record<string, unknown>),
+    },
+    reviews: [
+      {
+        round: 2,
+        subRoomId: "sub_rev_2",
+        verdict: "CHANGES_REQUESTED",
+        summary: "代码无缺陷，仅待宿主机真机验证证据",
+        contractCheck: "OK",
+        findings: [envFinding],
+        requiredChecks: ["nvidia-smi & qwen4 regression"],
+        blockingCount: 1,
+        noteCount: 0,
+        recordedAt: "2026-12-18T08:40:00.000Z",
+      },
+    ],
+    activeGate: {
+      gateId,
+      gateKind: gateKind as WorkflowGateState["gateKind"],
+      round: 2,
+      reason: "代码已收敛，仅剩宿主机验证阻塞",
+      humanOnly,
+      recommendedChoice: "re-review" as WorkflowGateState["recommendedChoice"],
+      allowedChoices: allowedChoices as WorkflowGateState["allowedChoices"],
+      summary: "仅环境阻塞",
+      blockingCount: 1,
+      noteCount: 0,
+      openedAt: "2026-12-18T08:40:00.000Z",
+      authority: {
+        gateMode: overrides?.gateMode ?? "bot-auto",
+        authority: humanOnly ? "human" : "project-bot",
+        mustEscalateToHuman: humanOnly,
+        escalationReasons: humanOnly ? ["项目 bot 自主宿主复审次数已达上限（3/3）"] : [],
+        allowedBotChoices: humanOnly
+          ? []
+          : (["re-review"] as ReadonlyArray<WorkflowGateChoice | "re-review"> as WorkflowGateState["allowedChoices"]),
+        recommendedAction: "re-review",
+        recommendedReason: "补齐宿主机回执后直接复审",
+        ...({
+          botAutoHostReReviewsUsed: used,
+          maxBotAutoHostReReviews: max,
+          botAutoHostReReviewsRemaining: remaining,
+        } as Record<string, unknown>),
+      },
+    },
+  };
+}
+
+test("WorkflowRunDetailBody renders host_verification hint, quota, suppresses fix-all, enforces evidence, and prevents duplicate re-review submit", async () => {
+  await withMiniDom(async (_doc, container) => {
+    // Intentionally include malformed "fix-all" in allowedChoices to verify UI never renders it on host_verification
+    const run = makeHostVerificationRun({
+      used: 1,
+      max: 3,
+      remaining: 2,
+      humanOnly: false,
+      allowedChoices: ["re-review", "fix-all", "summarize", "instruct-backend", "stop"],
+    });
+
+    const gateCalls: Array<{ runId: string; body: Record<string, unknown> }> = [];
+    let resolveGateReq!: (res: Response) => void;
+    let refreshCount = 0;
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const match = url.match(/\/api\/workflows\/runs\/([^/]+)\/gate$/);
+      if (match) {
+        gateCalls.push({
+          runId: decodeURIComponent(match[1]),
+          body: JSON.parse(String(init?.body || "{}")) as Record<string, unknown>,
+        });
+        return await new Promise<Response>((resolve) => {
+          resolveGateReq = resolve;
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as typeof fetch;
+
+    let root: Root | null = null;
+    try {
+      root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root!.render(
+          <WorkflowRunDetailBody
+            run={run}
+            liveStageByKey={{}}
+            showOverviewHeader
+            onOpenStageSubRoom={() => {}}
+            onRefreshRuns={async () => {
+              refreshCount += 1;
+            }}
+          />,
+        );
+      });
+
+      // Dedicated hint, quota, and environment_blocker label
+      assert.ok(
+        container.textContent.includes("代码已就绪，仅待宿主机或外部验证证据"),
+        "expected dedicated host verification hint",
+      );
+      assert.ok(container.textContent.includes("1/3"), "expected bot re-review used/max count");
+      assert.ok(container.textContent.includes("环境阻塞"), "expected environment_blocker badge");
+
+      // Never render fix-all even if malformed allowedChoices includes it
+      assert.equal(
+        findButtonsByText(container, "按全部问题再修一轮").length,
+        0,
+        "host_verification gate must never render fix-all",
+      );
+
+      // Confirm button disabled when evidence is blank or whitespace
+      const confirmBtn = findButtonsByText(container, "确认直接复审")[0];
+      assert.ok(confirmBtn, "expected confirm re-review button");
+      assert.equal(confirmBtn.disabled, true, "confirm button must be disabled when blank");
+
+      const textarea = findElementsByTag(container, "textarea")[0];
+      assert.ok(textarea, "expected host verification evidence textarea");
+
+      await act(async () => {
+        setElementValue(textarea, "   \n  ");
+      });
+      assert.equal(confirmBtn.disabled, true, "confirm button must remain disabled for whitespace");
+      await act(async () => {
+        confirmBtn.click();
+      });
+      assert.equal(gateCalls.length, 0, "blank evidence must never fire gate request");
+
+      // Fill valid evidence and click confirm twice while inflight
+      await act(async () => {
+        setElementValue(textarea, "  宿主机回执位于 evidence/qwen4.json，指标全绿  ");
+      });
+      assert.equal(confirmBtn.disabled, false);
+
+      await act(async () => {
+        confirmBtn.click();
+      });
+      assert.equal(gateCalls.length, 1);
+      assert.equal(confirmBtn.disabled, true, "confirm button must disable while submitting");
+
+      await act(async () => {
+        confirmBtn.click();
+      });
+      assert.equal(gateCalls.length, 1, "double click while inflight must not duplicate submit");
+
+      assert.equal(gateCalls[0].runId, "wf_host_ver_1");
+      assert.deepEqual(gateCalls[0].body, {
+        gateId: "gate-r12",
+        choice: "re-review",
+        decidedBy: "human",
+        reason: "宿主机回执位于 evidence/qwen4.json，指标全绿",
+      });
+
+      // Resolve success
+      await act(async () => {
+        resolveGateReq(
+          new Response(
+            JSON.stringify({ ok: true, statusCode: 200, message: "已触发新一轮独立复审" }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+        await Promise.resolve();
+      });
+      assert.equal(refreshCount, 1);
+    } finally {
+      if (root) {
+        await act(async () => {
+          root!.unmount();
+        });
+      }
+      globalThis.fetch = origFetch;
+    }
+  });
+});
+
+test("WorkflowRunDetailBody shows human takeover, preserves input on 400, and refreshes on 403/404/409", async () => {
+  await withMiniDom(async (_doc, container) => {
+    const run = makeHostVerificationRun({
+      used: 3,
+      max: 3,
+      remaining: 0,
+      humanOnly: true,
+    });
+
+    let nextResponse: { status: number; body: Record<string, unknown> } = {
+      status: 400,
+      body: { ok: false, statusCode: 400, message: "回执摘要格式不完整" },
+    };
+    let fetchCount = 0;
+    let refreshCount = 0;
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      fetchCount += 1;
+      return new Response(JSON.stringify(nextResponse.body), {
+        status: nextResponse.status,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    let root: Root | null = null;
+    try {
+      root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root!.render(
+          <WorkflowRunDetailBody
+            run={run}
+            liveStageByKey={{}}
+            showOverviewHeader
+            onOpenStageSubRoom={() => {}}
+            onRefreshRuns={async () => {
+              refreshCount += 1;
+            }}
+          />,
+        );
+      });
+
+      assert.ok(container.textContent.includes("3/3"));
+      assert.ok(container.textContent.includes("主人接管"), "expected human takeover label");
+
+      const textarea = findElementsByTag(container, "textarea")[0];
+      const confirmBtn = findButtonsByText(container, "确认直接复审")[0];
+      await act(async () => {
+        setElementValue(textarea, "宿主机已完成测试 evidence/log.txt");
+      });
+
+      // 400: displays error, preserves input, no refresh, no auto-retry
+      await act(async () => {
+        confirmBtn.click();
+      });
+      assert.equal(fetchCount, 1);
+      assert.equal(refreshCount, 0);
+      assert.ok(container.textContent.includes("回执摘要格式不完整"));
+      assert.equal(textarea.value, "宿主机已完成测试 evidence/log.txt");
+
+      // 403: displays backend reason, refreshes once, no auto-retry
+      nextResponse = {
+        status: 403,
+        body: { ok: false, statusCode: 403, message: "越权或需主人接管" },
+      };
+      await act(async () => {
+        confirmBtn.click();
+      });
+      assert.equal(fetchCount, 2);
+      assert.equal(refreshCount, 1);
+      assert.ok(container.textContent.includes("越权或需主人接管"));
+
+      // 409: displays backend reason, refreshes once, preserves input on same gate, no auto-retry
+      nextResponse = {
+        status: 409,
+        body: { ok: false, statusCode: 409, message: "关口已变更或重复提交，请核对最新状态" },
+      };
+      await act(async () => {
+        confirmBtn.click();
+      });
+      assert.equal(fetchCount, 3);
+      assert.equal(refreshCount, 2);
+      assert.ok(container.textContent.includes("关口已变更或重复提交，请核对最新状态"));
+      assert.equal(textarea.value, "宿主机已完成测试 evidence/log.txt");
+
+      nextResponse = {
+        status: 404,
+        body: { ok: false, statusCode: 404, message: "未找到当前工作流" },
+      };
+      await act(async () => {
+        confirmBtn.click();
+      });
+      assert.equal(fetchCount, 4);
+      assert.equal(refreshCount, 3);
+      assert.ok(container.textContent.includes("未找到当前工作流"));
+    } finally {
+      if (root) {
+        await act(async () => {
+          root!.unmount();
+        });
+      }
+      globalThis.fetch = origFetch;
+    }
+  });
+});
+
+test("WorkflowRunDetailBody isolates evidence draft and async responses by runId + gateId", async () => {
+  await withMiniDom(async (_doc, container) => {
+    const runGate1 = makeHostVerificationRun({ runId: "wf_iso_1", gateId: "gate-r11" });
+    const runGate2 = makeHostVerificationRun({ runId: "wf_iso_1", gateId: "gate-r12" });
+
+    let resolveGate1!: (res: Response) => void;
+    let refreshCount = 0;
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      return await new Promise<Response>((resolve) => {
+        resolveGate1 = resolve;
+      });
+    }) as typeof fetch;
+
+    let root: Root | null = null;
+    try {
+      root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root!.render(
+          <WorkflowRunDetailBody
+            run={runGate1}
+            liveStageByKey={{}}
+            showOverviewHeader
+            onOpenStageSubRoom={() => {}}
+            onRefreshRuns={async () => {
+              refreshCount += 1;
+            }}
+          />,
+        );
+      });
+
+      const textarea1 = findElementsByTag(container, "textarea")[0];
+      const confirmBtn1 = findButtonsByText(container, "确认直接复审")[0];
+      await act(async () => {
+        setElementValue(textarea1, "gate-r11 的旧证据");
+      });
+      await act(async () => {
+        confirmBtn1.click();
+      });
+
+      // Switch to new gateId on the SAME runId while gate-r11 request is inflight
+      await act(async () => {
+        root!.render(
+          <WorkflowRunDetailBody
+            run={runGate2}
+            liveStageByKey={{}}
+            showOverviewHeader
+            onOpenStageSubRoom={() => {}}
+            onRefreshRuns={async () => {
+              refreshCount += 1;
+            }}
+          />,
+        );
+      });
+
+      // Draft MUST be cleared on gate switch
+      const textarea2 = findElementsByTag(container, "textarea")[0];
+      assert.equal(textarea2.value, "", "switching gateId must clear old evidence draft");
+
+      // Type new draft for gate-r12
+      await act(async () => {
+        setElementValue(textarea2, "gate-r12 的新证据");
+      });
+
+      // Resolve a 404 for the obsolete gate after switching to its replacement.
+      await act(async () => {
+        resolveGate1(
+          new Response(
+            JSON.stringify({ ok: false, statusCode: 404, message: "STALE-GATE-R11-ERROR" }),
+            { status: 404, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+        await Promise.resolve();
+      });
+
+      // Stale response from gate-r11 must be ignored completely
+      assert.equal(container.textContent.includes("STALE-GATE-R11-ERROR"), false);
+      assert.equal(refreshCount, 0);
+      assert.equal(textarea2.value, "gate-r12 的新证据");
+      const confirmBtn2 = findButtonsByText(container, "确认直接复审")[0];
+      assert.equal(confirmBtn2.disabled, false);
+    } finally {
+      if (root) {
+        await act(async () => {
+          root!.unmount();
+        });
+      }
+      globalThis.fetch = origFetch;
+    }
+  });
+});
+
+test("Ordinary review gates keep fix-all and never render host_verification hint or re-review", async () => {
+  await withMiniDom(async (_doc, container) => {
+    const ordinaryRun = makeHostVerificationRun({
+      runId: "wf_norm_1",
+      gateId: "gate-r1",
+      gateKind: "review",
+      allowedChoices: ["fix-all", "re-review", "summarize", "stop"],
+    });
+
+    let root: Root | null = null;
+    try {
+      root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root!.render(
+          <WorkflowRunDetailBody
+            run={ordinaryRun}
+            liveStageByKey={{}}
+            showOverviewHeader
+            onOpenStageSubRoom={() => {}}
+            onRefreshRuns={async () => {}}
+          />,
+        );
+      });
+
+      assert.equal(
+        container.textContent.includes("代码已就绪，仅待宿主机或外部验证证据"),
+        false,
+      );
+      assert.equal(findButtonsByText(container, "按全部问题再修一轮").length, 1);
+      assert.equal(findButtonsByText(container, "直接复审").length, 0);
+    } finally {
+      if (root) {
+        await act(async () => {
+          root!.unmount();
+        });
+      }
+    }
+  });
+});
+
+test("WorkflowBoardTab switcher shows host-verification badge and WorkflowOverviewStage collapsed card opens and focuses evidence input", async () => {
+  await withMiniDom(async (doc, container) => {
+    const hostRun = makeHostVerificationRun({
+      runId: "wf_ov_host",
+      gateId: "gate-r3",
+      task: "宿主机评测工作流",
+      used: 2,
+      max: 3,
+      remaining: 1,
+      humanOnly: false,
+    });
+    const normalGateRun = makeHostVerificationRun({
+      runId: "wf_ov_norm",
+      gateId: "gate-r1",
+      task: "常规代码审阅关口",
+      gateKind: "review",
+      humanOnly: true,
+      allowedChoices: ["fix-all", "stop"],
+    });
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ profiles: { active: "default", profiles: { default: {} } } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })) as typeof fetch;
+
+    let root: Root | null = null;
+    try {
+      // 1. Check WorkflowBoardTab run switcher hint
+      root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root!.render(
+          <WorkflowBoardTab
+            activeRoom={PROJECT_ROOM}
+            allRooms={[PROJECT_ROOM]}
+            workflowRuns={[hostRun]}
+            liveStageByKey={{}}
+            onOpenStageSubRoom={() => {}}
+            onRefreshRuns={async () => {}}
+          />,
+        );
+      });
+      const switcherBtn = findButtonsByText(container, "宿主机评测工作流")[0];
+      assert.ok(switcherBtn, "expected switcher button for host_verification run");
+      assert.ok(
+        switcherBtn.textContent.includes("待宿主验证"),
+        "expected host verification waiting badge in board run switcher",
+      );
+
+      // 2. Check WorkflowOverviewStage collapsed card hint + expand & focus evidence input
+      await act(async () => {
+        root!.render(
+          <WorkflowOverviewStage
+            workflowRuns={[hostRun, normalGateRun]}
+            liveStageByKey={{}}
+            rooms={[PROJECT_ROOM]}
+            onRefreshRuns={async () => {}}
+            onOpenProjectRoom={() => {}}
+            onOpenStageSubRoom={() => {}}
+          />,
+        );
+      });
+
+      // Collapsed card displays dedicated host verification hint and quota before expanding
+      assert.ok(container.textContent.includes("代码已就绪，仅待宿主机或外部验证证据"));
+      assert.ok(container.textContent.includes("2/3"));
+      // Normal gate keeps generic "处理关口" button; host verification gate shows dedicated button
+      assert.equal(findButtonsByText(container, "处理关口").length, 1);
+      const hostQuickBtn = findButtonsByText(container, "提交证据并复审")[0];
+      assert.ok(hostQuickBtn, "expected host verification quick action button on overview card");
+
+      // Click quick action button -> expands card and focuses evidence textarea
+      await act(async () => {
+        hostQuickBtn.click();
+      });
+
+      const evidenceTextareas = findElementsByTag(container, "textarea");
+      assert.equal(evidenceTextareas.length, 1, "expected evidence textarea after expanding");
+      assert.equal(
+        doc.activeElement,
+        evidenceTextareas[0],
+        "clicking host verification quick action must focus evidence textarea",
+      );
+      assert.equal(findButtonsByText(container, "按全部问题再修一轮").length, 0);
+    } finally {
+      if (root) {
+        await act(async () => {
+          root!.unmount();
+        });
+      }
+      globalThis.fetch = origFetch;
+    }
+  });
 });

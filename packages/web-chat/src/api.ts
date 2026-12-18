@@ -20,16 +20,20 @@ import {
   type ReviewVerdict,
   type SubRoomOrigin,
   type ThinkingEffort,
+  type WorkflowGateAuthority,
   type WorkflowGateChoice,
   type WorkflowGateDecidedBy,
   type WorkflowGateDecision,
+  type WorkflowGateKind,
   type WorkflowGateState,
   type WorkflowModelCandidate,
+  type WorkflowOperationalCounters,
   type WorkflowProfileConfig,
   type WorkflowProfilesFile,
   type WorkflowReviewFinding,
   type WorkflowReviewOutput,
   type WorkflowReviewRecord,
+  type WorkflowRunOptions,
   type WorkflowRunState,
   type WorkflowRunStatus,
   type WorkflowStageAttempt,
@@ -135,16 +139,20 @@ export type {
   ReviewVerdict,
   SubRoomOrigin,
   ThinkingEffort,
+  WorkflowGateAuthority,
   WorkflowGateChoice,
   WorkflowGateDecidedBy,
   WorkflowGateDecision,
+  WorkflowGateKind,
   WorkflowGateState,
   WorkflowModelCandidate,
+  WorkflowOperationalCounters,
   WorkflowProfileConfig,
   WorkflowProfilesFile,
   WorkflowReviewFinding,
   WorkflowReviewOutput,
   WorkflowReviewRecord,
+  WorkflowRunOptions,
   WorkflowRunState,
   WorkflowRunStatus,
   WorkflowStageAttempt,
@@ -2902,6 +2910,7 @@ export const api = {
     maxBotAutoGateRounds?: number;
     maxBotAutoHandoffRetries?: number;
     maxBotAutoLongTaskContinues?: number;
+    maxBotAutoHostReReviews?: number;
     skillMode?: "replace" | "append";
     skills?: Record<string, string[] | { available?: string[]; required?: string[] }>;
     skipFrontend?: boolean;
@@ -2919,7 +2928,7 @@ export const api = {
     runId: string,
     payload: {
       gateId: string;
-      choice: WorkflowGateChoice;
+      choice: WorkflowGateChoice | "re-review";
       decidedBy?: WorkflowGateDecidedBy;
       reason?: string;
       switchModel?: WorkflowModelCandidate;

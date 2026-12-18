@@ -45,11 +45,15 @@ import {
   type WorkflowProjectMeta,
 } from "../utils/workflow-overview-model";
 import {
+  HOST_VERIFICATION_READY_HINT_EN,
+  HOST_VERIFICATION_READY_HINT_ZH,
   STAGE_META,
   formatDurationMs,
   formatRelativeTimestamp,
   getActiveLiveStagesForRun,
+  getHostVerificationQuota,
   getLatestReviewCounts,
+  isRunWaitingHostVerification,
   runStatusBadge,
   stageStatusVisual,
   type WorkflowStageLivePatch,
@@ -117,6 +121,8 @@ const WorkflowOverviewCard = React.memo(function WorkflowOverviewCard({
 
   const needsHuman = isWorkflowNeedsHuman(run);
   const isRunningOrAuto = isWorkflowRunningOrAutoGate(run);
+  const waitingHostVerification = isRunWaitingHostVerification(run);
+  const hostQuota = waitingHostVerification ? getHostVerificationQuota(run) : null;
   const statusBadge = runStatusBadge(run.status);
   const stageRoundLabel = describeWorkflowCurrentStageAndRound(run, isZh);
   const { latestReview, p0Count, p1Count, p2Count } = getLatestReviewCounts(run);
@@ -306,10 +312,20 @@ const WorkflowOverviewCard = React.memo(function WorkflowOverviewCard({
               <button
                 type="button"
                 onClick={() => onOpenSection(run.runId, "gate")}
-                className="inline-flex h-7 items-center gap-1 rounded-lg bg-rose-600 px-2.5 text-[11px] font-medium text-white shadow-xs transition hover:bg-rose-700"
+                className={`inline-flex h-7 items-center gap-1 rounded-lg px-2.5 text-[11px] font-medium text-white shadow-xs transition ${
+                  waitingHostVerification && !needsHuman
+                    ? "bg-indigo-600 hover:bg-indigo-700"
+                    : "bg-rose-600 hover:bg-rose-700"
+                }`}
               >
                 <ShieldAlert className="h-3.5 w-3.5" />
-                {isZh ? "处理关口" : "Resolve Gate"}
+                {waitingHostVerification
+                  ? isZh
+                    ? "提交证据并复审"
+                    : "Submit Evidence & Re-review"
+                  : isZh
+                    ? "处理关口"
+                    : "Resolve Gate"}
               </button>
             )}
 
@@ -459,6 +475,36 @@ const WorkflowOverviewCard = React.memo(function WorkflowOverviewCard({
             );
           })}
         </div>
+
+        {/* Host Verification Dedicated Hint Strip */}
+        {waitingHostVerification && hostQuota && (
+          <div
+            className={`mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[11px] ${
+              hostQuota.humanTakeover
+                ? "border-rose-200/80 bg-rose-50/70 text-rose-800"
+                : "border-indigo-200/80 bg-indigo-50/70 text-indigo-800"
+            }`}
+          >
+            <div className="flex min-w-0 items-center gap-1.5">
+              <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+              <span className="font-medium">
+                {isZh ? HOST_VERIFICATION_READY_HINT_ZH : HOST_VERIFICATION_READY_HINT_EN}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5 text-[10.5px]">
+              <span className="font-mono">
+                {isZh
+                  ? `bot 自主复审 ${hostQuota.used}/${hostQuota.max}`
+                  : `bot re-review ${hostQuota.used}/${hostQuota.max}`}
+              </span>
+              {hostQuota.humanTakeover && (
+                <span className="rounded bg-rose-600 px-1.5 py-0.2 text-[10px] font-medium text-white">
+                  {isZh ? "已由主人接管" : "Human Takeover"}
+                </span>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* Real-time Active Step Strip */}
         {primaryLive && (

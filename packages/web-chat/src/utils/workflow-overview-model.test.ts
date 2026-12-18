@@ -559,3 +559,117 @@ test("mergeWorkflowStageLivePatch preserves activeStepTitle and liveText across 
   assert.equal(nextSubRoom.activeStepTitle, undefined);
   assert.equal(nextSubRoom.liveText, undefined);
 });
+
+test("host_verification gates preserve rail red-dot, status filter, priority ordering, and stage label", () => {
+  const autoHostGateRun = makeRun({
+    runId: "wf_host_auto",
+    projectRoomId: "room_a",
+    status: "waiting_gate",
+    currentStage: "review",
+    currentRound: 2,
+    updatedAt: "2026-12-18T08:00:00.000Z",
+    activeGate: makeGate({
+      gateId: "gate-r2",
+      gateKind: "host_verification" as WorkflowGateState["gateKind"],
+      reason: "仅剩宿主机验证阻塞",
+      humanOnly: false,
+      recommendedChoice: "re-review" as WorkflowGateState["recommendedChoice"],
+      allowedChoices: [
+        "re-review",
+        "summarize",
+        "stop",
+        "instruct-backend",
+      ] as WorkflowGateState["allowedChoices"],
+    }),
+  });
+
+  const humanHostGateRun = makeRun({
+    runId: "wf_host_human",
+    projectRoomId: "room_a",
+    status: "waiting_gate",
+    currentStage: "review",
+    currentRound: 5,
+    updatedAt: "2026-12-18T07:50:00.000Z",
+    activeGate: makeGate({
+      gateId: "gate-r5",
+      gateKind: "host_verification" as WorkflowGateState["gateKind"],
+      reason: "bot 自主复审额度已用尽",
+      humanOnly: true,
+      recommendedChoice: "re-review" as WorkflowGateState["recommendedChoice"],
+      allowedChoices: [
+        "re-review",
+        "summarize",
+        "stop",
+        "instruct-backend",
+      ] as WorkflowGateState["allowedChoices"],
+    }),
+  });
+
+  const finalReviewRun = makeRun({
+    runId: "wf_final_1",
+    projectRoomId: "room_a",
+    status: "awaiting_final_review",
+    currentStage: "summary",
+    currentRound: 3,
+    updatedAt: "2026-12-18T08:10:00.000Z",
+  });
+
+  const runningRun = makeRun({
+    runId: "wf_running_1",
+    projectRoomId: "room_a",
+    status: "running",
+    currentStage: "dev",
+    currentRound: 1,
+    updatedAt: "2026-12-18T08:20:00.000Z",
+  });
+
+  // Auto host_verification gate stays in running (sky dot), NOT needs_human (rose dot)
+  assert.deepEqual(computeWorkflowRailIndicator([autoHostGateRun]), {
+    tone: "running",
+    needsHumanCount: 0,
+    runningCount: 1,
+  });
+
+  // Human-only host_verification gate triggers needs_human (rose dot)
+  assert.deepEqual(computeWorkflowRailIndicator([humanHostGateRun]), {
+    tone: "needs_human",
+    needsHumanCount: 1,
+    runningCount: 0,
+  });
+
+  // Overview counts and filters match the exact same rule
+  const allRuns = [runningRun, autoHostGateRun, finalReviewRun, humanHostGateRun];
+  assert.deepEqual(computeWorkflowOverviewCounts(allRuns), {
+    all: 4,
+    needsHuman: 2,
+    running: 2,
+    paused: 0,
+    done: 0,
+    ended: 0,
+  });
+
+  const roomsById = buildRoomsByIdMap([{ id: "room_a", name: "tedcub" }]);
+  assert.deepEqual(
+    filterWorkflowRuns(allRuns, { statusFilter: "running", query: "", roomsById }).map(
+      (r) => r.runId,
+    ),
+    ["wf_running_1", "wf_host_auto"],
+  );
+  assert.deepEqual(
+    filterWorkflowRuns(allRuns, { statusFilter: "needs_human", query: "", roomsById }).map(
+      (r) => r.runId,
+    ),
+    ["wf_final_1", "wf_host_human"],
+  );
+
+  // Priority ordering: human host_verification (0) -> awaiting_final_review (1) -> auto host_verification (2) -> running (3)
+  const grouped = groupWorkflowRunsByProject(allRuns, roomsById);
+  assert.deepEqual(
+    grouped[0].runs.map((r) => r.runId),
+    ["wf_host_human", "wf_final_1", "wf_host_auto", "wf_running_1"],
+  );
+
+  // Stage label highlights host verification wait clearly
+  assert.equal(describeWorkflowCurrentStageAndRound(autoHostGateRun, true), "待宿主验证 · 第 2/5 轮");
+  assert.equal(describeWorkflowCurrentStageAndRound(humanHostGateRun, false), "Host Verification · Round 5/5");
+});
