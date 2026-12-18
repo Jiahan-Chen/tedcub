@@ -14,6 +14,10 @@ import {
   filterWorkflowRuns,
   groupWorkflowRunsByProject,
   groupWorkflowRunsByTime,
+  isWorkflowNeedsHuman,
+  isWorkflowRunningOrAutoGate,
+  mergeWorkflowRunByRevision,
+  mergeWorkflowRunsSnapshotByRevision,
   mergeWorkflowStageLivePatch,
   resolveWorkflowProjectMeta,
 } from "./workflow-overview-model";
@@ -672,4 +676,326 @@ test("host_verification gates preserve rail red-dot, status filter, priority ord
   // Stage label highlights host verification wait clearly
   assert.equal(describeWorkflowCurrentStageAndRound(autoHostGateRun, true), "待宿主验证 · 第 2/5 轮");
   assert.equal(describeWorkflowCurrentStageAndRound(humanHostGateRun, false), "Host Verification · Round 5/5");
+});
+
+test("bot_intervention gates keep quiet auto interventions out of human red-dot while escalating humanOnly to top priority", () => {
+  const autoBotInterventionRun = makeRun({
+    runId: "wf_bot_int_auto",
+    projectRoomId: "room_a",
+    status: "waiting_gate",
+    currentStage: "review",
+    currentRound: 2,
+    updatedAt: "2026-12-18T12:00:00.000Z",
+    options: {
+      skipFrontend: false,
+      skipBackend: false,
+      useWorktree: true,
+      baseRef: "main",
+      maxRounds: 5,
+      gateMode: "bot-auto",
+      ...({ maxBotInterventions: 3 } as Record<string, unknown>),
+    },
+    operationalCounters: {
+      botAutoHandoffRetriesUsed: 0,
+      botAutoLongTaskContinuesUsed: 0,
+      ...({ botInterventionsUsed: 1 } as Record<string, unknown>),
+    },
+    activeGate: makeGate({
+      gateId: "gate-intervention-r2",
+      gateKind: "bot_intervention" as WorkflowGateState["gateKind"],
+      reason: "连续停滞 2 轮，唤醒项目 bot 根因诊断",
+      humanOnly: false,
+      recommendedChoice: "re-review" as WorkflowGateState["recommendedChoice"],
+      allowedChoices: [
+        "instruct-backend",
+        "instruct-frontend",
+        "fix-all",
+        "re-review",
+        "stop",
+      ] as WorkflowGateState["allowedChoices"],
+    }),
+  });
+
+  const escalatedBotInterventionRun = makeRun({
+    runId: "wf_bot_int_human",
+    projectRoomId: "room_a",
+    status: "waiting_gate",
+    currentStage: "review",
+    currentRound: 4,
+    updatedAt: "2026-12-18T11:50:00.000Z",
+    options: {
+      skipFrontend: false,
+      skipBackend: false,
+      useWorktree: true,
+      baseRef: "main",
+      maxRounds: 5,
+      gateMode: "bot-auto",
+      ...({ maxBotInterventions: 3 } as Record<string, unknown>),
+    },
+    operationalCounters: {
+      botAutoHandoffRetriesUsed: 0,
+      botAutoLongTaskContinuesUsed: 0,
+      ...({ botInterventionsUsed: 3 } as Record<string, unknown>),
+    },
+    activeGate: makeGate({
+      gateId: "gate-intervention-r4",
+      gateKind: "bot_intervention" as WorkflowGateState["gateKind"],
+      reason: "自主干预额度已耗尽（3/3），转主人拍板",
+      humanOnly: true,
+      recommendedChoice: "fix-all",
+      allowedChoices: [
+        "instruct-backend",
+        "instruct-frontend",
+        "fix-all",
+        "re-review",
+        "stop",
+      ] as WorkflowGateState["allowedChoices"],
+    }),
+  });
+
+  const finalReviewRun = makeRun({
+    runId: "wf_final_bi",
+    projectRoomId: "room_a",
+    status: "awaiting_final_review",
+    currentStage: "summary",
+    currentRound: 3,
+    updatedAt: "2026-12-18T12:10:00.000Z",
+  });
+
+  const runningRun = makeRun({
+    runId: "wf_running_bi",
+    projectRoomId: "room_a",
+    status: "running",
+    currentStage: "repair",
+    currentRound: 2,
+    updatedAt: "2026-12-18T12:20:00.000Z",
+  });
+
+  // Non-humanOnly bot_intervention MUST NOT light up human red-dot
+  assert.equal(isWorkflowNeedsHuman(autoBotInterventionRun), false);
+  assert.equal(isWorkflowRunningOrAutoGate(autoBotInterventionRun), true);
+  assert.deepEqual(computeWorkflowRailIndicator([autoBotInterventionRun]), {
+    tone: "running",
+    needsHumanCount: 0,
+    runningCount: 1,
+  });
+
+  // Escalated humanOnly bot_intervention MUST light up human red-dot
+  assert.equal(isWorkflowNeedsHuman(escalatedBotInterventionRun), true);
+  assert.equal(isWorkflowRunningOrAutoGate(escalatedBotInterventionRun), false);
+  assert.deepEqual(computeWorkflowRailIndicator([escalatedBotInterventionRun]), {
+    tone: "needs_human",
+    needsHumanCount: 1,
+    runningCount: 0,
+  });
+
+  const allRuns = [runningRun, autoBotInterventionRun, finalReviewRun, escalatedBotInterventionRun];
+  assert.deepEqual(computeWorkflowOverviewCounts(allRuns), {
+    all: 4,
+    needsHuman: 2,
+    running: 2,
+    paused: 0,
+    done: 0,
+    ended: 0,
+  });
+
+  const roomsById = buildRoomsByIdMap([{ id: "room_a", name: "tedcub" }]);
+  assert.deepEqual(
+    filterWorkflowRuns(allRuns, { statusFilter: "running", query: "", roomsById }).map(
+      (r) => r.runId,
+    ),
+    ["wf_running_bi", "wf_bot_int_auto"],
+  );
+  assert.deepEqual(
+    filterWorkflowRuns(allRuns, { statusFilter: "needs_human", query: "", roomsById }).map(
+      (r) => r.runId,
+    ),
+    ["wf_final_bi", "wf_bot_int_human"],
+  );
+
+  // Priority: human bot_intervention (0) -> awaiting_final_review (1) -> auto bot_intervention (2) -> running (3)
+  const grouped = groupWorkflowRunsByProject(allRuns, roomsById);
+  assert.deepEqual(
+    grouped[0].runs.map((r) => r.runId),
+    ["wf_bot_int_human", "wf_final_bi", "wf_bot_int_auto", "wf_running_bi"],
+  );
+
+  // Stage label uses current = min(used + 1, max) when non-humanOnly, and used/max when escalated
+  assert.equal(
+    describeWorkflowCurrentStageAndRound(autoBotInterventionRun, true),
+    "项目 bot 诊断干预中（第 2/3 次） · 第 2/5 轮",
+  );
+  assert.equal(
+    describeWorkflowCurrentStageAndRound(autoBotInterventionRun, false),
+    "Bot Intervening (2/3) · Round 2/5",
+  );
+  assert.equal(
+    describeWorkflowCurrentStageAndRound(escalatedBotInterventionRun, true),
+    "干预已升级主人（已用 3/3 次） · 第 4/5 轮",
+  );
+  assert.equal(
+    describeWorkflowCurrentStageAndRound(escalatedBotInterventionRun, false),
+    "Escalated to Human (3/3) · Round 4/5",
+  );
+});
+
+test("mergeWorkflowRunByRevision and mergeWorkflowRunsSnapshotByRevision ignore stale revisions", () => {
+  const escalatedRev5 = makeRun({
+    runId: "wf_rev_1",
+    projectRoomId: "room_a",
+    revision: 5,
+    status: "waiting_gate",
+    activeGate: makeGate({
+      gateId: "gate-intervention-r2",
+      gateKind: "bot_intervention" as WorkflowGateState["gateKind"],
+      humanOnly: true,
+      reason: "已升级主人",
+    }),
+  });
+
+  const staleAutoRev4 = makeRun({
+    runId: "wf_rev_1",
+    projectRoomId: "room_a",
+    revision: 4,
+    status: "waiting_gate",
+    activeGate: makeGate({
+      gateId: "gate-intervention-r2",
+      gateKind: "bot_intervention" as WorkflowGateState["gateKind"],
+      humanOnly: false,
+      reason: "旧的静默事件",
+    }),
+  });
+
+  const resolvedRev6 = makeRun({
+    runId: "wf_rev_1",
+    projectRoomId: "room_a",
+    revision: 6,
+    status: "running",
+    activeGate: null,
+  });
+
+  // Stale single update must not revert escalated humanOnly gate
+  const afterStaleSingle = mergeWorkflowRunByRevision([escalatedRev5], staleAutoRev4);
+  assert.equal(afterStaleSingle[0].revision, 5);
+  assert.equal(afterStaleSingle[0].activeGate?.humanOnly, true);
+
+  // Stale snapshot must not revert escalated gate
+  const afterStaleSnapshot = mergeWorkflowRunsSnapshotByRevision([escalatedRev5], [staleAutoRev4]);
+  assert.equal(afterStaleSnapshot[0].revision, 5);
+  assert.equal(afterStaleSnapshot[0].activeGate?.humanOnly, true);
+
+  // Newer revision cleanly replaces old state
+  const afterNewer = mergeWorkflowRunByRevision(afterStaleSingle, resolvedRev6);
+  assert.equal(afterNewer[0].revision, 6);
+  assert.equal(afterNewer[0].status, "running");
+  assert.equal(afterNewer[0].activeGate, null);
+});
+
+test("mergeWorkflowRunsSnapshotByRevision preserves SSE-added runs and red-dot state when a stale HTTP snapshot arrives late", () => {
+  const newNeedsHumanRun = makeRun({
+    runId: "wf_new_sse",
+    projectRoomId: "room_a",
+    revision: 2,
+    status: "waiting_gate",
+    updatedAt: "2026-12-18T12:15:00.000Z",
+    activeGate: makeGate({
+      gateId: "gate-human-new",
+      gateKind: "bot_intervention" as WorkflowGateState["gateKind"],
+      humanOnly: true,
+      reason: "SSE 新推入的待人工处理运行",
+    }),
+  });
+
+  const oldRunRev5 = makeRun({
+    runId: "wf_old_existing",
+    projectRoomId: "room_a",
+    revision: 5,
+    status: "running",
+    updatedAt: "2026-12-18T12:14:00.000Z",
+  });
+
+  const oldRunStaleRev4 = makeRun({
+    runId: "wf_old_existing",
+    projectRoomId: "room_a",
+    revision: 4,
+    status: "running",
+    updatedAt: "2026-12-18T12:12:00.000Z",
+  });
+
+  const oldRunNewerRev6 = makeRun({
+    runId: "wf_old_existing",
+    projectRoomId: "room_a",
+    revision: 6,
+    status: "done",
+    updatedAt: "2026-12-18T12:16:00.000Z",
+  });
+
+  // 1. State after SSE pushes `new` in front of `old`, then a stale HTTP snapshot [old(rev 4)] arrives
+  const mergedWithStaleSnapshot = mergeWorkflowRunsSnapshotByRevision(
+    [newNeedsHumanRun, oldRunRev5],
+    [oldRunStaleRev4],
+  );
+  assert.deepEqual(
+    mergedWithStaleSnapshot.map((r) => r.runId),
+    ["wf_new_sse", "wf_old_existing"],
+  );
+  assert.equal(mergedWithStaleSnapshot[1].revision, 5, "stale old run must not revert newer revision");
+  assert.deepEqual(computeWorkflowRailIndicator(mergedWithStaleSnapshot), {
+    tone: "needs_human",
+    needsHumanCount: 1,
+    runningCount: 1,
+  });
+  assert.deepEqual(computeWorkflowOverviewCounts(mergedWithStaleSnapshot), {
+    all: 2,
+    needsHuman: 1,
+    running: 1,
+    paused: 0,
+    done: 0,
+    ended: 0,
+  });
+
+  // 2. Late snapshot with newer revision for `old` still preserves SSE-added `new`
+  const mergedWithNewerOld = mergeWorkflowRunsSnapshotByRevision(
+    [newNeedsHumanRun, oldRunRev5],
+    [oldRunNewerRev6],
+  );
+  assert.deepEqual(
+    mergedWithNewerOld.map((r) => r.runId),
+    ["wf_new_sse", "wf_old_existing"],
+  );
+  assert.equal(mergedWithNewerOld[1].revision, 6);
+  assert.equal(mergedWithNewerOld[1].status, "done");
+  assert.deepEqual(computeWorkflowRailIndicator(mergedWithNewerOld), {
+    tone: "needs_human",
+    needsHumanCount: 1,
+    runningCount: 0,
+  });
+
+  // 3. Empty late HTTP snapshot must not wipe SSE-added runs
+  const mergedWithEmptySnapshot = mergeWorkflowRunsSnapshotByRevision([newNeedsHumanRun], []);
+  assert.deepEqual(
+    mergedWithEmptySnapshot.map((r) => r.runId),
+    ["wf_new_sse"],
+  );
+
+  // 4. Same revision falls back to updatedAt timestamp comparison
+  const sameRevNewerTs = makeRun({
+    runId: "wf_ts_tie",
+    projectRoomId: "room_a",
+    revision: 3,
+    status: "waiting_gate",
+    updatedAt: "2026-12-18T12:20:00.000Z",
+    activeGate: makeGate({ gateId: "g-newer", humanOnly: true }),
+  });
+  const sameRevOlderTs = makeRun({
+    runId: "wf_ts_tie",
+    projectRoomId: "room_a",
+    revision: 3,
+    status: "running",
+    updatedAt: "2026-12-18T12:18:00.000Z",
+    activeGate: null,
+  });
+  const mergedSameRev = mergeWorkflowRunsSnapshotByRevision([sameRevNewerTs], [sameRevOlderTs]);
+  assert.equal(mergedSameRev[0].status, "waiting_gate");
+  assert.equal(mergedSameRev[0].activeGate?.gateId, "g-newer");
 });

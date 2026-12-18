@@ -8,10 +8,17 @@ import {
 } from "lucide-react";
 import type {
   FindingCategory,
+  WorkflowBotInterventionRecord,
+  WorkflowBotInterventionTrigger,
+  WorkflowBotInterventionVerification,
+  WorkflowContractMirrorRecord,
   WorkflowGateAuthority,
   WorkflowGateChoice,
   WorkflowGateKind,
   WorkflowGateState,
+  WorkflowInterventionEdit,
+  WorkflowInterventionRole,
+  WorkflowInterventionTests,
   WorkflowLongTaskRecord,
   WorkflowOperationalCounters,
   WorkflowReviewFinding,
@@ -89,7 +96,10 @@ export function formatRelativeTimestamp(
   return `${mm}-${dd} ${hh}:${mi}`;
 }
 
-export function runStatusBadge(status: WorkflowRunState["status"]): {
+export function runStatusBadge(
+  status: WorkflowRunState["status"],
+  activeGate?: WorkflowGateState | null,
+): {
   label: string;
   className: string;
 } {
@@ -97,6 +107,14 @@ export function runStatusBadge(status: WorkflowRunState["status"]): {
     case "running":
       return { label: "执行中", className: "bg-sky-50 text-sky-700 border-sky-200" };
     case "waiting_gate":
+      if (isBotInterventionGate(activeGate)) {
+        const isHumanOnly = Boolean(
+          activeGate?.humanOnly || activeGate?.authority?.mustEscalateToHuman,
+        );
+        return isHumanOnly
+          ? { label: "干预已升级", className: "bg-rose-50 text-rose-700 border-rose-200" }
+          : { label: "Bot 干预中", className: "bg-sky-50 text-sky-700 border-sky-200" };
+      }
       return { label: "待关口决策", className: "bg-rose-50 text-rose-700 border-rose-200" };
     case "awaiting_final_review":
       return { label: "待提交前总审", className: "bg-amber-50 text-amber-800 border-amber-200" };
@@ -199,8 +217,11 @@ export function getLatestReviewCounts(run: WorkflowRunState): {
   return { latestReview, p0Count, p1Count, p2Count };
 }
 
-export type WorkflowGateKindCompat = WorkflowGateKind | "host_verification";
-export type WorkflowGateChoiceCompat = WorkflowGateChoice | "re-review";
+export type WorkflowGateKindCompat =
+  | WorkflowGateKind
+  | "host_verification"
+  | "bot_intervention";
+export type WorkflowGateChoiceCompat = WorkflowGateChoice | "re-review" | "escalate";
 export type FindingCategoryCompat = FindingCategory | "environment_blocker";
 
 export const HOST_VERIFICATION_READY_HINT_ZH = "代码已就绪，仅待宿主机或外部验证证据";
@@ -215,6 +236,15 @@ export interface HostVerificationQuotaInfo {
   humanTakeover: boolean;
 }
 
+export interface BotInterventionQuotaInfo {
+  used: number;
+  max: number;
+  remaining: number;
+  current: number;
+  exhausted: boolean;
+  humanTakeover: boolean;
+}
+
 export function isHostVerificationGate(
   gate: WorkflowGateState | null | undefined,
 ): boolean {
@@ -222,8 +252,19 @@ export function isHostVerificationGate(
   return kind === "host_verification";
 }
 
+export function isBotInterventionGate(
+  gate: WorkflowGateState | null | undefined,
+): boolean {
+  const kind = gate?.gateKind as WorkflowGateKindCompat | undefined;
+  return kind === "bot_intervention";
+}
+
 export function isRunWaitingHostVerification(run: WorkflowRunState): boolean {
   return run.status === "waiting_gate" && isHostVerificationGate(run.activeGate);
+}
+
+export function isRunWaitingBotIntervention(run: WorkflowRunState): boolean {
+  return run.status === "waiting_gate" && isBotInterventionGate(run.activeGate);
 }
 
 export function isEnvironmentBlockerFinding(finding: WorkflowReviewFinding): boolean {
@@ -238,6 +279,9 @@ export function getGateAllowedChoices(
   const raw: ReadonlyArray<WorkflowGateChoiceCompat> = gate.allowedChoices;
   if (isHostVerificationGate(gate)) {
     return raw.filter((choice) => choice !== "fix-all");
+  }
+  if (isBotInterventionGate(gate)) {
+    return raw.filter((choice) => choice !== "summarize");
   }
   return raw.filter((choice) => choice !== "re-review");
 }
@@ -254,6 +298,30 @@ type HostVerificationCounterFields = {
 
 type HostVerificationOptionFields = {
   maxBotAutoHostReReviews?: number;
+};
+
+type BotInterventionAuthorityFields = {
+  botInterventionsUsed?: number;
+  maxBotInterventions?: number;
+  botInterventionsRemaining?: number;
+};
+
+type BotInterventionCounterFields = {
+  botInterventionsUsed?: number;
+};
+
+type BotInterventionOptionFields = {
+  maxBotInterventions?: number;
+};
+
+type BotInterventionGateFields = {
+  interventionTriggers?: WorkflowBotInterventionTrigger[];
+  rootCauseReport?: string;
+};
+
+type BotInterventionRunFields = {
+  botInterventions?: WorkflowBotInterventionRecord[];
+  contractMirrors?: WorkflowContractMirrorRecord[];
 };
 
 function normalizeNonNegativeInt(val: unknown): number | null {
@@ -294,6 +362,234 @@ export function getHostVerificationQuota(run: WorkflowRunState): HostVerificatio
     exhausted,
     humanTakeover,
   };
+}
+
+export function getBotInterventionQuota(run: WorkflowRunState): BotInterventionQuotaInfo {
+  const authority: (WorkflowGateAuthority & BotInterventionAuthorityFields) | undefined =
+    run.activeGate?.authority;
+  const counters: (WorkflowOperationalCounters & BotInterventionCounterFields) | undefined =
+    run.operationalCounters;
+  const options: (WorkflowRunOptions & BotInterventionOptionFields) | undefined = run.options;
+
+  const max =
+    normalizeNonNegativeInt(authority?.maxBotInterventions) ??
+    normalizeNonNegativeInt(options?.maxBotInterventions) ??
+    3;
+  const used =
+    normalizeNonNegativeInt(authority?.botInterventionsUsed) ??
+    normalizeNonNegativeInt(counters?.botInterventionsUsed) ??
+    0;
+  const remaining =
+    normalizeNonNegativeInt(authority?.botInterventionsRemaining) ??
+    Math.max(0, max - used);
+  const current = max > 0 ? Math.min(used + 1, max) : 0;
+
+  const humanTakeover = Boolean(
+    run.activeGate?.humanOnly || authority?.mustEscalateToHuman,
+  );
+  const exhausted = max === 0 || remaining === 0 || used >= max;
+
+  return {
+    used,
+    max,
+    remaining,
+    current,
+    exhausted,
+    humanTakeover,
+  };
+}
+
+export function formatBotInterventionBadgeLabel(
+  quota: BotInterventionQuotaInfo,
+  isZh: boolean = true,
+): string {
+  if (quota.humanTakeover) {
+    return isZh
+      ? `干预已升级主人（已用 ${quota.used}/${quota.max} 次）`
+      : `Escalated to Human (${quota.used}/${quota.max} used)`;
+  }
+  if (quota.max > 0 && !quota.exhausted) {
+    return isZh
+      ? `项目 bot 诊断干预中（第 ${quota.current}/${quota.max} 次）`
+      : `Bot Intervening (${quota.current}/${quota.max})`;
+  }
+  return isZh ? "项目 bot 诊断干预中" : "Bot Intervening";
+}
+
+export function getBotInterventions(run: WorkflowRunState): WorkflowBotInterventionRecord[] {
+  const records = (run as WorkflowRunState & BotInterventionRunFields).botInterventions;
+  return Array.isArray(records) ? records : [];
+}
+
+export function getGateInterventionVerification(
+  run: WorkflowRunState,
+  gateId?: string | null,
+): WorkflowBotInterventionVerification | null {
+  const targetGateId = gateId ?? run.activeGate?.gateId ?? null;
+  if (!targetGateId) return null;
+  const record = getBotInterventions(run).find((item) => item.gateId === targetGateId);
+  return record?.verification ?? null;
+}
+
+export function isInterventionVerificationPassed(
+  verification: WorkflowBotInterventionVerification | null | undefined,
+): verification is WorkflowBotInterventionVerification {
+  return Boolean(
+    verification &&
+      verification.status === "passed" &&
+      Array.isArray(verification.files) &&
+      verification.files.length > 0 &&
+      Array.isArray(verification.checks) &&
+      verification.checks.length > 0 &&
+      verification.checks.every((check) => check.passed && check.testsPassed > 0),
+  );
+}
+
+export function getActiveInterventionWorktreeRoles(
+  run: WorkflowRunState,
+): WorkflowInterventionRole[] {
+  if (!run.options?.useWorktree) return [];
+  const roles: WorkflowInterventionRole[] = [];
+  if (run.worktrees?.backend?.status === "active") roles.push("backend");
+  if (run.worktrees?.frontend?.status === "active") roles.push("frontend");
+  return roles;
+}
+
+const NODE_TEST_FILE_PATTERN = /\.(?:test|spec)\.(?:[cm]?[jt]s|[jt]sx)$/;
+
+export function parseInterventionTestFileList(raw: string): string[] {
+  const seen = new Set<string>();
+  const files: string[] = [];
+  for (const part of raw.split(/[\n,]+/)) {
+    const trimmed = part.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    files.push(trimmed);
+  }
+  return files;
+}
+
+export function validateInterventionPrepareInput(input: {
+  edits: readonly WorkflowInterventionEdit[];
+  testsRaw: Record<WorkflowInterventionRole, string>;
+  activeRoles: readonly WorkflowInterventionRole[];
+}):
+  | {
+      ok: true;
+      edits: WorkflowInterventionEdit[];
+      tests: WorkflowInterventionTests;
+    }
+  | { ok: false; error: string } {
+  if (input.activeRoles.length === 0) {
+    return {
+      ok: false,
+      error: "当前运行没有活跃的隔离工作树，无法执行受控直接替换，请选择定向返修。",
+    };
+  }
+  if (!Array.isArray(input.edits) || input.edits.length === 0 || input.edits.length > 8) {
+    return { ok: false, error: "受控直接修复需要 1 至 8 项文件替换。" };
+  }
+  const normalizedEdits: WorkflowInterventionEdit[] = [];
+  const touchedRoles = new Set<WorkflowInterventionRole>();
+  for (let i = 0; i < input.edits.length; i += 1) {
+    const edit = input.edits[i];
+    const indexLabel = `第 ${i + 1} 项替换`;
+    if (edit.role !== "backend" && edit.role !== "frontend") {
+      return { ok: false, error: `${indexLabel}的角色无效。` };
+    }
+    if (!input.activeRoles.includes(edit.role)) {
+      return {
+        ok: false,
+        error: `${indexLabel}目标端（${edit.role}）当前没有活跃的隔离工作树。`,
+      };
+    }
+    const file = edit.file.trim();
+    if (!file) {
+      return { ok: false, error: `${indexLabel}缺少仓库内相对文件路径。` };
+    }
+    if (!edit.before.length) {
+      return { ok: false, error: `${indexLabel}的待替换原文本不能为空。` };
+    }
+    if (edit.before === edit.after) {
+      return { ok: false, error: `${indexLabel}的替换后文本必须与原文本不同。` };
+    }
+    if (edit.before.length + edit.after.length > 128_000) {
+      return { ok: false, error: `${indexLabel}的文本长度超出 128,000 字符上限。` };
+    }
+    touchedRoles.add(edit.role);
+    normalizedEdits.push({
+      role: edit.role,
+      file,
+      before: edit.before,
+      after: edit.after,
+    });
+  }
+
+  const tests: WorkflowInterventionTests = {};
+  for (const role of touchedRoles) {
+    const files = parseInterventionTestFileList(input.testsRaw[role] || "");
+    if (files.length === 0 || files.length > 8) {
+      return {
+        ok: false,
+        error: `${role === "backend" ? "后端" : "前端"}端需要填写 1 至 8 个定向测试文件路径。`,
+      };
+    }
+    const invalidFile = files.find((file) => !NODE_TEST_FILE_PATTERN.test(file));
+    if (invalidFile) {
+      return {
+        ok: false,
+        error: `定向测试文件无效（仅接受 .test/.spec 的 js/ts/jsx/tsx 文件）：${invalidFile}`,
+      };
+    }
+    tests[role] = files;
+  }
+
+  return { ok: true, edits: normalizedEdits, tests };
+}
+
+export function getContractMirrors(run: WorkflowRunState): WorkflowContractMirrorRecord[] {
+  const records = (run as WorkflowRunState & BotInterventionRunFields).contractMirrors;
+  return Array.isArray(records) ? records : [];
+}
+
+export function getGateInterventionTriggers(
+  gate: WorkflowGateState | null | undefined,
+): WorkflowBotInterventionTrigger[] {
+  const triggers = (gate as (WorkflowGateState & BotInterventionGateFields) | null | undefined)
+    ?.interventionTriggers;
+  return Array.isArray(triggers) ? triggers : [];
+}
+
+export function getGateRootCauseReport(
+  gate: WorkflowGateState | null | undefined,
+): string | null {
+  const report = (gate as (WorkflowGateState & BotInterventionGateFields) | null | undefined)
+    ?.rootCauseReport;
+  return typeof report === "string" && report.trim() ? report.trim() : null;
+}
+
+export function formatBotInterventionTriggerLabel(
+  trigger: WorkflowBotInterventionTrigger,
+  isZh: boolean = true,
+): string {
+  switch (trigger) {
+    case "stagnant":
+      return isZh ? "连续停滞" : "Stagnant";
+    case "persistent_blocker":
+      return isZh ? "同位久修未消" : "Persistent Blocker";
+    case "consecutive_regressions":
+      return isZh ? "连续真回归" : "Consecutive Regressions";
+    case "auto_round_threshold":
+      return isZh ? "达到干预预警轮次" : "Auto Round Threshold";
+    case "manual_pause":
+      return isZh ? "Bot 主动暂停介入" : "Manual Pause";
+    case "quota_exhausted":
+      return isZh ? "干预额度耗尽" : "Quota Exhausted";
+    case "security_overreach":
+      return isZh ? "安全越权拦截" : "Security Overreach";
+    default:
+      return String(trigger);
+  }
 }
 
 export type WorkflowLongTaskIsolationModeCompat = "bwrap" | "host-native";
