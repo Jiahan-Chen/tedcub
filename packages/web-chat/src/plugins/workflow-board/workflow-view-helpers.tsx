@@ -12,6 +12,7 @@ import type {
   WorkflowGateChoice,
   WorkflowGateKind,
   WorkflowGateState,
+  WorkflowLongTaskRecord,
   WorkflowOperationalCounters,
   WorkflowReviewFinding,
   WorkflowReviewRecord,
@@ -292,6 +293,42 @@ export function getHostVerificationQuota(run: WorkflowRunState): HostVerificatio
     remaining,
     exhausted,
     humanTakeover,
+  };
+}
+
+export type WorkflowLongTaskIsolationModeCompat = "bwrap" | "host-native";
+
+type LongTaskIsolationFields = {
+  isolationMode?: WorkflowLongTaskIsolationModeCompat;
+};
+
+export function getLongTaskIsolationMode(
+  task: WorkflowLongTaskRecord,
+): WorkflowLongTaskIsolationModeCompat {
+  const mode = (task as WorkflowLongTaskRecord & LongTaskIsolationFields).isolationMode;
+  return mode === "host-native" ? "host-native" : "bwrap";
+}
+
+export function longTaskIsolationBadge(task: WorkflowLongTaskRecord): {
+  mode: WorkflowLongTaskIsolationModeCompat;
+  label: string;
+  className: string;
+  title: string;
+} {
+  const mode = getLongTaskIsolationMode(task);
+  if (mode === "host-native") {
+    return {
+      mode,
+      label: "宿主机直跑",
+      className: "bg-amber-100 text-amber-800",
+      title: "隔离模式：宿主机直跑 (host-native)",
+    };
+  }
+  return {
+    mode,
+    label: "bwrap 沙盒",
+    className: "bg-slate-100 text-slate-600",
+    title: "隔离模式：bwrap 沙盒 (bwrap)",
   };
 }
 
