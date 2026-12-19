@@ -18,6 +18,7 @@ import html
 import json
 import mimetypes
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -74,6 +75,25 @@ def resolve_app_version_build(prototype_root: str | None) -> tuple[str, str]:
         "0.1.0" if version.startswith("__TEDCUB_") else version,
         "dev" if build.startswith("__TEDCUB_") else build,
     )
+
+
+def is_stale_dist_shell(current_file: str | Path, prototype_root: str | Path | None) -> bool:
+    """Compare a dist/linux shell with the source, ignoring build metadata."""
+    if not prototype_root:
+        return False
+    try:
+        current_path = Path(current_file).resolve()
+        if current_path.parent.parts[-2:] != ("dist", "linux"):
+            return False
+        source_path = (Path(prototype_root) / "shells/linux/tedcub_linux_shell.py").resolve()
+        if current_path == source_path:
+            return False
+        current = current_path.read_text(encoding="utf-8")
+        source = source_path.read_text(encoding="utf-8")
+    except (OSError, RuntimeError, ValueError):
+        return False
+    metadata_line = re.compile(r"(?m)^APP_(?:VERSION|BUILD)[ \t]*=(?!=)[^\n]*\n?")
+    return metadata_line.sub("", current) != metadata_line.sub("", source)
 
 
 def get_log_dir() -> Path:
@@ -297,6 +317,9 @@ class TedcubLinuxShell:
         self.prototype_root = find_prototype_root()
         self.app_version, self.app_build = resolve_app_version_build(self.prototype_root)
         self.app_path = str(Path(__file__).resolve())
+        log_shell(f"Linux shell entry={self.app_path} v{self.app_version} (build {self.app_build})")
+        if is_stale_dist_shell(self.app_path, self.prototype_root):
+            log_shell("WARNING: Dist Linux shell differs from source. Run bash shells/linux/build-app.sh --skip-js")
         self.is_dev_mode = bool(
             self.prototype_root
             and (Path(self.prototype_root) / "packages" / "server" / "src" / "index.ts").is_file()
@@ -799,7 +822,7 @@ class TedcubLinuxShell:
             WebKit2.PolicyError.FRAME_LOAD_INTERRUPTED_BY_POLICY_CHANGE,
         ):
             return True
-        if not failing_uri.startswith(("http://127.0.0.1", "http://localhost")):
+        if not self._is_app_entry_uri(failing_uri):
             return False
         log_shell(f"Load failed for {failing_uri}: {error}")
         self.show_splash(

@@ -1,8 +1,10 @@
 import importlib.util
+import os
 import sys
 import unittest
 from enum import Enum, auto
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -228,6 +230,55 @@ class NavigationPolicyTests(unittest.TestCase):
         self.assertTrue(handled)
         show_splash.assert_not_called()
 
+    def test_non_entry_load_failures_do_not_show_retry(self):
+        error = Mock()
+        error.matches.return_value = False
+        for uri in (
+            "http://127.0.0.1:18791/", "http://localhost:8000/",
+            RAW_URL, UPLOAD_URL, LOCAL_PATH, EXTERNAL_URL,
+            "http://127.0.0.1:invalid/", "http://127.0.0.1.example.org:3789/",
+        ):
+            with (
+                self.subTest(uri=uri),
+                patch.object(self.shell, "show_splash") as show_splash,
+                patch.object(shell_module, "log_shell") as log,
+                patch.object(shell_module, "get_log_dir", return_value=Path("/unused")),
+            ):
+                self.assertFalse(self.shell._on_load_failed(self.shell.webview, None, uri, error))
+                show_splash.assert_not_called()
+                log.assert_not_called()
+
+    def test_entry_load_failures_show_retry(self):
+        error = Mock()
+        error.matches.return_value = False
+        for target, uri in (
+            (APP_URL, APP_URL),
+            (APP_URL, APP_URL + "index.html?room=1#chat"),
+            ("https://tedcub.example/app/", "https://tedcub.example:443/app/#room"),
+        ):
+            self.shell.target_url = target
+            with (
+                self.subTest(uri=uri),
+                patch.object(self.shell, "show_splash") as show_splash,
+                patch.object(shell_module, "log_shell") as log,
+                patch.object(shell_module, "get_log_dir", return_value=Path("/unused")),
+            ):
+                self.assertTrue(self.shell._on_load_failed(self.shell.webview, None, uri, error))
+                show_splash.assert_called_once()
+                self.assertTrue(show_splash.call_args.kwargs["show_retry"])
+                log.assert_called_once()
+
+    def test_load_failures_from_old_webview_or_retry_uri_are_ignored(self):
+        error = Mock()
+        error.matches.return_value = False
+        with patch.object(self.shell, "show_splash") as show_splash:
+            self.assertTrue(self.shell._on_load_failed(Mock(), None, APP_URL, error))
+            self.assertTrue(
+                self.shell._on_load_failed(self.shell.webview, None, shell_module.RETRY_URI, error)
+            )
+        error.matches.assert_not_called()
+        show_splash.assert_not_called()
+
     def test_web_process_recovery_reloads_only_an_app_entry(self):
         configured_app = "https://tedcub.example/app/"
         self.shell.target_url = configured_app
@@ -246,6 +297,81 @@ class NavigationPolicyTests(unittest.TestCase):
                     self.shell._on_web_process_terminated(self.shell.webview, "crashed")
                 self.shell._reload_once()
                 self.shell.webview.load_uri.assert_called_once_with(expected)
+
+
+class ShellEntryTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.source = self.root / "shells/linux/tedcub_linux_shell.py"
+        self.dist = self.root / "dist/linux/tedcub_linux_shell.py"
+        self.source.parent.mkdir(parents=True)
+        self.dist.parent.mkdir(parents=True)
+        self.source.write_text(
+            'APP_VERSION = "0.1.0"\nAPP_BUILD = "dev"\nPORT = 3789\n', encoding="utf-8"
+        )
+        self.dist.write_text(
+            'APP_VERSION = "0.1.36"\nAPP_BUILD = "044"\nPORT = 3789\n', encoding="utf-8"
+        )
+
+    def test_stale_check_ignores_version_and_build(self):
+        self.assertFalse(shell_module.is_stale_dist_shell(self.dist, self.root))
+
+    def test_stale_check_detects_code_differences(self):
+        self.dist.write_text(
+            'APP_VERSION = "0.1.36"\nAPP_BUILD = "044"\nPORT = 18791\n', encoding="utf-8"
+        )
+        self.assertTrue(shell_module.is_stale_dist_shell(self.dist, self.root))
+
+    def test_stale_check_keeps_assignments_inside_functions(self):
+        for entry, value in ((self.source, "source"), (self.dist, "dist")):
+            with entry.open("a", encoding="utf-8") as script:
+                script.write(f"def get_build():\n    APP_BUILD = {value!r}\n    return APP_BUILD\n")
+        self.assertTrue(shell_module.is_stale_dist_shell(self.dist, self.root))
+
+    def test_stale_check_skips_source_and_unavailable_files(self):
+        self.assertFalse(shell_module.is_stale_dist_shell(self.source, self.root))
+        self.assertFalse(shell_module.is_stale_dist_shell(self.dist, None))
+        self.assertFalse(shell_module.is_stale_dist_shell(self.dist, self.root / "missing"))
+        self.dist.write_bytes(b"\xff")
+        self.assertFalse(shell_module.is_stale_dist_shell(self.dist, self.root))
+        with patch.object(Path, "read_text", side_effect=PermissionError):
+            self.assertFalse(shell_module.is_stale_dist_shell(self.dist, self.root))
+
+    def test_startup_writes_entry_version_and_warning_once_to_shell_log(self):
+        self.dist.write_text("PORT = 18791\n", encoding="utf-8")
+        (self.root / "package.json").write_text(
+            '{"version": "0.1.36", "tedcubBuild": "044"}', encoding="utf-8"
+        )
+        server = self.root / "packages/server/src/index.ts"
+        server.parent.mkdir(parents=True)
+        server.touch()
+
+        for entry in (self.source, self.dist):
+            with self.subTest(entry=entry):
+                state = self.root / f"state-{entry.parent.parent.name}"
+                with (
+                    patch.dict(os.environ, {
+                        "XDG_STATE_HOME": str(state),
+                        "TEDCUB_PROTOTYPE_DIR": str(self.root),
+                    }),
+                    patch.object(shell_module, "__file__", str(entry)),
+                    patch.object(
+                        shell_module.TedcubLinuxShell, "_create_webview", return_value=(Mock(), Mock())
+                    ),
+                    patch.object(shell_module.threading, "Thread"),
+                ):
+                    shell = shell_module.TedcubLinuxShell(port=3789)
+                    shell.start()
+                    shell.start()
+
+                log = (state / "tedcub/logs/shell.log").read_text(encoding="utf-8")
+                self.assertEqual(log.count("Linux shell entry="), 1)
+                self.assertIn(f"Linux shell entry={entry.resolve()} v0.1.36 (build 044)", log)
+                self.assertEqual(log.count("WARNING"), int(entry == self.dist))
+                if entry == self.dist:
+                    self.assertIn("bash shells/linux/build-app.sh --skip-js", log)
 
 
 if __name__ == "__main__":
