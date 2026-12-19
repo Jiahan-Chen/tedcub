@@ -50,6 +50,7 @@ export type QuotaResetErrorCode =
   | "reset_in_progress"
   | "not_found"
   | "no_reset_cards"
+  | "missing_account"
   | "timeout"
   | "unavailable"
   | "reset_failed";
@@ -156,7 +157,7 @@ function resetsFrom(raw: unknown): QuotaResets | undefined {
   });
   const rawCount = finite(row.count);
   const count = rawCount !== undefined ? Math.floor(rawCount) : cards.length;
-  if (count <= 0) return undefined;
+  if (count <= 0) return rawCount !== undefined ? { count: 0, cards: [] } : undefined;
   const until = date(row.until ?? row.expiresAt ?? row.expires_at) ?? cards.find((c) => c.until)?.until;
   return { count, ...(until ? { until } : {}), cards };
 }
@@ -166,7 +167,7 @@ function hasWindowMetrics(window: QuotaWindow): boolean {
 }
 
 function hasQuotaPayload(entry: QuotaEntry): boolean {
-  return entry.balance !== undefined || entry.windows.some(hasWindowMetrics) || Boolean(entry.resets && entry.resets.count > 0);
+  return entry.balance !== undefined || entry.windows.some(hasWindowMetrics) || entry.resets !== undefined;
 }
 
 function staleEntry(entry: QuotaEntry, readError: QuotaError): QuotaEntry {
@@ -217,7 +218,7 @@ export function parseMagpieQuotas(stdout: string): QuotaEntry[] {
   const entries = raw.flatMap((value) => {
     const entry = entryFrom(value, "magpie");
     if (!entry) return [];
-    if (entry.readError || entry.windows.length > 0 || entry.balance !== undefined || (entry.resets && entry.resets.count > 0)) return entry;
+    if (entry.readError || entry.windows.length > 0 || entry.balance !== undefined || entry.resets !== undefined) return entry;
     const row = record(value);
     // OpenCode Zen Free is a known subscription without quota windows.
     const knownFreeSubscription = entry.id === "opencode-zen-free" && entry.kind === "subscription";
@@ -231,6 +232,28 @@ export function parseMagpieQuotas(stdout: string): QuotaEntry[] {
 interface MagpieResetTarget {
   provider: string;
   account?: string;
+  ambiguousProvider?: boolean;
+  codexCardCount?: number;
+}
+
+function buildMagpieResetArgs(target: MagpieResetTarget, cardIndex?: number): string[] {
+  const args = ["quota", "reset"];
+  const { provider, account, ambiguousProvider } = target;
+  if (provider === "codex") {
+    if (!account && ambiguousProvider) {
+      throw new QuotaResetError(
+        "missing_account", 400, "Codex account identifier is required when multiple accounts exist",
+      );
+    }
+    if (account) args.push(account);
+  } else {
+    args.push(account ? `${provider}/${account}` : provider);
+  }
+  if (cardIndex !== undefined && (provider === "codex" || cardIndex > 1)) {
+    args.push("--card", String(cardIndex));
+  }
+  args.push("--yes");
+  return args;
 }
 
 function extractMagpieResetTargets(stdout: string): Map<string, MagpieResetTarget> {
@@ -243,25 +266,32 @@ function extractMagpieResetTargets(stdout: string): Map<string, MagpieResetTarge
   }
   if (!Array.isArray(raw)) return targets;
   const providerCounts = new Map<string, number>();
-  const parsedRows: Array<{ provider: string; pin?: string; account?: string }> = [];
+  const parsedRows: Array<MagpieResetTarget & { pin?: string }> = [];
   for (const value of raw) {
     const row = record(value);
     const provider = label(row.id ?? row.provider ?? row.providerId);
     if (!provider || !/^[a-z0-9][a-z0-9_-]{0,48}$/.test(provider)) continue;
     const pin = pinValue(row.pin);
     const rawUser = typeof (row.user ?? row.account) === "string" ? String(row.user ?? row.account).trim() : "";
-    // Exclude placeholder strings like "Signed in" or masked accounts, and reject newlines/control chars.
-    const account = rawUser && rawUser !== "Signed in" && !/^[•*]+$/.test(rawUser) && !/[\r\n\0]/.test(rawUser) && rawUser.length <= 128
+    // Exclude placeholders, masked accounts, control characters and CLI options.
+    const account = rawUser && rawUser !== "Signed in" && !/^[•*]+$/.test(rawUser)
+      && !/[\r\n\0]/.test(rawUser) && !/^-/.test(rawUser) && rawUser.length <= 128
       ? rawUser : undefined;
+    // Bind the card count to the CLI row before cached quota data can be merged in.
+    const quota = provider === "codex" ? entryFrom(row, "magpie") : undefined;
+    const codexCardCount = quota && !quota.stale && hasQuotaPayload(quota) ? quota.resets?.count ?? 0 : undefined;
     providerCounts.set(provider, (providerCounts.get(provider) ?? 0) + 1);
-    parsedRows.push({ provider, pin, account });
+    parsedRows.push({ provider, pin, account, codexCardCount });
   }
-  for (const item of parsedRows) {
-    const target: MagpieResetTarget = { provider: item.provider, ...(item.account ? { account: item.account } : {}) };
-    if (item.pin) targets.set(item.pin, target);
-    if ((providerCounts.get(item.provider) ?? 0) === 1) {
-      targets.set(item.provider, target);
-    }
+  for (const { pin, ...item } of parsedRows) {
+    const ambiguousProvider = (providerCounts.get(item.provider) ?? 0) > 1;
+    const target = { ...item, ambiguousProvider };
+    if (pin) targets.set(pin, target);
+    if (!ambiguousProvider) targets.set(item.provider, target);
+  }
+  if ((providerCounts.get("codex") ?? 0) > 1) {
+    // Reject the bare provider key before it can fall back to the first entry's pin.
+    targets.set("codex", { provider: "codex", ambiguousProvider: true });
   }
   return targets;
 }
@@ -358,7 +388,13 @@ export class QuotaMonitor {
       if (state.asOf && Date.now() - Date.parse(state.asOf) >= TTL_MS) sources[source] = { ...state, stale: true };
     }
     return {
-      entries: this.entries.map((entry) => sources[entry.source].stale ? { ...entry, stale: true } : entry),
+      entries: this.entries.map((entry) => {
+        const sourceStale = sources[entry.source].stale;
+        if (entry.source === "magpie" && entry.id === "codex" && (entry.stale || sourceStale) && entry.resets) {
+          return { ...entry, stale: true, resets: undefined };
+        }
+        return sourceStale ? { ...entry, stale: true } : entry;
+      }),
       sources,
       refreshing: this.pending.size > 0,
       refreshingSources: [...this.pending.keys()],
@@ -419,33 +455,40 @@ export class QuotaMonitor {
     const task = (async (): Promise<QuotaResetResult> => {
       const findEntry = () =>
         this.entries.find((entry) => entry.source === "magpie" && (entry.pin === targetKey || entry.id === targetKey));
+      const findTarget = (entry?: QuotaEntry) => {
+        const target = this.resetTargets.get(targetKey);
+        if (entry?.id === "codex") {
+          if (target?.provider !== "codex") return undefined;
+          if (target.ambiguousProvider && !target.account) return target;
+          const { stale, asOf } = this.sources.magpie;
+          if (stale || !asOf || Date.now() - Date.parse(asOf) >= TTL_MS) return undefined;
+          return target.codexCardCount === undefined ? undefined : target;
+        }
+        return target ?? (entry?.pin ? this.resetTargets.get(entry.pin) : undefined)
+          ?? (entry ? this.resetTargets.get(entry.id) : undefined);
+      };
 
       let entry = findEntry();
-      let target = this.resetTargets.get(targetKey) ?? (entry?.pin ? this.resetTargets.get(entry.pin) : undefined) ?? (entry ? this.resetTargets.get(entry.id) : undefined);
+      let target = findTarget(entry);
 
       // On cold boot from disk snapshot, refresh Magpie once so we have the real account target and live card count.
       if (!entry || !target) {
         await this.refresh("magpie");
         entry = findEntry();
-        target = this.resetTargets.get(targetKey) ?? (entry?.pin ? this.resetTargets.get(entry.pin) : undefined) ?? (entry ? this.resetTargets.get(entry.id) : undefined);
+        target = findTarget(entry);
       }
 
       if (!entry || !target) {
         throw new QuotaResetError("not_found", 404, "Subscription reset target not found");
       }
-      if (!entry.resets || entry.resets.count <= 0) {
+      const args = buildMagpieResetArgs(target, cardIndex);
+      const cardCount = target.provider === "codex" ? target.codexCardCount : entry.resets?.count;
+      if (!cardCount) {
         throw new QuotaResetError("no_reset_cards", 400, "No reset cards available for this subscription");
       }
-      if (cardIndex !== undefined && cardIndex > entry.resets.count) {
+      if (cardIndex !== undefined && cardIndex > cardCount) {
         throw new QuotaResetError("invalid_card_index", 400, "Requested reset card index exceeds available cards");
       }
-
-      const targetArg = target.account ? `${target.provider}/${target.account}` : target.provider;
-      const args = ["quota", "reset", targetArg];
-      if (cardIndex !== undefined && (cardIndex > 1 || target.provider === "codex")) {
-        args.push("--card", String(cardIndex));
-      }
-      args.push("--yes");
 
       let output = "";
       try {
@@ -528,7 +571,6 @@ export class QuotaMonitor {
             });
             for (const prevW of prevByKey.values()) {
               if (!seenWin.has(prevW.windowKey) && hasWindowMetrics(prevW)) {
-                degraded = true;
                 mergedWindows.push({ ...prevW, asOf: prevW.asOf ?? previous?.asOf, stale: true });
               }
             }
