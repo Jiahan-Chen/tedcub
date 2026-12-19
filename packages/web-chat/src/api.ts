@@ -45,6 +45,13 @@ import {
   type WorkflowSubRoomMeta,
 } from "@chat-sop/sop-kernel/types";
 import type {
+  WorkflowDeliveryP2Item,
+  WorkflowDeliveryPolicy,
+  WorkflowDeliveryState,
+  WorkflowDeliveryStatus,
+  WorkflowDeliveryUpdatedEventCompat,
+} from "./utils/workflow-overview-model";
+import type {
   ChatArchiveStats,
   ChatAttachment,
   ChatDatasetRecord,
@@ -409,6 +416,59 @@ export type {
   WorkflowStreamEvent,
   WorkflowSubRoomMeta,
 };
+
+export type {
+  WorkflowDeliveryP2Item,
+  WorkflowDeliveryPolicy,
+  WorkflowDeliveryState,
+  WorkflowDeliveryStatus,
+  WorkflowDeliveryUpdatedEventCompat,
+};
+
+export type WorkflowFinalizeAction =
+  | "mark_done"
+  | "request_changes"
+  | "cleanup_worktrees"
+  | "approve_and_merge"
+  | "retry_merge"
+  | "mark_merged"
+  | "mark_discarded";
+
+export type WorkflowFinalizePayload =
+  | {
+      action: "mark_done";
+    }
+  | {
+      action: "request_changes";
+      instruction: string;
+    }
+  | {
+      action: "cleanup_worktrees";
+      force?: boolean;
+      confirmationId?: string;
+    }
+  | {
+      action: "approve_and_merge";
+      policy?: WorkflowDeliveryPolicy;
+      mergeInstruction?: string;
+    }
+  | {
+      action: "retry_merge";
+      mergeInstruction?: string;
+    }
+  | {
+      action: "mark_merged";
+      mergedCommits?: string[];
+      targetBranch?: string;
+      summary?: string;
+    }
+  | {
+      action: "mark_discarded";
+    };
+
+export type WorkflowStreamEventCompat =
+  | WorkflowStreamEvent
+  | WorkflowDeliveryUpdatedEventCompat;
 
 export type { PixelAvatarTraits };
 
@@ -3231,12 +3291,7 @@ export const api = {
 
   finalizeWorkflowRun: (
     runId: string,
-    payload: {
-      action: "mark_done" | "request_changes" | "cleanup_worktrees";
-      instruction?: string;
-      force?: boolean;
-      confirmationId?: string;
-    },
+    payload: WorkflowFinalizePayload,
     options?: { signal?: AbortSignal },
   ) =>
     jsonFetch<{
@@ -3329,7 +3384,7 @@ export const api = {
 
   subscribeWorkflowEvents: (
     handlers: {
-      onEvent?: (ev: WorkflowStreamEvent) => void;
+      onEvent?: (ev: WorkflowStreamEventCompat) => void;
     },
     projectRoomId?: string,
   ): (() => void) => {
@@ -3338,9 +3393,10 @@ export const api = {
     }
     const qs = projectRoomId ? `?projectRoomId=${encodeURIComponent(projectRoomId)}` : "";
     const es = new EventSource(`/api/workflows/events${qs}`);
-    const eventTypes: Array<WorkflowStreamEvent["type"]> = [
+    const eventTypes: Array<WorkflowStreamEventCompat["type"]> = [
       "workflow_snapshot",
       "workflow_run_updated",
+      "workflow_delivery_updated",
       "workflow_stage_live",
       "workflow_review_recorded",
       "workflow_gate_opened",
@@ -3349,7 +3405,7 @@ export const api = {
     ];
     const listener = (e: MessageEvent) => {
       try {
-        const parsed = JSON.parse(e.data) as WorkflowStreamEvent;
+        const parsed = JSON.parse(e.data) as WorkflowStreamEventCompat;
         if (parsed && parsed.type) {
           handlers.onEvent?.(parsed);
         }

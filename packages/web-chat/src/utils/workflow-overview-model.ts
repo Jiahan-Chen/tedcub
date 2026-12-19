@@ -1,14 +1,84 @@
 import type {
   WorkflowGateKind,
+  WorkflowReviewFinding,
   WorkflowRunState,
   WorkflowStageId,
 } from "@chat-sop/sop-kernel/types";
+
+export type WorkflowDeliveryStatus =
+  | "not_ready"
+  | "unmerged"
+  | "merging"
+  | "merged"
+  | "merge_blocked"
+  | "discarded";
+
+export type WorkflowDeliveryPolicy = "auto_p2_then_merge" | "merge_only";
+
+export interface WorkflowDeliveryP2Item {
+  findingSummary: string;
+  action: "fixed" | "deferred" | "skipped";
+  note?: string;
+}
+
+export interface WorkflowDeliveryGitEvidence {
+  targetTip: string;
+  /** Older authorization records have no completeness metadata. */
+  complete?: boolean;
+  truncated?: boolean;
+  fileCount?: number;
+  byteCount?: number;
+  files: Array<{
+    path: string;
+    blob: string | null;
+    mode?: "100644" | "100755";
+    role?: "backend" | "frontend";
+  }>;
+}
+
+export interface WorkflowDeliveryState {
+  status: WorkflowDeliveryStatus;
+  policy: WorkflowDeliveryPolicy;
+  approvedBy: "human" | null;
+  approvedAt: string | null;
+  mergeInstruction?: string | null;
+  attemptId?: string;
+  mergeStartedAt: string | null;
+  mergedAt: string | null;
+  targetBranch: string | null;
+  gitEvidence?: WorkflowDeliveryGitEvidence;
+  mergedCommits: string[];
+  p2Handled: WorkflowDeliveryP2Item[];
+  verificationSummary: string | null;
+  blockedReason: string | null;
+  summary: string | null;
+  updatedAt: string;
+  updatedBy: "system" | "human" | "project-bot";
+}
+
+export interface ResolvedWorkflowDelivery {
+  delivery: WorkflowDeliveryState | null;
+  effectiveStatus: WorkflowDeliveryStatus;
+  isDerivedLegacy: boolean;
+}
+
+export interface WorkflowDeliveryUpdatedEventCompat {
+  type: "workflow_delivery_updated";
+  revision: number;
+  runRevision?: number;
+  runId: string;
+  projectRoomId: string;
+  delivery: WorkflowDeliveryState;
+}
+
+export const WORKFLOW_MERGE_RETRY_IDLE_MS = 5 * 60 * 1000;
 
 export type WorkflowOverviewGroupBy = "project" | "time";
 
 export type WorkflowOverviewStatusFilter =
   | "all"
   | "needs_human"
+  | "unmerged"
   | "running"
   | "paused"
   | "done"
@@ -30,6 +100,7 @@ export interface WorkflowRailIndicator {
 export interface WorkflowOverviewCounts {
   all: number;
   needsHuman: number;
+  unmerged: number;
   running: number;
   paused: number;
   done: number;
@@ -297,6 +368,251 @@ export function formatConvergenceFuseReason(
   }
 }
 
+const VALID_DELIVERY_STATUSES = new Set<WorkflowDeliveryStatus>([
+  "not_ready",
+  "unmerged",
+  "merging",
+  "merged",
+  "merge_blocked",
+  "discarded",
+]);
+
+const VALID_P2_ACTIONS = new Set<WorkflowDeliveryP2Item["action"]>([
+  "fixed",
+  "deferred",
+  "skipped",
+]);
+
+function normalizeDeliveryState(raw: unknown): WorkflowDeliveryState | null {
+  if (!raw || typeof raw !== "object") return null;
+  const candidate = raw as Record<string, unknown>;
+  if (
+    typeof candidate.status !== "string" ||
+    !VALID_DELIVERY_STATUSES.has(candidate.status as WorkflowDeliveryStatus)
+  ) {
+    return null;
+  }
+  const policy: WorkflowDeliveryPolicy =
+    candidate.policy === "merge_only" ? "merge_only" : "auto_p2_then_merge";
+  const approvedBy = candidate.approvedBy === "human" ? "human" : null;
+  const approvedAt = typeof candidate.approvedAt === "string" ? candidate.approvedAt : null;
+  const mergeInstruction =
+    typeof candidate.mergeInstruction === "string"
+      ? candidate.mergeInstruction
+      : candidate.mergeInstruction === null
+        ? null
+        : undefined;
+  const attemptId =
+    typeof candidate.attemptId === "string" && candidate.attemptId.trim()
+      ? candidate.attemptId.trim()
+      : undefined;
+  const mergeStartedAt =
+    typeof candidate.mergeStartedAt === "string" ? candidate.mergeStartedAt : null;
+  const mergedAt = typeof candidate.mergedAt === "string" ? candidate.mergedAt : null;
+  const targetBranch =
+    typeof candidate.targetBranch === "string" && candidate.targetBranch.trim()
+      ? candidate.targetBranch.trim()
+      : null;
+  const mergedCommits = Array.isArray(candidate.mergedCommits)
+    ? candidate.mergedCommits
+        .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+        .map((item) => item.trim())
+    : [];
+  const p2Handled: WorkflowDeliveryP2Item[] = Array.isArray(candidate.p2Handled)
+    ? candidate.p2Handled.flatMap((entry): WorkflowDeliveryP2Item[] => {
+        if (!entry || typeof entry !== "object") return [];
+        const rec = entry as Record<string, unknown>;
+        const findingSummary =
+          typeof rec.findingSummary === "string" ? rec.findingSummary.trim() : "";
+        if (!findingSummary) return [];
+        const action: WorkflowDeliveryP2Item["action"] =
+          typeof rec.action === "string" &&
+          VALID_P2_ACTIONS.has(rec.action as WorkflowDeliveryP2Item["action"])
+            ? (rec.action as WorkflowDeliveryP2Item["action"])
+            : "deferred";
+        const note = typeof rec.note === "string" && rec.note.trim() ? rec.note.trim() : undefined;
+        return [{ findingSummary, action, ...(note ? { note } : {}) }];
+      })
+    : [];
+  const verificationSummary =
+    typeof candidate.verificationSummary === "string" && candidate.verificationSummary.trim()
+      ? candidate.verificationSummary.trim()
+      : null;
+  const blockedReason =
+    typeof candidate.blockedReason === "string" && candidate.blockedReason.trim()
+      ? candidate.blockedReason.trim()
+      : null;
+  const summary =
+    typeof candidate.summary === "string" && candidate.summary.trim()
+      ? candidate.summary.trim()
+      : null;
+  const updatedAt = typeof candidate.updatedAt === "string" ? candidate.updatedAt : "";
+  const updatedBy: WorkflowDeliveryState["updatedBy"] =
+    candidate.updatedBy === "human" || candidate.updatedBy === "project-bot"
+      ? candidate.updatedBy
+      : "system";
+
+  let gitEvidence: WorkflowDeliveryGitEvidence | undefined;
+  if (candidate.gitEvidence && typeof candidate.gitEvidence === "object") {
+    const rawEv = candidate.gitEvidence as Record<string, unknown>;
+    const targetTip = typeof rawEv.targetTip === "string" ? rawEv.targetTip.trim() : "";
+    if (targetTip) {
+      const files: WorkflowDeliveryGitEvidence["files"] = Array.isArray(rawEv.files)
+        ? rawEv.files.flatMap((entry): WorkflowDeliveryGitEvidence["files"] => {
+            if (!entry || typeof entry !== "object") return [];
+            const rec = entry as Record<string, unknown>;
+            if (typeof rec.path !== "string" || !rec.path) return [];
+            const blob =
+              rec.blob === null ? null : typeof rec.blob === "string" ? rec.blob : null;
+            const mode =
+              rec.mode === "100644" || rec.mode === "100755" ? rec.mode : undefined;
+            const role =
+              rec.role === "backend" || rec.role === "frontend" ? rec.role : undefined;
+            return [
+              {
+                path: rec.path,
+                blob,
+                ...(mode ? { mode } : {}),
+                ...(role ? { role } : {}),
+              },
+            ];
+          })
+        : [];
+      gitEvidence = {
+        targetTip,
+        ...(typeof rawEv.complete === "boolean" ? { complete: rawEv.complete } : {}),
+        ...(typeof rawEv.truncated === "boolean" ? { truncated: rawEv.truncated } : {}),
+        ...(typeof rawEv.fileCount === "number" && Number.isFinite(rawEv.fileCount)
+          ? { fileCount: rawEv.fileCount }
+          : {}),
+        ...(typeof rawEv.byteCount === "number" && Number.isFinite(rawEv.byteCount)
+          ? { byteCount: rawEv.byteCount }
+          : {}),
+        files,
+      };
+    }
+  }
+
+  return {
+    status: candidate.status as WorkflowDeliveryStatus,
+    policy,
+    approvedBy,
+    approvedAt,
+    ...(mergeInstruction !== undefined ? { mergeInstruction } : {}),
+    ...(attemptId ? { attemptId } : {}),
+    mergeStartedAt,
+    mergedAt,
+    targetBranch,
+    ...(gitEvidence ? { gitEvidence } : {}),
+    mergedCommits,
+    p2Handled,
+    verificationSummary,
+    blockedReason,
+    summary,
+    updatedAt,
+    updatedBy,
+  };
+}
+
+/**
+ * Reads explicit delivery state from run.finalReview.delivery (contract primary path),
+ * with a read-only fallback to top-level run.delivery for forward/backward compatibility.
+ */
+export function getExplicitWorkflowDelivery(run: WorkflowRunState): WorkflowDeliveryState | null {
+  const fromFinalReview = (
+    run.finalReview as
+      | (WorkflowRunState["finalReview"] & { delivery?: unknown })
+      | undefined
+  )?.delivery;
+  const parsedFinalReview = normalizeDeliveryState(fromFinalReview);
+  if (parsedFinalReview) return parsedFinalReview;
+
+  const fromTopLevel = (run as WorkflowRunState & { delivery?: unknown }).delivery;
+  return normalizeDeliveryState(fromTopLevel);
+}
+
+/**
+ * Pure read-time derivation for legacy run.yaml records missing explicit delivery state.
+ * Never mutates the input run object.
+ */
+export function deriveLegacyDeliveryStatus(status: WorkflowRunState["status"]): WorkflowDeliveryStatus {
+  switch (status) {
+    case "awaiting_final_review":
+    case "done":
+      return "unmerged";
+    case "stopped":
+    case "failed":
+      return "discarded";
+    case "pending":
+    case "running":
+    case "waiting_gate":
+    case "paused":
+    default:
+      return "not_ready";
+  }
+}
+
+export function resolveWorkflowDeliveryState(run: WorkflowRunState): ResolvedWorkflowDelivery {
+  const explicit = getExplicitWorkflowDelivery(run);
+  if (explicit) {
+    return {
+      delivery: explicit,
+      effectiveStatus: explicit.status,
+      isDerivedLegacy: false,
+    };
+  }
+  return {
+    delivery: null,
+    effectiveStatus: deriveLegacyDeliveryStatus(run.status),
+    isDerivedLegacy: true,
+  };
+}
+
+export function isWorkflowDeliveryUnmerged(run: WorkflowRunState): boolean {
+  return resolveWorkflowDeliveryState(run).effectiveStatus === "unmerged";
+}
+
+export function isWorkflowDeliveryBlocked(run: WorkflowRunState): boolean {
+  return resolveWorkflowDeliveryState(run).effectiveStatus === "merge_blocked";
+}
+
+export function isWorkflowDeliveryMerging(run: WorkflowRunState): boolean {
+  return resolveWorkflowDeliveryState(run).effectiveStatus === "merging";
+}
+
+export function getWorkflowMergeIdleElapsedMs(
+  run: WorkflowRunState,
+  nowMs: number = Date.now(),
+): number | null {
+  const { delivery, effectiveStatus } = resolveWorkflowDeliveryState(run);
+  if (effectiveStatus !== "merging") return null;
+  const refIso = delivery?.updatedAt || delivery?.mergeStartedAt || run.updatedAt;
+  const refMs = Date.parse(refIso || "");
+  if (!Number.isFinite(refMs)) return null;
+  return Math.max(0, nowMs - refMs);
+}
+
+export function canRetryWorkflowMerge(
+  run: WorkflowRunState,
+  nowMs: number = Date.now(),
+): boolean {
+  const { delivery, effectiveStatus } = resolveWorkflowDeliveryState(run);
+  if (delivery?.approvedBy !== "human") return false;
+  if (effectiveStatus === "merge_blocked") return true;
+  if (effectiveStatus !== "merging") return false;
+  const elapsed = getWorkflowMergeIdleElapsedMs(run, nowMs);
+  return elapsed !== null && elapsed >= WORKFLOW_MERGE_RETRY_IDLE_MS;
+}
+
+/**
+ * Returns only P2 findings from the latest review round (empty list if no reviews).
+ */
+export function getLatestReviewP2Findings(run: WorkflowRunState): WorkflowReviewFinding[] {
+  const latest = run.reviews[run.reviews.length - 1];
+  if (!latest || !Array.isArray(latest.findings)) return [];
+  return latest.findings.filter((f) => f.severity === "P2");
+}
+
 export function getWorkflowBotSignoff(
   run: WorkflowRunState,
 ): WorkflowBotSignoffCompat | null {
@@ -412,12 +728,16 @@ export function computeWorkflowOverviewCounts(
   const counts: WorkflowOverviewCounts = {
     all: runs.length,
     needsHuman: 0,
+    unmerged: 0,
     running: 0,
     paused: 0,
     done: 0,
     ended: 0,
   };
   for (const run of runs) {
+    if (isWorkflowDeliveryUnmerged(run)) {
+      counts.unmerged += 1;
+    }
     if (isWorkflowNeedsHuman(run)) {
       counts.needsHuman += 1;
     } else if (isWorkflowRunningOrAutoGate(run) || run.status === "pending") {
@@ -474,6 +794,8 @@ export function matchesWorkflowStatusFilter(
       return true;
     case "needs_human":
       return isWorkflowNeedsHuman(run);
+    case "unmerged":
+      return isWorkflowDeliveryUnmerged(run);
     case "running":
       return isWorkflowRunningOrAutoGate(run) || run.status === "pending";
     case "paused":
@@ -910,6 +1232,71 @@ export function mergeWorkflowRunByRevision(
   const next = prev.slice();
   next[idx] = incoming;
   return next;
+}
+
+/**
+ * Apply an incremental workflow_delivery_updated SSE event while respecting per-run revision ordering.
+ * Contract v2: only ev.runRevision may be compared against or written onto run.revision; global ev.revision
+ * must never be written onto a single run. Events missing runRevision trigger a full refresh instead.
+ */
+export function mergeWorkflowDeliveryEventByRevision(
+  prev: readonly WorkflowRunState[],
+  ev: WorkflowDeliveryUpdatedEventCompat,
+): { runs: WorkflowRunState[]; matched: boolean; needsRefresh: boolean } {
+  const idx = prev.findIndex((r) => r.runId === ev.runId);
+  if (idx === -1) {
+    return { runs: prev.slice(), matched: false, needsRefresh: true };
+  }
+  const incomingRunRev =
+    typeof ev.runRevision === "number" && Number.isFinite(ev.runRevision)
+      ? ev.runRevision
+      : null;
+  if (incomingRunRev === null) {
+    return { runs: prev.slice(), matched: true, needsRefresh: true };
+  }
+  const existing = prev[idx];
+  const existingRev = typeof existing.revision === "number" ? existing.revision : null;
+  if (existingRev !== null && incomingRunRev < existingRev) {
+    return { runs: prev.slice(), matched: true, needsRefresh: false };
+  }
+  const normalizedDelivery = normalizeDeliveryState(ev.delivery);
+  if (!normalizedDelivery) {
+    return { runs: prev.slice(), matched: true, needsRefresh: false };
+  }
+  const existingDelivery = getExplicitWorkflowDelivery(existing);
+  if (existingRev !== null && incomingRunRev === existingRev && existingDelivery) {
+    const existingMs = parseTimestampMs(existingDelivery.updatedAt);
+    const incomingMs = parseTimestampMs(normalizedDelivery.updatedAt);
+    if (existingMs !== null && incomingMs !== null && incomingMs < existingMs) {
+      return { runs: prev.slice(), matched: true, needsRefresh: false };
+    }
+  }
+  const nextFinalReview = {
+    ...existing.finalReview,
+    delivery: normalizedDelivery,
+  } as WorkflowRunState["finalReview"];
+  const nextStatus: WorkflowRunState["status"] =
+    existing.status === "awaiting_final_review" &&
+    (normalizedDelivery.status === "merging" ||
+      normalizedDelivery.status === "merge_blocked" ||
+      normalizedDelivery.status === "merged" ||
+      normalizedDelivery.status === "discarded")
+      ? "done"
+      : existing.status;
+  const nextRun: WorkflowRunState = {
+    ...existing,
+    revision:
+      existingRev !== null
+        ? Math.max(existingRev, incomingRunRev)
+        : incomingRunRev,
+    status: nextStatus,
+    currentStage: nextStatus === "done" ? null : existing.currentStage,
+    updatedAt: normalizedDelivery.updatedAt || existing.updatedAt,
+    finalReview: nextFinalReview,
+  };
+  const next = prev.slice();
+  next[idx] = nextRun;
+  return { runs: next, matched: true, needsRefresh: false };
 }
 
 /**

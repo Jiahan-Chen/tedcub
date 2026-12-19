@@ -1,14 +1,18 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Copy,
   ExternalLink,
+  GitBranch,
+  GitMerge,
   Loader2,
   Pause,
   Play,
   RefreshCw,
+  RotateCcw,
   ShieldAlert,
   Square,
   Trash2,
@@ -16,8 +20,12 @@ import {
 } from "lucide-react";
 import {
   api,
+  type RunWorktreesResponse,
   type VirtualRoom,
   type WorkflowBotInterventionVerification,
+  type WorkflowDeliveryPolicy,
+  type WorkflowFinalizeAction,
+  type WorkflowFinalizePayload,
   type WorkflowInterventionEdit,
   type WorkflowInterventionRole,
   type WorkflowModelCandidate,
@@ -27,11 +35,23 @@ import {
 import {
   ACTIVE_WORKFLOW_STATUSES,
   HOST_VERIFICATION_READY_HINT_ZH,
+  MAX_DELIVERY_BRANCH_LENGTH,
+  MAX_DELIVERY_TEXT_LENGTH,
   STAGE_META,
+  WORKFLOW_MERGE_RETRY_IDLE_MS,
+  areAllExistingWorktreesMergedCleanable,
+  canRetryWorkflowMerge,
+  deliveryStatusBadge,
+  extractErrorCode,
+  extractErrorHttpStatus,
+  extractErrorRooms,
   formatBotInterventionBadgeLabel,
   formatBotInterventionTriggerLabel,
   formatConvergenceFuseProgress,
   formatConvergenceFuseReason,
+  formatDeliveryActionErrorMessage,
+  formatDeliveryLocalTime,
+  formatDeliveryP2ActionBadge,
   formatDurationMs,
   getActiveInterventionWorktreeRoles,
   getBotInterventionQuota,
@@ -42,8 +62,10 @@ import {
   getGateRootCauseReport,
   getHostVerificationQuota,
   getLatestReviewCounts,
+  getLatestReviewP2Findings,
   getWorkflowBotSignoff,
   getWorkflowConvergenceFuseInfo,
+  getWorkflowMergeIdleElapsedMs,
   isBotInterventionGate,
   isEnvironmentBlockerFinding,
   isHostVerificationGate,
@@ -51,8 +73,13 @@ import {
   isRunWaitingBotIntervention,
   isRunWaitingHostVerification,
   longTaskIsolationBadge,
+  parseManualMergedCommitsInput,
+  resolveWorkflowDeliveryState,
   runStatusBadge,
+  shortCommitHash,
+  shouldRefreshOnDeliveryError,
   stageStatusVisual,
+  validateDeliveryTextInput,
   validateInterventionPrepareInput,
   type WorkflowGateChoiceCompat,
   type WorkflowStageLivePatch,
@@ -78,6 +105,7 @@ export interface WorkflowRunDetailBodyProps {
   /** Optional scroll target triggered from quick action buttons in WorkflowOverviewStage. */
   focusSection?: "gate" | "final_review" | null;
   focusSectionSeq?: number;
+  onOpenProjectRoom?: (projectRoomId: string) => void;
   onOpenStageSubRoom: (subRoomId: string) => void;
   onRefreshRuns: () => Promise<void>;
   onWorktreesMutated?: (runId: string) => void;
@@ -118,6 +146,7 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
   showOverviewHeader = true,
   focusSection = null,
   focusSectionSeq = 0,
+  onOpenProjectRoom,
   onOpenStageSubRoom,
   onRefreshRuns,
   onWorktreesMutated,
@@ -211,9 +240,35 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
   ).filter((role) => interventionEdits.some((edit) => edit.role === role));
   const [showRequestChanges, setShowRequestChanges] = useState(false);
   const [requestChangesText, setRequestChangesText] = useState("");
+  const [showMergeOptions, setShowMergeOptions] = useState(false);
+  const [mergePolicy, setMergePolicy] = useState<WorkflowDeliveryPolicy>("auto_p2_then_merge");
+  const [mergeInstruction, setMergeInstruction] = useState("");
+  const [showManualMarkMerged, setShowManualMarkMerged] = useState(false);
+  const [manualCommitsRaw, setManualCommitsRaw] = useState("");
+  const [manualTargetBranch, setManualTargetBranch] = useState("");
+  const [manualSummary, setManualSummary] = useState("");
+  const [manualInputError, setManualInputError] = useState<string | null>(null);
+  const [confirmingDiscard, setConfirmingDiscard] = useState(false);
+  const [showRetryInput, setShowRetryInput] = useState(false);
+  const [retryInstruction, setRetryInstruction] = useState("");
+  const [worktreeSnapshot, setWorktreeSnapshot] = useState<RunWorktreesResponse | null>(null);
+  const [worktreeProbeFailed, setWorktreeProbeFailed] = useState(false);
+  const [deliveryNowMs, setDeliveryNowMs] = useState(() => Date.now());
   const [cleanupConfirm, setCleanupConfirm] = useState<PendingCleanupConfirm | null>(null);
+  const resolvedDelivery = resolveWorkflowDeliveryState(run);
+  const delivery = resolvedDelivery.delivery;
+  const effectiveDeliveryStatus = resolvedDelivery.effectiveStatus;
+  const isDeliveryMerging = effectiveDeliveryStatus === "merging";
+  const deliveryBadge = deliveryStatusBadge(resolvedDelivery, true);
+  const latestP2Findings = getLatestReviewP2Findings(run);
+  const canRetryMerge = canRetryWorkflowMerge(run, deliveryNowMs);
+  const mergeIdleElapsedMs = getWorkflowMergeIdleElapsedMs(run, deliveryNowMs);
+  const allExistingWorktreesMergedCleanable =
+    areAllExistingWorktreesMergedCleanable(worktreeSnapshot, worktreeProbeFailed);
   const { backend, frontend } = run.worktrees;
-  const cleanupAllowed = isCleanupAllowedForRunStatus(run.status) &&
+  const cleanupAllowed =
+    isCleanupAllowedForRunStatus(run.status) &&
+    !isDeliveryMerging &&
     (backend?.status === "active" || frontend?.status === "active");
   const cleanupTarget = JSON.stringify([
     run.runId, run.projectRoot, cleanupAllowed, backend?.path, backend?.branch, frontend?.path, frontend?.branch,
@@ -223,6 +278,22 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
     setCleanupConfirm(null);
     setBusyAction((current) => current === "finalize:cleanup_worktrees" ? null : current);
   }, [cleanupTarget]);
+  useEffect(() => {
+    if (!isDeliveryMerging) return;
+    setDeliveryNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setDeliveryNowMs(Date.now());
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [isDeliveryMerging]);
+  useEffect(() => {
+    if (effectiveDeliveryStatus === "merged" || effectiveDeliveryStatus === "discarded") {
+      setShowManualMarkMerged(false);
+      setManualInputError(null);
+      setConfirmingDiscard(false);
+      setShowRetryInput(false);
+    }
+  }, [effectiveDeliveryStatus]);
   const [worktreeRevision, setWorktreeRevision] = useState(0);
   const [expandedStageAttempts, setExpandedStageAttempts] = useState<Record<string, boolean>>({});
   const [showReviewHistory, setShowReviewHistory] = useState(false);
@@ -242,6 +313,7 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
   activeGateKeyRef.current = activeGateKey;
   const prevGateKeyRef = useRef(activeGateKey);
   const submittingGateRef = useRef(false);
+  const submittingFinalizeRef = useRef(false);
   const preserveErrorFromGateKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -265,6 +337,7 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
   // Reset per-run transient state when switching runs (defense-in-depth even if parent omits key={run.runId})
   useEffect(() => {
     submittingGateRef.current = false;
+    submittingFinalizeRef.current = false;
     preserveErrorFromGateKeyRef.current = null;
     setBusyAction(null);
     setPendingGateChoice(autoOpenReReview ? "re-review" : null);
@@ -277,6 +350,19 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
     setPrepareNotice(null);
     setShowRequestChanges(false);
     setRequestChangesText("");
+    setShowMergeOptions(false);
+    setMergePolicy("auto_p2_then_merge");
+    setMergeInstruction("");
+    setShowManualMarkMerged(false);
+    setManualCommitsRaw("");
+    setManualTargetBranch("");
+    setManualSummary("");
+    setManualInputError(null);
+    setConfirmingDiscard(false);
+    setShowRetryInput(false);
+    setRetryInstruction("");
+    setWorktreeSnapshot(null);
+    setWorktreeProbeFailed(false);
     setCleanupConfirm(null);
     setActionError(null);
     setConfirmingStop(false);
@@ -677,15 +763,108 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
 
   const handleFinalize = useCallback(
     async (
-      action: "mark_done" | "request_changes" | "cleanup_worktrees",
-      opts?: { instruction?: string; confirmation?: PendingCleanupConfirm },
+      action: WorkflowFinalizeAction,
+      opts?: {
+        instruction?: string;
+        confirmation?: PendingCleanupConfirm;
+        policy?: WorkflowDeliveryPolicy;
+        mergeInstruction?: string;
+        mergedCommits?: string[];
+        targetBranch?: string;
+        summary?: string;
+      },
     ) => {
       const requestRunId = run.runId;
       const isCleanup = action === "cleanup_worktrees";
       if (isCleanup && (!cleanupAllowed || (opts?.confirmation &&
           !canSubmitForcedCleanup(requestRunId, cleanupConfirm, opts.confirmation)))) return;
+      if (!isCleanup && submittingFinalizeRef.current) return;
+
+      let payload: WorkflowFinalizePayload;
+      switch (action) {
+        case "mark_done":
+          payload = { action: "mark_done" };
+          break;
+        case "request_changes":
+          payload = { action: "request_changes", instruction: (opts?.instruction || "").trim() };
+          break;
+        case "cleanup_worktrees":
+          payload = {
+            action: "cleanup_worktrees",
+            force: Boolean(opts?.confirmation),
+            ...(opts?.confirmation ? { confirmationId: opts.confirmation.confirmationId } : {}),
+          };
+          break;
+        case "approve_and_merge": {
+          const checkedNote = validateDeliveryTextInput(
+            opts?.mergeInstruction || "",
+            "合入附言",
+            MAX_DELIVERY_TEXT_LENGTH,
+          );
+          if (!checkedNote.ok) {
+            setActionError(checkedNote.error);
+            return;
+          }
+          payload = {
+            action: "approve_and_merge",
+            policy: opts?.policy || "auto_p2_then_merge",
+            ...(checkedNote.value ? { mergeInstruction: checkedNote.value } : {}),
+          };
+          break;
+        }
+        case "retry_merge": {
+          const checkedNote = validateDeliveryTextInput(
+            opts?.mergeInstruction || "",
+            "重试合入指示",
+            MAX_DELIVERY_TEXT_LENGTH,
+          );
+          if (!checkedNote.ok) {
+            setActionError(checkedNote.error);
+            return;
+          }
+          payload = {
+            action: "retry_merge",
+            ...(checkedNote.value ? { mergeInstruction: checkedNote.value } : {}),
+          };
+          break;
+        }
+        case "mark_merged": {
+          const checkedBranch = validateDeliveryTextInput(
+            opts?.targetBranch || "",
+            "目标分支",
+            MAX_DELIVERY_BRANCH_LENGTH,
+          );
+          if (!checkedBranch.ok) {
+            setManualInputError(checkedBranch.error);
+            return;
+          }
+          const checkedSummary = validateDeliveryTextInput(
+            opts?.summary || "",
+            "合入说明",
+            MAX_DELIVERY_TEXT_LENGTH,
+          );
+          if (!checkedSummary.ok) {
+            setManualInputError(checkedSummary.error);
+            return;
+          }
+          payload = {
+            action: "mark_merged",
+            ...(opts?.mergedCommits && opts.mergedCommits.length > 0
+              ? { mergedCommits: opts.mergedCommits }
+              : {}),
+            ...(checkedBranch.value ? { targetBranch: checkedBranch.value } : {}),
+            ...(checkedSummary.value ? { summary: checkedSummary.value } : {}),
+          };
+          break;
+        }
+        case "mark_discarded":
+          payload = { action: "mark_discarded" };
+          break;
+      }
+
       const request = isCleanup ? cleanupRequest.begin() : null;
       if (isCleanup && !request) return;
+      if (!isCleanup) submittingFinalizeRef.current = true;
       const isCurrent = () => isStillCurrentRun(requestRunId) &&
         (!request || cleanupRequest.isCurrent(request));
       const refreshWorktrees = () => {
@@ -695,27 +874,52 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
       if (isCleanup) setCleanupConfirm(null);
       setBusyAction(`finalize:${action}`);
       setActionError(null);
+      setManualInputError(null);
+
       try {
-        const res = await api.finalizeWorkflowRun(requestRunId, {
-          action,
-          instruction: opts?.instruction,
-          force: isCleanup ? Boolean(opts?.confirmation) : undefined,
-          confirmationId: opts?.confirmation?.confirmationId,
-        }, request ? { signal: cleanupRequestSignal(request) } : undefined);
+        const res = await api.finalizeWorkflowRun(
+          requestRunId,
+          payload,
+          request ? { signal: cleanupRequestSignal(request) } : undefined,
+        );
         if (!isCurrent()) return;
         if (res.rooms) onRoomsUpdated?.(res.rooms);
         if (!res.ok) {
-          setActionError(res.message || "操作失败");
+          setActionError(formatDeliveryActionErrorMessage(res, true));
+          if (shouldRefreshOnDeliveryError(res.statusCode, extractErrorCode(res))) {
+            await onRefreshRuns();
+          }
           return;
         }
         setCleanupConfirm(null);
         setShowRequestChanges(false);
         setRequestChangesText("");
+        if (action === "approve_and_merge") {
+          setShowMergeOptions(false);
+          setMergeInstruction("");
+          setConfirmingDiscard(false);
+          setShowManualMarkMerged(false);
+        } else if (action === "retry_merge") {
+          setShowRetryInput(false);
+          setRetryInstruction("");
+        } else if (action === "mark_merged") {
+          setShowManualMarkMerged(false);
+          setManualCommitsRaw("");
+          setManualTargetBranch("");
+          setManualSummary("");
+          setManualInputError(null);
+        } else if (action === "mark_discarded") {
+          setConfirmingDiscard(false);
+        }
         onNotice?.(res.message);
         if (isCleanup) refreshWorktrees();
         await onRefreshRuns();
       } catch (err) {
         if (!isCurrent()) return;
+        const errRooms = extractErrorRooms(err);
+        if (errRooms) onRoomsUpdated?.(errRooms);
+        const httpStatus = extractErrorHttpStatus(err);
+        const errCode = extractErrorCode(err);
         const confirmation = isCleanup ? extractCleanupConfirmation(err) : null;
         if (confirmation) {
           setCleanupConfirm({ runId: requestRunId, ...confirmation });
@@ -724,9 +928,13 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
           refreshWorktrees();
           await onRefreshRuns();
         } else {
-          setActionError(err instanceof Error ? err.message : String(err));
+          setActionError(formatDeliveryActionErrorMessage(err, true));
+          if (shouldRefreshOnDeliveryError(httpStatus, errCode)) {
+            await onRefreshRuns();
+          }
         }
       } finally {
+        if (!isCleanup) submittingFinalizeRef.current = false;
         if ((!request || cleanupRequest.finish(request)) && isStillCurrentRun(requestRunId)) {
           setBusyAction(null);
         }
@@ -738,7 +946,487 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
     ],
   );
 
+  const handleWorktreeSnapshotChange = useCallback(
+    (snapshot: RunWorktreesResponse | null, probeFailed: boolean) => {
+      setWorktreeSnapshot(snapshot);
+      setWorktreeProbeFailed(probeFailed);
+    },
+    [],
+  );
+
+  const handleSubmitManualMarkMerged = useCallback(() => {
+    const parsed = parseManualMergedCommitsInput(manualCommitsRaw);
+    if (!parsed.ok) {
+      setManualInputError(parsed.error);
+      return;
+    }
+    const checkedBranch = validateDeliveryTextInput(
+      manualTargetBranch,
+      "目标分支",
+      MAX_DELIVERY_BRANCH_LENGTH,
+    );
+    if (!checkedBranch.ok) {
+      setManualInputError(checkedBranch.error);
+      return;
+    }
+    const checkedSummary = validateDeliveryTextInput(
+      manualSummary,
+      "合入说明",
+      MAX_DELIVERY_TEXT_LENGTH,
+    );
+    if (!checkedSummary.ok) {
+      setManualInputError(checkedSummary.error);
+      return;
+    }
+    setManualInputError(null);
+    void handleFinalize("mark_merged", {
+      mergedCommits: parsed.commits,
+      targetBranch: checkedBranch.value || undefined,
+      summary: checkedSummary.value || undefined,
+    });
+  }, [handleFinalize, manualCommitsRaw, manualSummary, manualTargetBranch]);
+
   const { latestReview, p0Count, p1Count, p2Count } = getLatestReviewCounts(run);
+
+  const worktreeEntries: Array<{ role: "backend" | "frontend"; label: string; info: NonNullable<WorkflowRunState["worktrees"]["backend"]> }> = [];
+  if (run.worktrees.backend) {
+    worktreeEntries.push({ role: "backend", label: "后端", info: run.worktrees.backend });
+  }
+  if (run.worktrees.frontend) {
+    worktreeEntries.push({ role: "frontend", label: "前端", info: run.worktrees.frontend });
+  }
+
+  const renderDeliveryContextSummary = () => (
+    <div className="space-y-2">
+      {/* Worktree paths & branches */}
+      <div
+        data-testid="delivery-worktree-summary"
+        className="space-y-1 rounded-lg border border-slate-200/90 bg-white/90 p-2 text-[11px] text-slate-700"
+      >
+        <div className="flex items-center gap-1.5 font-medium text-slate-800">
+          <GitBranch className="h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
+          <span>隔离 worktree 路径与分支</span>
+        </div>
+        {worktreeEntries.length === 0 ? (
+          <div className="text-[10.5px] text-slate-500">
+            本次运行无独立 worktree 记录（或未启用 worktree 隔离）。
+          </div>
+        ) : (
+          <div className="space-y-1">
+            {worktreeEntries.map(({ role, label, info }) => (
+              <div
+                key={role}
+                data-testid={`delivery-worktree-${role}`}
+                className="flex flex-wrap items-center justify-between gap-1.5 rounded border border-slate-100 bg-slate-50/80 px-2 py-1 text-[10.5px]"
+              >
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="rounded bg-slate-200/80 px-1 py-0.2 font-medium text-slate-700">
+                      {label}
+                    </span>
+                    <span
+                      className={`rounded px-1 py-0.2 text-[10px] font-medium ${
+                        info.status === "active"
+                          ? "bg-amber-100 text-amber-800"
+                          : info.status === "cleaned"
+                            ? "bg-emerald-100 text-emerald-700"
+                            : "bg-slate-100 text-slate-600"
+                      }`}
+                    >
+                      {info.status}
+                    </span>
+                    {info.branch && (
+                      <span className="truncate font-mono text-[10px] text-slate-600">
+                        {info.branch}
+                      </span>
+                    )}
+                  </div>
+                  {info.path && (
+                    <div className="break-all font-mono text-[10px] text-slate-500">
+                      {info.path}
+                    </div>
+                  )}
+                </div>
+                {info.path && (
+                  <button
+                    type="button"
+                    onClick={() => copyText(info.path, `${label} worktree 路径`)}
+                    className="inline-flex shrink-0 items-center gap-0.5 rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] text-slate-600 hover:bg-slate-50"
+                  >
+                    <Copy className="h-2.5 w-2.5" aria-hidden="true" />
+                    复制路径
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Overlapping files warning */}
+      {run.finalReview.overlappingFiles.length > 0 && (
+        <div
+          data-testid="delivery-overlapping-files"
+          className="rounded-lg border border-red-200 bg-red-50 p-2 text-[11px] text-red-800"
+        >
+          <div className="font-semibold">
+            前后端存在 {run.finalReview.overlappingFiles.length} 个重叠文件：
+          </div>
+          <div className="mt-1 break-all font-mono text-[10px]">
+            {run.finalReview.overlappingFiles.join(", ")}
+          </div>
+        </div>
+      )}
+
+      {/* Latest-round P2 findings list */}
+      {latestP2Findings.length > 0 ? (
+        <div
+          data-testid="delivery-p2-findings"
+          className="space-y-1.5 rounded-lg border border-slate-200/90 bg-white/90 p-2 text-[11px] text-slate-700"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-semibold text-slate-800">
+              最新一轮遗留 P2 清单（{latestP2Findings.length} 项）
+            </span>
+            <span className="text-[10px] text-slate-500">
+              授权后由 Bot 自主评估低风险修补或延后
+            </span>
+          </div>
+          <div className="max-h-36 space-y-1.5 overflow-y-auto">
+            {latestP2Findings.map((finding, idx) => (
+              <div
+                key={`p2-${idx}-${finding.location}`}
+                className="rounded border border-slate-100 bg-slate-50/80 px-2 py-1 text-[10.5px]"
+              >
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="rounded bg-slate-200 px-1 py-0.2 font-mono text-[10px] font-semibold text-slate-700">
+                    P2/{finding.owner}
+                  </span>
+                  <span className="break-all font-mono text-[10px] text-slate-500">
+                    {finding.location}
+                  </span>
+                </div>
+                <div className="mt-0.5 text-slate-700">{finding.problem}</div>
+                {finding.suggestion && (
+                  <div className="mt-0.5 text-[10px] text-slate-500">
+                    建议：{finding.suggestion}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : (
+        run.reviews.length > 0 && (
+          <div
+            data-testid="delivery-p2-empty"
+            className="rounded-lg border border-slate-200/80 bg-white/80 px-2.5 py-1.5 text-[10.5px] text-slate-500"
+          >
+            最新一轮审阅无遗留 P2 问题。
+          </div>
+        )
+      )}
+    </div>
+  );
+
+  const renderMergedCleanableHint = () => {
+    if (effectiveDeliveryStatus !== "unmerged" || !allExistingWorktreesMergedCleanable) {
+      return null;
+    }
+    return (
+      <div
+        data-testid="delivery-merged-cleanable-hint"
+        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50/80 px-2.5 py-2 text-[11px] text-emerald-900"
+      >
+        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+          <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600" aria-hidden="true" />
+          <span>
+            Git 体检显示现有 worktree 改动均已在目标分支中（merged_cleanable），请人工核对后可一键标记已手动合入。
+          </span>
+        </div>
+        <button
+          type="button"
+          disabled={busyAction !== null || isDeliveryMerging}
+          onClick={() => {
+            setShowManualMarkMerged(true);
+            setConfirmingDiscard(false);
+          }}
+          className="shrink-0 rounded border border-emerald-300 bg-white px-2 py-0.5 text-[10.5px] font-medium text-emerald-800 hover:bg-emerald-50 disabled:opacity-50"
+        >
+          去标记已合入
+        </button>
+      </div>
+    );
+  };
+
+  const renderMergeOptionsPanel = () => (
+    <div className="space-y-1.5 rounded-lg border border-slate-200/90 bg-white/90 p-2">
+      <button
+        type="button"
+        data-testid="toggle-merge-options"
+        aria-expanded={showMergeOptions}
+        onClick={() => setShowMergeOptions((v) => !v)}
+        className="flex w-full items-center justify-between text-[11px] font-medium text-slate-700 hover:text-slate-900"
+      >
+        <span>
+          补充合入嘱咐与 P2 策略（可选
+          {mergePolicy === "merge_only" ? " · 仅合入不修 P2" : ""}
+          {mergeInstruction.trim() ? " · 已填附言" : ""}）
+        </span>
+        {showMergeOptions ? (
+          <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+        ) : (
+          <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+        )}
+      </button>
+      {showMergeOptions && (
+        <div className="space-y-2 pt-1">
+          <div className="space-y-1">
+            <label
+              htmlFor={`merge-policy-${run.runId}`}
+              className="block text-[10.5px] font-medium text-slate-700"
+            >
+              遗留 P2 处置策略：
+            </label>
+            <select
+              id={`merge-policy-${run.runId}`}
+              data-testid="merge-policy-select"
+              value={mergePolicy}
+              disabled={busyAction !== null || isDeliveryMerging}
+              onChange={(e) => setMergePolicy(e.target.value as WorkflowDeliveryPolicy)}
+              className="w-full rounded border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-800 outline-none focus:border-emerald-400"
+            >
+              <option value="auto_p2_then_merge">
+                Bot 自主评估低风险 P2 修补并验证后本地合入（推荐）
+              </option>
+              <option value="merge_only">不修补 P2，直接合入当前过审改动</option>
+            </select>
+          </div>
+          <div className="space-y-1">
+            <label
+              htmlFor={`merge-instruction-${run.runId}`}
+              className="block text-[10.5px] font-medium text-slate-700"
+            >
+              补充合入嘱咐（可选）：
+            </label>
+            <textarea
+              id={`merge-instruction-${run.runId}`}
+              data-testid="merge-instruction-input"
+              rows={2}
+              maxLength={MAX_DELIVERY_TEXT_LENGTH}
+              value={mergeInstruction}
+              disabled={busyAction !== null || isDeliveryMerging}
+              onChange={(e) => setMergeInstruction(e.target.value)}
+              placeholder="例如：第 2 条 P2 延后处理，其余验证通过后本地提交..."
+              className="w-full rounded border border-slate-200 px-2 py-1 text-xs outline-none focus:border-emerald-400"
+            />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+
+  const renderManualMarkMergedForm = () => {
+    if (!showManualMarkMerged) return null;
+    return (
+      <div
+        data-testid="manual-mark-merged-form"
+        className="space-y-2 rounded-lg border border-emerald-200 bg-white p-2.5 text-[11px]"
+      >
+        <div className="font-semibold text-slate-800">人工标记已合入</div>
+        <div className="space-y-1">
+          <label
+            htmlFor={`manual-commits-${run.runId}`}
+            className="block text-[10.5px] text-slate-700"
+          >
+            提交哈希（可选，逗号或空格分隔；留空将标记为未提供哈希）：
+          </label>
+          <input
+            id={`manual-commits-${run.runId}`}
+            data-testid="manual-commits-input"
+            type="text"
+            value={manualCommitsRaw}
+            disabled={busyAction !== null}
+            onChange={(e) => {
+              setManualCommitsRaw(e.target.value);
+              setManualInputError(null);
+            }}
+            placeholder="例如：55d91d4, c347194（可留空）"
+            className="w-full rounded border border-slate-200 px-2 py-1 font-mono text-xs outline-none focus:border-emerald-400"
+          />
+        </div>
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          <div className="space-y-1">
+            <label
+              htmlFor={`manual-branch-${run.runId}`}
+              className="block text-[10.5px] text-slate-700"
+            >
+              目标分支（可选，留空不虚构分支）：
+            </label>
+            <input
+              id={`manual-branch-${run.runId}`}
+              data-testid="manual-branch-input"
+              type="text"
+              maxLength={MAX_DELIVERY_BRANCH_LENGTH}
+              value={manualTargetBranch}
+              disabled={busyAction !== null}
+              onChange={(e) => {
+                setManualTargetBranch(e.target.value);
+                setManualInputError(null);
+              }}
+              placeholder="例如：main（可留空）"
+              className="w-full rounded border border-slate-200 px-2 py-1 font-mono text-xs outline-none focus:border-emerald-400"
+            />
+          </div>
+          <div className="space-y-1">
+            <label
+              htmlFor={`manual-summary-${run.runId}`}
+              className="block text-[10.5px] text-slate-700"
+            >
+              合入说明（可选）：
+            </label>
+            <input
+              id={`manual-summary-${run.runId}`}
+              data-testid="manual-summary-input"
+              type="text"
+              maxLength={MAX_DELIVERY_TEXT_LENGTH}
+              value={manualSummary}
+              disabled={busyAction !== null}
+              onChange={(e) => {
+                setManualSummary(e.target.value);
+                setManualInputError(null);
+              }}
+              placeholder="例如：已在本地终端合入并验证"
+              className="w-full rounded border border-slate-200 px-2 py-1 text-xs outline-none focus:border-emerald-400"
+            />
+          </div>
+        </div>
+        {manualInputError && (
+          <div
+            role="alert"
+            data-testid="manual-mark-merged-error"
+            className="rounded border border-rose-200 bg-rose-50 px-2 py-1 text-[10.5px] text-rose-700"
+          >
+            {manualInputError}
+          </div>
+        )}
+        <div className="flex justify-end gap-1.5">
+          <button
+            type="button"
+            disabled={busyAction !== null}
+            onClick={() => {
+              setShowManualMarkMerged(false);
+              setManualInputError(null);
+            }}
+            className="rounded border border-slate-200 px-2 py-0.5 text-[11px] text-slate-600 hover:bg-slate-50"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            data-testid="btn-confirm-manual-merged"
+            disabled={busyAction !== null || isDeliveryMerging}
+            onClick={handleSubmitManualMarkMerged}
+            className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2.5 py-0.5 text-[11px] font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+          >
+            {busyAction === "finalize:mark_merged" && <Loader2 className="h-3 w-3 animate-spin" />}
+            确认标记已合入
+          </button>
+        </div>
+      </div>
+    );
+  };
+
+  const renderDiscardConfirmation = () => {
+    if (!confirmingDiscard) return null;
+    return (
+      <div
+        data-testid="delivery-discard-confirm"
+        className="space-y-1.5 rounded-lg border border-slate-300 bg-slate-50 p-2.5 text-[11px] text-slate-700"
+      >
+        <div className="font-medium text-slate-800">
+          确认标记为「已归档不合入」？
+        </div>
+        <div className="text-[10.5px] text-slate-600">
+          将结束总审并明确标记为不再合入，不会自动删除本地 worktree（如需清理请另行点击清理按钮）。
+        </div>
+        <div className="flex justify-end gap-1.5">
+          <button
+            type="button"
+            disabled={busyAction !== null}
+            onClick={() => setConfirmingDiscard(false)}
+            className="rounded border border-slate-200 bg-white px-2 py-0.5 text-[11px] text-slate-600 hover:bg-slate-100"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            data-testid="btn-confirm-discard"
+            disabled={busyAction !== null || isDeliveryMerging}
+            onClick={() => void handleFinalize("mark_discarded")}
+            className="inline-flex items-center gap-1 rounded bg-slate-700 px-2.5 py-0.5 text-[11px] font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+          >
+            {busyAction === "finalize:mark_discarded" && (
+              <Loader2 className="h-3 w-3 animate-spin" />
+            )}
+            确认放弃合入
+          </button>
+        </div>
+      </div>
+    );
+  };
+
+  const renderRetryMergeForm = () => {
+    if (!showRetryInput) return null;
+    return (
+      <div
+        data-testid="retry-merge-form"
+        className="space-y-1.5 rounded-lg border border-sky-200 bg-white p-2.5 text-[11px]"
+      >
+        <label
+          htmlFor={`retry-merge-instruction-${run.runId}`}
+          className="block font-medium text-slate-800"
+        >
+          补充重试合入指示（可选）：
+        </label>
+        <textarea
+          id={`retry-merge-instruction-${run.runId}`}
+          data-testid="retry-merge-input"
+          rows={2}
+          maxLength={MAX_DELIVERY_TEXT_LENGTH}
+          value={retryInstruction}
+          disabled={busyAction !== null}
+          onChange={(e) => setRetryInstruction(e.target.value)}
+          placeholder="例如：已手动解决冲突，请直接复验并本地提交..."
+          className="w-full rounded border border-slate-200 px-2 py-1 text-xs outline-none focus:border-sky-400"
+        />
+        <div className="flex justify-end gap-1.5">
+          <button
+            type="button"
+            disabled={busyAction !== null}
+            onClick={() => setShowRetryInput(false)}
+            className="rounded border border-slate-200 px-2 py-0.5 text-[11px] text-slate-600 hover:bg-slate-50"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            data-testid="btn-confirm-retry-merge"
+            disabled={busyAction !== null || !canRetryMerge}
+            onClick={() =>
+              void handleFinalize("retry_merge", {
+                mergeInstruction: retryInstruction,
+              })
+            }
+            className="inline-flex items-center gap-1 rounded bg-sky-600 px-2.5 py-0.5 text-[11px] font-medium text-white hover:bg-sky-700 disabled:opacity-50"
+          >
+            {busyAction === "finalize:retry_merge" && <Loader2 className="h-3 w-3 animate-spin" />}
+            确认重新唤醒 Bot 合入
+          </button>
+        </div>
+      </div>
+    );
+  };
 
   const renderStageCard = (stageId: WorkflowStageId) => {
     const st = run.stages[stageId];
@@ -925,6 +1613,15 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
                     >
                       {runStatusBadge(run.status, run.activeGate).label}
                     </span>
+                    <span
+                      data-testid="detail-header-delivery-badge"
+                      data-delivery-status={effectiveDeliveryStatus}
+                      title={deliveryBadge.title}
+                      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium ${deliveryBadge.className}`}
+                    >
+                      {deliveryBadge.icon}
+                      <span>{deliveryBadge.label}</span>
+                    </span>
                     {isWaitingHostVerification && !isConvergenceFuse && (
                       <span className="rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[10px] font-medium text-indigo-700">
                         待宿主验证
@@ -1040,9 +1737,12 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
           <WorktreeStatusCard
             run={run}
             worktreeRevision={worktreeRevision + worktreeRefreshSeq}
-            busyCleanup={busyAction !== null}
+            busyCleanup={busyAction !== null || isDeliveryMerging}
             onCopy={copyText}
-            onRequestCleanup={() => void handleFinalize("cleanup_worktrees")}
+            onRequestCleanup={
+              isDeliveryMerging ? undefined : () => void handleFinalize("cleanup_worktrees")
+            }
+            onSnapshotChange={handleWorktreeSnapshotChange}
           />
 
           {run.status === "paused" && run.pauseReason && (
@@ -1087,9 +1787,12 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
             <WorktreeStatusCard
               run={run}
               worktreeRevision={worktreeRevision + worktreeRefreshSeq}
-              busyCleanup={busyAction !== null}
+              busyCleanup={busyAction !== null || isDeliveryMerging}
               onCopy={copyText}
-              onRequestCleanup={() => void handleFinalize("cleanup_worktrees")}
+              onRequestCleanup={
+                isDeliveryMerging ? undefined : () => void handleFinalize("cleanup_worktrees")
+              }
+              onSnapshotChange={handleWorktreeSnapshotChange}
             />
             {run.options.worktreeDegradedReason && (
               <div className="w-full rounded-lg bg-amber-50 px-2.5 py-1 text-[10.5px] text-amber-800">
@@ -2106,16 +2809,7 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
             </div>
           )}
 
-          {run.finalReview.overlappingFiles.length > 0 && (
-            <div className="rounded-lg border border-red-200 bg-red-50 p-2 text-[11px] text-red-800">
-              <div className="font-semibold">
-                前后端存在 {run.finalReview.overlappingFiles.length} 个重叠文件：
-              </div>
-              <div className="mt-1 font-mono text-[10px]">
-                {run.finalReview.overlappingFiles.join(", ")}
-              </div>
-            </div>
-          )}
+          {renderDeliveryContextSummary()}
 
           {run.finalReview.summaryExcerpt && (
             <div className="max-h-36 overflow-y-auto whitespace-pre-wrap rounded-lg bg-white/90 p-2 text-[11px] text-slate-700">
@@ -2152,32 +2846,94 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
             </div>
           )}
 
-          <div className="flex flex-wrap gap-1.5">
-            <button
-              type="button"
-              disabled={busyAction !== null}
-              onClick={() => void handleFinalize("mark_done")}
-              className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+          {renderMergedCleanableHint()}
+          {renderMergeOptionsPanel()}
+
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                data-testid="btn-approve-and-merge"
+                disabled={busyAction !== null || isDeliveryMerging}
+                aria-busy={busyAction === "finalize:approve_and_merge"}
+                onClick={() =>
+                  void handleFinalize("approve_and_merge", {
+                    policy: mergePolicy,
+                    mergeInstruction,
+                  })
+                }
+                className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-[11.5px] font-semibold text-white shadow-xs hover:bg-emerald-700 disabled:opacity-50"
+              >
+                {busyAction === "finalize:approve_and_merge" ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <GitMerge className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                批准并交由 Bot 合入
+              </button>
+              <button
+                type="button"
+                disabled={busyAction !== null || isDeliveryMerging}
+                onClick={() => {
+                  setShowRequestChanges((v) => !v);
+                  setShowManualMarkMerged(false);
+                  setConfirmingDiscard(false);
+                }}
+                className="rounded-lg border border-sky-300 bg-white px-2.5 py-1 text-[11px] font-medium text-sky-700 hover:bg-sky-50 disabled:opacity-50"
+              >
+                追加返修指示
+              </button>
+              <button
+                type="button"
+                data-testid="btn-open-manual-merged"
+                disabled={busyAction !== null || isDeliveryMerging}
+                onClick={() => {
+                  setShowManualMarkMerged((v) => !v);
+                  setShowRequestChanges(false);
+                  setConfirmingDiscard(false);
+                }}
+                className="rounded-lg border border-emerald-300 bg-white px-2.5 py-1 text-[11px] font-medium text-emerald-700 hover:bg-emerald-50 disabled:opacity-50"
+              >
+                标记已手动合入
+              </button>
+              <button
+                type="button"
+                data-testid="btn-mark-done-only"
+                disabled={busyAction !== null || isDeliveryMerging}
+                onClick={() => void handleFinalize("mark_done")}
+                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+              >
+                仅归档（暂不合入）
+              </button>
+              <button
+                type="button"
+                data-testid="btn-open-discard"
+                disabled={busyAction !== null || isDeliveryMerging}
+                onClick={() => {
+                  setConfirmingDiscard((v) => !v);
+                  setShowManualMarkMerged(false);
+                  setShowRequestChanges(false);
+                }}
+                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+              >
+                放弃合入
+              </button>
+              <button
+                type="button"
+                disabled={busyAction !== null || isDeliveryMerging}
+                onClick={() => void handleFinalize("cleanup_worktrees")}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+              >
+                <Trash2 className="h-3 w-3" aria-hidden="true" />
+                清理 worktree（全部角色）
+              </button>
+            </div>
+            <div
+              data-testid="approve-merge-permission-hint"
+              className="text-[10.5px] text-slate-600"
             >
-              标记总审完成（归档子房）
-            </button>
-            <button
-              type="button"
-              disabled={busyAction !== null}
-              onClick={() => setShowRequestChanges((v) => !v)}
-              className="rounded-lg border border-sky-300 bg-white px-2.5 py-1 text-[11px] font-medium text-sky-700 hover:bg-sky-50"
-            >
-              追加返修指示
-            </button>
-            <button
-              type="button"
-              disabled={busyAction !== null}
-              onClick={() => void handleFinalize("cleanup_worktrees")}
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] text-slate-700 hover:bg-slate-50"
-            >
-              <Trash2 className="h-3 w-3" />
-              清理 worktree（全部角色）
-            </button>
+              授权项目 Bot 自主评估遗留 P2、验证后本地提交并清理本次 worktree（绝不自动 git push / tag / release）。
+            </div>
           </div>
 
           {showRequestChanges && (
@@ -2212,6 +2968,490 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
               </div>
             </div>
           )}
+
+          {renderManualMarkMergedForm()}
+          {renderDiscardConfirmation()}
+        </div>
+      )}
+
+      {/* Delivery Status Panel for completed or explicit-delivery runs */}
+      {run.status !== "awaiting_final_review" && (run.status === "done" || delivery !== null) && (
+        <div ref={finalReviewCardRef}>
+          {effectiveDeliveryStatus === "unmerged" && (
+            <div
+              data-testid="delivery-unmerged-card"
+              className="space-y-2.5 rounded-xl border-2 border-amber-300 bg-amber-50/70 p-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <GitMerge className="h-4 w-4 text-amber-600" aria-hidden="true" />
+                  <span className="text-xs font-semibold text-amber-900">
+                    待合入主分支
+                  </span>
+                </div>
+                <span className="rounded-full border border-amber-300 bg-white px-2 py-0.5 text-[10px] font-medium text-amber-800">
+                  {resolvedDelivery.isDerivedLegacy ? "历史记录 · 无交付回执" : "流水线已完成 · 未合入"}
+                </span>
+              </div>
+
+              {resolvedDelivery.isDerivedLegacy && (
+                <div
+                  data-testid="delivery-legacy-warning"
+                  className="rounded-lg border border-amber-200 bg-white/90 px-2.5 py-1.5 text-[11px] text-amber-900"
+                >
+                  历史记录缺少交付回执：代码可能已手工合入或仍停留在 worktree，请人工核对目标分支状态后再决定交由 Bot 合入或标记已手动合入（系统不会自动重复合入）。
+                </div>
+              )}
+
+              {renderMergedCleanableHint()}
+              {renderDeliveryContextSummary()}
+              {renderMergeOptionsPanel()}
+
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="btn-approve-and-merge"
+                    disabled={busyAction !== null || isDeliveryMerging}
+                    aria-busy={busyAction === "finalize:approve_and_merge"}
+                    onClick={() =>
+                      void handleFinalize("approve_and_merge", {
+                        policy: mergePolicy,
+                        mergeInstruction,
+                      })
+                    }
+                    className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1 text-[11px] font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                  >
+                    {busyAction === "finalize:approve_and_merge" ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <GitMerge className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                    交由 Bot 合入
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="btn-open-manual-merged"
+                    disabled={busyAction !== null || isDeliveryMerging}
+                    onClick={() => {
+                      setShowManualMarkMerged((v) => !v);
+                      setConfirmingDiscard(false);
+                    }}
+                    className="rounded-lg border border-emerald-300 bg-white px-2.5 py-1 text-[11px] font-medium text-emerald-700 hover:bg-emerald-50 disabled:opacity-50"
+                  >
+                    标记已手动合入
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="btn-open-discard"
+                    disabled={busyAction !== null || isDeliveryMerging}
+                    onClick={() => {
+                      setConfirmingDiscard((v) => !v);
+                      setShowManualMarkMerged(false);
+                    }}
+                    className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    放弃合入
+                  </button>
+                  {cleanupAllowed && (
+                    <button
+                      type="button"
+                      disabled={busyAction !== null || isDeliveryMerging}
+                      onClick={() => void handleFinalize("cleanup_worktrees")}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                    >
+                      <Trash2 className="h-3 w-3" aria-hidden="true" />
+                      清理 worktree
+                    </button>
+                  )}
+                </div>
+                <div
+                  data-testid="approve-merge-permission-hint"
+                  className="text-[10.5px] text-slate-600"
+                >
+                  授权项目 Bot 自主评估遗留 P2、验证后本地提交并清理本次 worktree（绝不自动 git push）。
+                </div>
+              </div>
+
+              {renderManualMarkMergedForm()}
+              {renderDiscardConfirmation()}
+            </div>
+          )}
+
+          {effectiveDeliveryStatus === "merging" && (
+            <div
+              data-testid="delivery-merging-card"
+              className="space-y-2.5 rounded-xl border-2 border-sky-300 bg-sky-50/70 p-3 text-xs text-sky-950"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <Loader2 className="h-4 w-4 animate-spin text-sky-600" aria-hidden="true" />
+                  <span className="font-semibold text-sky-900">项目 Bot 合入中</span>
+                </div>
+                <span className="rounded-full border border-sky-200 bg-white px-2 py-0.5 text-[10px] font-medium text-sky-700">
+                  {delivery?.policy === "merge_only" ? "仅合入模式" : "自主评估 P2 并合入"}
+                </span>
+              </div>
+
+              <div className="space-y-1 rounded-lg border border-sky-200/80 bg-white/90 p-2 text-[11px] text-slate-700">
+                <div>
+                  授权时间：{formatDeliveryLocalTime(delivery?.approvedAt, true)}
+                  {delivery?.mergeStartedAt
+                    ? ` · 开始于 ${formatDeliveryLocalTime(delivery.mergeStartedAt, true)}`
+                    : ""}
+                  {delivery?.targetBranch ? ` · 目标分支 ${delivery.targetBranch}` : ""}
+                </div>
+                {delivery?.mergeInstruction && (
+                  <div className="whitespace-pre-wrap text-slate-800">
+                    <span className="font-medium">合入附言：</span>
+                    {delivery.mergeInstruction}
+                  </div>
+                )}
+                <div className="text-[10.5px] text-sky-800">
+                  合入期间已锁定重复授权与 worktree 清理，等待项目母房 Bot 回写交付结果。
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {onOpenProjectRoom && (
+                  <button
+                    type="button"
+                    data-testid="btn-open-project-room-merging"
+                    onClick={() => onOpenProjectRoom(run.projectRoomId)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-sky-300 bg-white px-2.5 py-1 text-[11px] font-medium text-sky-800 hover:bg-sky-50"
+                  >
+                    <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                    查看母房进度
+                  </button>
+                )}
+                <button
+                  type="button"
+                  data-testid="btn-retry-merge"
+                  disabled={busyAction !== null || !canRetryMerge}
+                  onClick={() => setShowRetryInput((v) => !v)}
+                  className="inline-flex items-center gap-1 rounded-lg bg-sky-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-sky-700 disabled:opacity-50"
+                >
+                  <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                  重新唤醒 Bot 合入
+                </button>
+                {!canRetryMerge && (
+                  <span
+                    data-testid="retry-merge-cooldown-hint"
+                    className="text-[10.5px] text-slate-600"
+                  >
+                    静默满 5 分钟且母房空闲后可重试
+                    {mergeIdleElapsedMs !== null
+                      ? `（还需约 ${Math.max(1, Math.ceil((WORKFLOW_MERGE_RETRY_IDLE_MS - mergeIdleElapsedMs) / 60_000))} 分钟）`
+                      : ""}
+                  </span>
+                )}
+              </div>
+
+              {renderRetryMergeForm()}
+            </div>
+          )}
+
+          {effectiveDeliveryStatus === "merge_blocked" && (
+            <div
+              data-testid="delivery-blocked-card"
+              className="space-y-2.5 rounded-xl border-2 border-rose-300 bg-rose-50/70 p-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <AlertTriangle className="h-4 w-4 text-rose-600" aria-hidden="true" />
+                  <span className="text-xs font-semibold text-rose-900">合入受阻</span>
+                </div>
+                {delivery?.updatedAt && (
+                  <span className="text-[10px] text-rose-700">
+                    更新于 {formatDeliveryLocalTime(delivery.updatedAt, true)}
+                  </span>
+                )}
+              </div>
+
+              <div
+                data-testid="delivery-blocked-reason"
+                className="whitespace-pre-wrap rounded-lg border border-rose-200 bg-white/95 p-2.5 text-[11.5px] text-rose-900"
+              >
+                {delivery?.blockedReason || "项目 Bot 在合入或验证过程中受阻，未提供详细原因。"}
+              </div>
+
+              {delivery?.gitEvidence &&
+                (delivery.gitEvidence.truncated === true ||
+                  delivery.gitEvidence.complete === false) && (
+                  <div
+                    data-testid="delivery-evidence-incomplete-hint"
+                    className="rounded-lg border border-amber-200 bg-amber-50/90 px-2.5 py-1.5 text-[10.5px] text-amber-900"
+                  >
+                    {delivery.gitEvidence.truncated
+                      ? `Git 证据达到自动采集上限${typeof delivery.gitEvidence.fileCount === "number" ? `（涉及 ${delivery.gitEvidence.fileCount} 个文件）` : ""}，无法自动核验完整合入；请先核对本地目标分支，确认后使用「标记已手动合入」登记。`
+                      : "过审工作树的 Git 证据不完整，无法自动核验完整合入；请先核对本地目标分支，确认后使用「标记已手动合入」登记。"}
+                  </div>
+                )}
+
+              {delivery?.verificationSummary && (
+                <div className="whitespace-pre-wrap rounded-lg border border-slate-200 bg-white/90 p-2 font-mono text-[10.5px] text-slate-700">
+                  {delivery.verificationSummary}
+                </div>
+              )}
+
+              {(delivery?.approvedBy === "human" || delivery?.mergeInstruction) && (
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-lg border border-slate-200/80 bg-white/90 px-2.5 py-1.5 text-[10.5px] text-slate-600">
+                  <span>
+                    授权策略：{delivery?.policy === "merge_only" ? "仅合入模式" : "自主评估 P2 并合入"}
+                  </span>
+                  {delivery?.targetBranch && (
+                    <span className="font-mono text-slate-700">· 目标分支 {delivery.targetBranch}</span>
+                  )}
+                  {delivery?.mergeInstruction && (
+                    <span className="whitespace-pre-wrap text-slate-700">
+                      · 附言：{delivery.mergeInstruction}
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {delivery?.p2Handled && delivery.p2Handled.length > 0 && (
+                <div
+                  data-testid="delivery-p2-handled-list"
+                  className="space-y-1.5 rounded-lg border border-slate-200/80 bg-white/90 p-2"
+                >
+                  <div className="text-[10.5px] font-semibold text-slate-700">
+                    已记录 P2 处置（{delivery.p2Handled.length} 项）
+                  </div>
+                  <div className="space-y-1">
+                    {delivery.p2Handled.map((item, idx) => {
+                      const p2Badge = formatDeliveryP2ActionBadge(item.action, true);
+                      return (
+                        <div
+                          key={`blocked-p2-handled-${idx}`}
+                          className="flex flex-wrap items-start gap-1.5 rounded border border-slate-100 bg-slate-50/80 px-2 py-1 text-[10.5px]"
+                        >
+                          <span
+                            className={`shrink-0 rounded border px-1.5 py-0.2 text-[10px] font-medium ${p2Badge.className}`}
+                          >
+                            {p2Badge.label}
+                          </span>
+                          <div className="min-w-0 flex-1 text-slate-700">
+                            <div>{item.findingSummary}</div>
+                            {item.note && (
+                              <div className="mt-0.5 text-[10px] text-slate-500">
+                                备注：{item.note}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {renderDeliveryContextSummary()}
+
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  data-testid="btn-retry-merge"
+                  disabled={busyAction !== null || !canRetryMerge}
+                  onClick={() => {
+                    setShowRetryInput((v) => !v);
+                    setShowManualMarkMerged(false);
+                    setConfirmingDiscard(false);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                >
+                  <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                  重试 Bot 合入
+                </button>
+                <button
+                  type="button"
+                  data-testid="btn-open-manual-merged"
+                  disabled={busyAction !== null}
+                  onClick={() => {
+                    setShowManualMarkMerged((v) => !v);
+                    setShowRetryInput(false);
+                    setConfirmingDiscard(false);
+                  }}
+                  className="rounded-lg border border-emerald-300 bg-white px-2.5 py-1 text-[11px] font-medium text-emerald-700 hover:bg-emerald-50 disabled:opacity-50"
+                >
+                  标记已手动合入
+                </button>
+                <button
+                  type="button"
+                  data-testid="btn-open-discard"
+                  disabled={busyAction !== null}
+                  onClick={() => {
+                    setConfirmingDiscard((v) => !v);
+                    setShowRetryInput(false);
+                    setShowManualMarkMerged(false);
+                  }}
+                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+                >
+                  放弃合入
+                </button>
+                {cleanupAllowed && (
+                  <button
+                    type="button"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleFinalize("cleanup_worktrees")}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    <Trash2 className="h-3 w-3" aria-hidden="true" />
+                    清理 worktree
+                  </button>
+                )}
+              </div>
+
+              {renderRetryMergeForm()}
+              {renderManualMarkMergedForm()}
+              {renderDiscardConfirmation()}
+            </div>
+          )}
+
+          {effectiveDeliveryStatus === "merged" && delivery && (
+            <div
+              data-testid="delivery-merged-card"
+              className="space-y-2.5 rounded-xl border border-emerald-300 bg-emerald-50/60 p-3 text-[11px] text-slate-800"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <CheckCircle2 className="h-4 w-4 text-emerald-600" aria-hidden="true" />
+                  <span className="text-xs font-semibold text-emerald-900">
+                    已合入交付回执
+                  </span>
+                  {delivery.targetBranch && (
+                    <span className="rounded bg-white px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-800">
+                      {delivery.targetBranch}
+                    </span>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-emerald-800">
+                  <span>
+                    {delivery.updatedBy === "project-bot" ? "项目 Bot 回写" : "人工标记"}
+                  </span>
+                  {delivery.mergedAt && (
+                    <span>· {formatDeliveryLocalTime(delivery.mergedAt, true)}</span>
+                  )}
+                </div>
+              </div>
+
+              {/* Merged commit pills or manual no-hash receipt */}
+              {delivery.mergedCommits.length > 0 ? (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[10.5px] font-medium text-slate-600">合入提交：</span>
+                  {delivery.mergedCommits.map((commit) => (
+                    <button
+                      key={commit}
+                      type="button"
+                      data-testid="delivery-commit-pill"
+                      onClick={() => copyText(commit, "提交哈希")}
+                      title={`点击复制完整提交哈希：${commit}`}
+                      className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-white px-2 py-0.5 font-mono text-[10.5px] font-medium text-emerald-800 hover:bg-emerald-100/70"
+                    >
+                      <span>{shortCommitHash(commit)}</span>
+                      <Copy className="h-2.5 w-2.5" aria-hidden="true" />
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <div
+                  data-testid="delivery-manual-no-hash"
+                  className="rounded-lg border border-emerald-200/80 bg-white/90 px-2.5 py-1.5 text-[11px] text-slate-700"
+                >
+                  人工标记已合入，未提供提交哈希
+                </div>
+              )}
+
+              {delivery.summary && (
+                <div className="whitespace-pre-wrap rounded-lg border border-emerald-100 bg-white/90 p-2 text-[11px] text-slate-700">
+                  {delivery.summary}
+                </div>
+              )}
+
+              {(delivery.approvedBy === "human" || delivery.mergeInstruction) && (
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-lg border border-emerald-100 bg-white/80 px-2.5 py-1 text-[10.5px] text-slate-600">
+                  <span>
+                    授权策略：{delivery.policy === "merge_only" ? "仅合入模式" : "自主评估 P2 并合入"}
+                  </span>
+                  {delivery.mergeInstruction && (
+                    <span className="whitespace-pre-wrap text-slate-700">
+                      · 附言：{delivery.mergeInstruction}
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {delivery.verificationSummary && (
+                <div
+                  data-testid="delivery-verification-summary"
+                  className="space-y-0.5 rounded-lg border border-slate-200/80 bg-white/90 p-2"
+                >
+                  <div className="text-[10.5px] font-semibold text-slate-700">验证摘要</div>
+                  <div className="whitespace-pre-wrap font-mono text-[10.5px] text-slate-600">
+                    {delivery.verificationSummary}
+                  </div>
+                </div>
+              )}
+
+              {delivery.p2Handled.length > 0 && (
+                <div
+                  data-testid="delivery-p2-handled-list"
+                  className="space-y-1.5 rounded-lg border border-slate-200/80 bg-white/90 p-2"
+                >
+                  <div className="text-[10.5px] font-semibold text-slate-700">
+                    遗留 P2 处置明细（{delivery.p2Handled.length} 项）
+                  </div>
+                  <div className="space-y-1">
+                    {delivery.p2Handled.map((item, idx) => {
+                      const p2Badge = formatDeliveryP2ActionBadge(item.action, true);
+                      return (
+                        <div
+                          key={`p2-handled-${idx}`}
+                          className="flex flex-wrap items-start gap-1.5 rounded border border-slate-100 bg-slate-50/80 px-2 py-1 text-[10.5px]"
+                        >
+                          <span
+                            className={`shrink-0 rounded border px-1.5 py-0.2 text-[10px] font-medium ${p2Badge.className}`}
+                          >
+                            {p2Badge.label}
+                          </span>
+                          <div className="min-w-0 flex-1 text-slate-700">
+                            <div>{item.findingSummary}</div>
+                            {item.note && (
+                              <div className="mt-0.5 text-[10px] text-slate-500">
+                                备注：{item.note}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {effectiveDeliveryStatus === "discarded" && (
+            <div
+              data-testid="delivery-discarded-card"
+              className="space-y-1.5 rounded-xl border border-slate-200 bg-slate-50/80 p-3 text-[11px] text-slate-600"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-slate-700">已归档不合入</span>
+                {delivery?.updatedAt && (
+                  <span className="text-[10px] text-slate-500">
+                    {formatDeliveryLocalTime(delivery.updatedAt, true)}
+                  </span>
+                )}
+              </div>
+              {delivery?.summary && (
+                <div className="whitespace-pre-wrap text-slate-700">{delivery.summary}</div>
+              )}
+              <div className="text-[10.5px] text-slate-500">
+                已明确放弃合入，未自动删除本地 worktree（如需清理请使用下方清理按钮）。
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -2239,15 +3479,19 @@ export const WorkflowRunDetailBody: React.FC<WorkflowRunDetailBodyProps> = ({
       {(run.status === "done" || run.status === "stopped" || run.status === "failed") &&
         (run.worktrees.backend?.status === "active" ||
           run.worktrees.frontend?.status === "active") && (
-          <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs">
-            <span className="text-slate-600">当前 run 仍保留独立 worktree 现场（清理将移除全部活跃角色的 worktree）</span>
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs">
+            <span className="text-slate-600">
+              {isDeliveryMerging
+                ? "项目 Bot 合入进行中，已临时锁定 worktree 清理以防冲突"
+                : "当前 run 仍保留独立 worktree 现场（清理将移除全部活跃角色的 worktree）"}
+            </span>
             <button
               type="button"
-              disabled={busyAction !== null}
+              disabled={busyAction !== null || isDeliveryMerging}
               onClick={() => void handleFinalize("cleanup_worktrees")}
-              className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100"
+              className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50"
             >
-              <Trash2 className="h-3 w-3" />
+              <Trash2 className="h-3 w-3" aria-hidden="true" />
               清理 worktree 现场（全部角色）
             </button>
           </div>

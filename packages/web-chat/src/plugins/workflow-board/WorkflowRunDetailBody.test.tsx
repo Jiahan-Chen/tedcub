@@ -15,6 +15,7 @@ import {
   api,
   type WorkflowBotInterventionRecord,
   type WorkflowBotInterventionTrigger,
+  type WorkflowDeliveryState,
 } from "../../api";
 import { WorkflowOverviewStage } from "../../components/WorkflowOverviewStage";
 import { WorkflowBoardTab } from "./WorkflowBoardTab";
@@ -24,11 +25,15 @@ import {
 } from "./WorkflowRunDetailBody";
 import { extractCleanupConfirmation } from "./worktree-cleanup";
 import {
+  areAllExistingWorktreesMergedCleanable,
   formatBotInterventionBadgeLabel,
   getBotInterventionQuota,
   getGateAllowedChoices,
   getLongTaskIsolationMode,
   longTaskIsolationBadge,
+  parseManualMergedCommitsInput,
+  shouldRefreshOnDeliveryError,
+  validateDeliveryTextInput,
   validateInterventionPrepareInput,
 } from "./workflow-view-helpers";
 
@@ -4442,6 +4447,1123 @@ test("rework regression: WorkflowRunDetailBody cleanup handles two distinct 409s
           root!.unmount();
         });
       }
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Proposal 20261218-1147: Delivery Status Visualization & Bot Auto-Merge Tests
+// ---------------------------------------------------------------------------
+
+function findAllElementsByTestId(root: MiniNode, testId: string): MiniElement[] {
+  const out: MiniElement[] = [];
+  const walk = (node: MiniNode) => {
+    if (node instanceof MiniElement && node.getAttribute("data-testid") === testId) {
+      out.push(node);
+    }
+    for (const child of node.childNodes) walk(child);
+  };
+  walk(root);
+  return out;
+}
+
+function makeDeliveryFixture(overrides: Partial<WorkflowDeliveryState> = {}): WorkflowDeliveryState {
+  return {
+    status: "unmerged",
+    policy: "auto_p2_then_merge",
+    approvedBy: null,
+    approvedAt: null,
+    mergeStartedAt: null,
+    mergedAt: null,
+    targetBranch: null,
+    mergedCommits: [],
+    p2Handled: [],
+    verificationSummary: null,
+    blockedReason: null,
+    summary: null,
+    updatedAt: "2026-12-19T04:00:00.000Z",
+    updatedBy: "system",
+    ...overrides,
+  };
+}
+
+function attachDelivery(run: WorkflowRunState, delivery: WorkflowDeliveryState): WorkflowRunState {
+  return {
+    ...run,
+    finalReview: {
+      ...run.finalReview,
+      ...({ delivery } as Record<string, unknown>),
+    } as WorkflowRunState["finalReview"],
+  };
+}
+
+test("Proposal 1147: strict API contract mock validates finalize delivery actions, rejects unknown/missing keys, and enforces query param whitelist", async () => {
+  const origFetch = globalThis.fetch;
+  const ALLOWED_KEYS_BY_ACTION: Record<string, Set<string>> = {
+    approve_and_merge: new Set(["action", "policy", "mergeInstruction"]),
+    retry_merge: new Set(["action", "mergeInstruction"]),
+    mark_merged: new Set(["action", "mergedCommits", "targetBranch", "summary"]),
+    mark_discarded: new Set(["action"]),
+    mark_done: new Set(["action"]),
+    request_changes: new Set(["action", "instruction"]),
+    cleanup_worktrees: new Set(["action", "force", "confirmationId"]),
+  };
+
+  const capturedCalls: Array<{ method: string; url: string; body?: Record<string, unknown> }> = [];
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const method = (init?.method || "GET").toUpperCase();
+    const parsedUrl = new URL(rawUrl, "http://127.0.0.1");
+
+    // Strict query check for GET /api/workflows/runs (allows projectRoomId / cursor, rejects offset or unknown keys)
+    if (parsedUrl.pathname === "/api/workflows/runs" && method === "GET") {
+      const allowedQuery = new Set(["projectRoomId", "cursor"]);
+      for (const key of parsedUrl.searchParams.keys()) {
+        if (!allowedQuery.has(key)) {
+          return new Response(
+            JSON.stringify({ ok: false, code: "INVALID_ARGUMENT", message: `Unknown query key: ${key}` }),
+            { status: 400, headers: { "Content-Type": "application/json" } },
+          );
+        }
+      }
+      capturedCalls.push({ method, url: parsedUrl.pathname + parsedUrl.search });
+      return new Response(JSON.stringify({ revision: 1, runs: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+
+    const finalizeMatch = parsedUrl.pathname.match(/^\/api\/workflows\/runs\/([^/]+)\/finalize$/);
+    if (finalizeMatch && method === "POST") {
+      const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+      const action = typeof body.action === "string" ? body.action : "";
+      const allowed = ALLOWED_KEYS_BY_ACTION[action];
+      if (!allowed) {
+        return new Response(
+          JSON.stringify({ ok: false, code: "INVALID_ARGUMENT", message: `Invalid action: ${action}` }),
+          { status: 400, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      for (const key of Object.keys(body)) {
+        if (!allowed.has(key)) {
+          return new Response(
+            JSON.stringify({ ok: false, code: "INVALID_ARGUMENT", message: `Unknown body key: ${key}` }),
+            { status: 400, headers: { "Content-Type": "application/json" } },
+          );
+        }
+      }
+      if (action === "request_changes" && (typeof body.instruction !== "string" || !body.instruction.trim())) {
+        return new Response(
+          JSON.stringify({ ok: false, code: "INVALID_ARGUMENT", message: "Missing required key: instruction" }),
+          { status: 400, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      capturedCalls.push({ method, url: parsedUrl.pathname, body });
+      return new Response(JSON.stringify({ ok: true, statusCode: 200, message: `ok:${action}` }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+
+    return new Response(JSON.stringify({ ok: false, message: `Unexpected ${method} ${parsedUrl.pathname}` }), {
+      status: 404,
+      headers: { "Content-Type": "application/json" },
+    });
+  }) as typeof fetch;
+
+  try {
+    // 1. Valid finalize actions pass strict key validation
+    const res1 = await api.finalizeWorkflowRun("wf_1147", {
+      action: "approve_and_merge",
+      policy: "auto_p2_then_merge",
+      mergeInstruction: "第 2 条 P2 延后",
+    });
+    assert.equal(res1.ok, true);
+
+    const res2 = await api.finalizeWorkflowRun("wf_1147", {
+      action: "retry_merge",
+      mergeInstruction: "已解决冲突",
+    });
+    assert.equal(res2.ok, true);
+
+    const res3 = await api.finalizeWorkflowRun("wf_1147", {
+      action: "mark_merged",
+      mergedCommits: ["55d91d4"],
+      targetBranch: "main",
+      summary: "手工验证通过",
+    });
+    assert.equal(res3.ok, true);
+
+    const res4 = await api.finalizeWorkflowRun("wf_1147", {
+      action: "mark_discarded",
+    });
+    assert.equal(res4.ok, true);
+
+    // 2. Unknown body key is rejected (never silently swallowed)
+    await assert.rejects(
+      () =>
+        api.finalizeWorkflowRun("wf_1147", {
+          action: "mark_discarded",
+          unexpectedKey: true,
+        } as unknown as Parameters<typeof api.finalizeWorkflowRun>[1]),
+      /Unknown body key: unexpectedKey/,
+    );
+
+    // 3. Missing required key for request_changes is rejected
+    await assert.rejects(
+      () =>
+        api.finalizeWorkflowRun("wf_1147", {
+          action: "request_changes",
+        } as unknown as Parameters<typeof api.finalizeWorkflowRun>[1]),
+      /Missing required key: instruction/,
+    );
+
+    // 4. Valid query (cursor) passes while invalid query (offset) is rejected
+    const okCursorRes = await fetch("/api/workflows/runs?projectRoomId=room_1&cursor=abc");
+    assert.equal(okCursorRes.status, 200);
+    const badOffsetRes = await fetch("/api/workflows/runs?projectRoomId=room_1&offset=20");
+    assert.equal(badOffsetRes.status, 400);
+    const badBody = (await badOffsetRes.json()) as { code?: string };
+    assert.equal(badBody.code, "INVALID_ARGUMENT");
+
+    assert.equal(capturedCalls.length, 5);
+    assert.deepEqual(capturedCalls[0].body, {
+      action: "approve_and_merge",
+      policy: "auto_p2_then_merge",
+      mergeInstruction: "第 2 条 P2 延后",
+    });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("Proposal 1147: WorkflowOverviewStage renders all 6 delivery badges, unmerged filter counts, blocked/legacy strips, and copies full commit hash", async () => {
+  await withMiniDom(async (_doc, container) => {
+    const writes: string[] = [];
+    const notices: string[] = [];
+    const openedProjectRooms: string[] = [];
+    const navigatorWithClipboard = globalThis.navigator as unknown as {
+      clipboard?: { writeText(value: string): Promise<void> };
+    };
+    navigatorWithClipboard.clipboard = {
+      writeText: async (text) => {
+        writes.push(text);
+      },
+    };
+
+    const fullCommitHash = "55d91d4a7c8b9e0f1234567890abcdef12345678";
+    const runs: WorkflowRunState[] = [
+      {
+        ...makeCleanableRun("wf_dev", "正在研发", "2026-12-19T04:01:00.000Z"),
+        status: "running",
+        currentStage: "dev",
+      },
+      {
+        ...makeCleanableRun("wf_legacy_done", "历史未合入任务", "2026-12-19T04:02:00.000Z"),
+        status: "done",
+        currentStage: null,
+        finalReview: {
+          summarySubRoomId: null,
+          summaryExcerpt: "历史总结",
+          overlappingFiles: ["packages/web-chat/src/api.ts"],
+          finalizedBy: "human",
+          finalizedAt: "2026-12-18T10:00:00.000Z",
+        },
+      },
+      attachDelivery(
+        {
+          ...makeCleanableRun("wf_merging", "Bot 合入中任务", "2026-12-19T04:03:00.000Z"),
+          status: "done",
+          currentStage: null,
+        },
+        makeDeliveryFixture({
+          status: "merging",
+          approvedBy: "human",
+          approvedAt: "2026-12-19T04:03:00.000Z",
+          mergeStartedAt: "2026-12-19T04:03:00.000Z",
+          targetBranch: "main",
+          updatedAt: "2026-12-19T04:03:00.000Z",
+          updatedBy: "human",
+        }),
+      ),
+      attachDelivery(
+        {
+          ...makeCleanableRun("wf_merged", "已合入任务", "2026-12-19T04:04:00.000Z"),
+          status: "done",
+          currentStage: null,
+        },
+        makeDeliveryFixture({
+          status: "merged",
+          approvedBy: "human",
+          mergedAt: "2026-12-19T04:04:00.000Z",
+          targetBranch: "main",
+          mergedCommits: [fullCommitHash],
+          p2Handled: [{ findingSummary: "优化提示文案", action: "fixed" }],
+          verificationSummary: "npm run typecheck: 0 errors",
+          updatedAt: "2026-12-19T04:04:00.000Z",
+          updatedBy: "project-bot",
+        }),
+      ),
+      attachDelivery(
+        {
+          ...makeCleanableRun("wf_blocked", "受阻任务", "2026-12-19T04:05:00.000Z"),
+          status: "done",
+          currentStage: null,
+        },
+        makeDeliveryFixture({
+          status: "merge_blocked",
+          approvedBy: "human",
+          blockedReason: "合并冲突：workflow-runner.ts 第 4390 行",
+          updatedAt: "2026-12-19T04:05:00.000Z",
+          updatedBy: "project-bot",
+        }),
+      ),
+      attachDelivery(
+        {
+          ...makeCleanableRun("wf_discarded", "归档不合入任务", "2026-12-19T04:06:00.000Z"),
+          status: "done",
+          currentStage: null,
+        },
+        makeDeliveryFixture({
+          status: "discarded",
+          updatedAt: "2026-12-19T04:06:00.000Z",
+          updatedBy: "human",
+        }),
+      ),
+    ];
+
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () => {
+        root.render(
+          <WorkflowOverviewStage
+            workflowRuns={runs}
+            rooms={[PROJECT_ROOM]}
+            liveStageByKey={{}}
+            onRefreshRuns={async () => {}}
+            onOpenProjectRoom={(roomId) => openedProjectRooms.push(roomId)}
+            onOpenStageSubRoom={() => {}}
+            onNotice={(msg) => notices.push(msg)}
+          />,
+        );
+      });
+
+      // 1. All 6 delivery statuses render corresponding badges
+      const badges = findAllElementsByTestId(container, "workflow-delivery-badge");
+      const statuses = badges.map((el) => el.getAttribute("data-delivery-status")).sort();
+      assert.deepEqual(statuses, [
+        "discarded",
+        "merge_blocked",
+        "merged",
+        "merging",
+        "not_ready",
+        "unmerged",
+      ]);
+
+      // Verify badge labels and overlapping files badge
+      assert.ok(container.textContent.includes("研发中"));
+      assert.ok(container.textContent.includes("待合入"));
+      assert.ok(container.textContent.includes("Bot 合入中"));
+      assert.ok(container.textContent.includes("已合入 main@55d91d4"));
+      assert.ok(container.textContent.includes("合入受阻"));
+      assert.ok(container.textContent.includes("已归档不合入"));
+      assert.ok(findElementByTestId(container, "overview-overlapping-files-badge"));
+
+      // Blocked strip & legacy missing-receipt strip are visibly highlighted
+      assert.ok(findElementByTestId(container, "overview-delivery-blocked-strip")?.textContent.includes("workflow-runner.ts"));
+      assert.ok(findElementByTestId(container, "overview-delivery-legacy-strip")?.textContent.includes("缺少交付回执"));
+
+      // Copy commit button copies FULL commit hash
+      const copyCommitBtn = findElementByTestId(container, "overview-copy-commit");
+      assert.ok(copyCommitBtn);
+      await act(async () => {
+        copyCommitBtn.click();
+      });
+      assert.deepEqual(writes, [fullCommitHash]);
+      assert.ok(notices.some((n) => n.includes("已复制")));
+
+      // Quick button for merging opens project room
+      const roomBtn = findButtonsByText(container, "查看母房进度")[0];
+      assert.ok(roomBtn);
+      await act(async () => {
+        roomBtn.click();
+      });
+      assert.deepEqual(openedProjectRooms, ["room_proj_1"]);
+
+      // 2. Clicking "待合入" filter pill filters strictly to unmerged runs (count = 1)
+      const unmergedFilterBtn = findButtonsByText(container, "待合入")[0];
+      assert.ok(unmergedFilterBtn);
+      assert.ok(unmergedFilterBtn.textContent.includes("1"));
+      await act(async () => {
+        unmergedFilterBtn.click();
+      });
+      const filteredBadges = findAllElementsByTestId(container, "workflow-delivery-badge");
+      assert.equal(filteredBadges.length, 1);
+      assert.equal(filteredBadges[0].getAttribute("data-delivery-status"), "unmerged");
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+});
+
+test("Proposal 1147: awaiting_final_review renders worktrees/overlaps/latest-P2, prevents duplicate approve_and_merge submit, and refreshes on 409 without auto-retry", async () => {
+  await withMiniDom(async (_doc, container) => {
+    const origFetch = globalThis.fetch;
+    const finalizeBodies: Array<Record<string, unknown>> = [];
+    let resolveFirstFetch: ((res: Response) => void) | null = null;
+    let refreshCount = 0;
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method || "GET").toUpperCase();
+      assert.equal(method, "POST");
+      assert.equal(url, "/api/workflows/runs/wf_approve_1/finalize");
+      const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+      finalizeBodies.push(body);
+      return await new Promise<Response>((resolve) => {
+        resolveFirstFetch = resolve;
+      });
+    }) as typeof fetch;
+
+    const run: WorkflowRunState = {
+      ...makeCleanableRun("wf_approve_1", "总审一键授权", "2026-12-19T04:10:00.000Z"),
+      status: "awaiting_final_review",
+      finalReview: {
+        summarySubRoomId: null,
+        summaryExcerpt: "前后端单测通过",
+        overlappingFiles: ["packages/web-chat/src/api.ts"],
+        finalizedBy: null,
+        finalizedAt: null,
+      },
+      reviews: [
+        {
+          round: 1,
+          subRoomId: "room_rev_1",
+          verdict: "CHANGES_REQUESTED",
+          blockingCount: 1,
+          noteCount: 1,
+          summary: "旧轮次",
+          contractCheck: "PASS",
+          requiredChecks: [],
+          findings: [
+            { severity: "P2", owner: "frontend", location: "old.tsx:1", problem: "旧轮次P2不应出现", suggestion: "无需处理" },
+          ],
+          recordedAt: "2026-12-19T03:00:00.000Z",
+        },
+        {
+          round: 2,
+          subRoomId: "room_rev_2",
+          verdict: "PASS",
+          blockingCount: 0,
+          noteCount: 1,
+          summary: "终审通过",
+          contractCheck: "PASS",
+          requiredChecks: [],
+          findings: [
+            { severity: "P1", owner: "backend", location: "be.ts:2", problem: "非P2项", suggestion: "保留说明" },
+            { severity: "P2", owner: "frontend", location: "Detail.tsx:88", problem: "按钮文案可更紧凑", suggestion: "精简字数" },
+          ],
+          recordedAt: "2026-12-19T04:00:00.000Z",
+        },
+      ],
+    };
+
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () => {
+        root.render(
+          <WorkflowRunDetailBody
+            run={run}
+            liveStageByKey={{}}
+            showOverviewHeader
+            onOpenStageSubRoom={() => {}}
+            onRefreshRuns={async () => {
+              refreshCount += 1;
+            }}
+          />,
+        );
+      });
+
+      // Worktree paths, overlapping files, ONLY latest-round P2, and permission transparency hint
+      const wtSummary = findElementByTestId(container, "delivery-worktree-summary");
+      assert.ok(wtSummary?.textContent.includes("/tmp/wt/wf_approve_1/backend"));
+      assert.ok(wtSummary?.textContent.includes("/tmp/wt/wf_approve_1/frontend"));
+      assert.ok(findElementByTestId(container, "delivery-overlapping-files")?.textContent.includes("packages/web-chat/src/api.ts"));
+      const p2Box = findElementByTestId(container, "delivery-p2-findings");
+      assert.ok(p2Box?.textContent.includes("按钮文案可更紧凑"));
+      assert.ok(!p2Box?.textContent.includes("旧轮次P2不应出现"));
+      assert.ok(!p2Box?.textContent.includes("非P2项"));
+      assert.ok(findElementByTestId(container, "approve-merge-permission-hint")?.textContent.includes("绝不自动 git push"));
+
+      // Open merge options, switch policy to merge_only and fill mergeInstruction
+      await act(async () => {
+        findElementByTestId(container, "toggle-merge-options")!.click();
+      });
+      await act(async () => {
+        setElementValue(findElementByTestId(container, "merge-policy-select")!, "merge_only");
+        setElementValue(findElementByTestId(container, "merge-instruction-input")!, "  第 1 条 P2 延后  ");
+      });
+
+      // Click primary approve button twice rapidly -> must only dispatch ONE request
+      const approveBtn = findElementByTestId(container, "btn-approve-and-merge")!;
+      await act(async () => {
+        approveBtn.click();
+        approveBtn.click();
+      });
+      assert.equal(finalizeBodies.length, 1);
+      assert.deepEqual(finalizeBodies[0], {
+        action: "approve_and_merge",
+        policy: "merge_only",
+        mergeInstruction: "第 1 条 P2 延后",
+      });
+
+      // Return 409 MERGE_IN_PROGRESS -> refreshes run, shows friendly error, does NOT auto-retry
+      await act(async () => {
+        resolveFirstFetch!(
+          new Response(
+            JSON.stringify({ ok: false, code: "MERGE_IN_PROGRESS" }),
+            { status: 409, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      });
+      assert.equal(finalizeBodies.length, 1, "409 must never auto-retry approve_and_merge");
+      assert.equal(refreshCount, 1, "409 must trigger run refresh");
+      assert.ok(container.textContent.includes("正在合入中"));
+    } finally {
+      globalThis.fetch = origFetch;
+      await act(async () => root.unmount());
+    }
+  });
+});
+
+test("Proposal 1147: merging lock & 5-min retry, merge_blocked retry, manual mark_merged (no fabricated branch/hash + invalid hash guard), merged receipt, mark_discarded, and run-switch reset", async () => {
+  const ALLOWED_FINALIZE_KEYS_BY_ACTION: Record<string, Set<string>> = {
+    approve_and_merge: new Set(["action", "policy", "mergeInstruction"]),
+    retry_merge: new Set(["action", "mergeInstruction"]),
+    mark_merged: new Set(["action", "mergedCommits", "targetBranch", "summary"]),
+    mark_discarded: new Set(["action"]),
+    mark_done: new Set(["action"]),
+    request_changes: new Set(["action", "instruction"]),
+    cleanup_worktrees: new Set(["action", "force", "confirmationId"]),
+  };
+
+  const assertStrictFinalizeRequest = (
+    input: string | URL | Request,
+    init: RequestInit | undefined,
+    expectedRunId: string,
+  ): { url: string; body: Record<string, unknown> } => {
+    const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const method = (init?.method || "GET").toUpperCase();
+    assert.equal(method, "POST", `Expected POST for finalize, got ${method}`);
+    const parsedUrl = new URL(rawUrl, "http://127.0.0.1");
+    assert.equal(parsedUrl.pathname, `/api/workflows/runs/${expectedRunId}/finalize`);
+    assert.equal(parsedUrl.search, "", "finalize endpoint must not send unexpected query params");
+    const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+    const action = typeof body.action === "string" ? body.action : "";
+    const allowed = ALLOWED_FINALIZE_KEYS_BY_ACTION[action];
+    assert.ok(allowed, `Unexpected finalize action: ${action}`);
+    for (const key of Object.keys(body)) {
+      assert.ok(allowed.has(key), `Unknown finalize body key "${key}" for action "${action}"`);
+    }
+    return { url: parsedUrl.pathname, body };
+  };
+
+  await withMiniDom(async (_doc, container) => {
+    const origFetch = globalThis.fetch;
+    const writes: string[] = [];
+    const navigatorWithClipboard = globalThis.navigator as unknown as {
+      clipboard?: { writeText(value: string): Promise<void> };
+    };
+    navigatorWithClipboard.clipboard = {
+      writeText: async (text) => {
+        writes.push(text);
+      },
+    };
+
+    const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const validated = assertStrictFinalizeRequest(input, init, "wf_b1");
+      calls.push(validated);
+      return new Response(JSON.stringify({ ok: true, statusCode: 200, message: "操作成功" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    const nowIso = new Date().toISOString();
+    const staleMergingIso = new Date(Date.now() - 6 * 60 * 1000).toISOString();
+
+    const freshMergingRun = attachDelivery(
+      { ...makeCleanableRun("wf_m1", "正在合入", nowIso), status: "done", currentStage: null },
+      makeDeliveryFixture({
+        status: "merging",
+        approvedBy: "human",
+        approvedAt: nowIso,
+        mergeStartedAt: nowIso,
+        updatedAt: nowIso,
+        updatedBy: "human",
+      }),
+    );
+
+    const staleMergingRun = attachDelivery(
+      { ...makeCleanableRun("wf_m1", "静默超时合入", staleMergingIso), status: "done", currentStage: null },
+      makeDeliveryFixture({
+        status: "merging",
+        approvedBy: "human",
+        approvedAt: staleMergingIso,
+        mergeStartedAt: staleMergingIso,
+        updatedAt: staleMergingIso,
+        updatedBy: "human",
+      }),
+    );
+
+    const blockedRun = attachDelivery(
+      { ...makeCleanableRun("wf_b1", "受阻任务", nowIso), status: "done", currentStage: null },
+      makeDeliveryFixture({
+        status: "merge_blocked",
+        approvedBy: "human",
+        blockedReason: "单测失败：workflow-delivery.test.ts",
+        updatedAt: nowIso,
+        updatedBy: "project-bot",
+      }),
+    );
+
+    const manualNoHashMergedRun = attachDelivery(
+      { ...makeCleanableRun("wf_h1", "无哈希手工合入", nowIso), status: "done", currentStage: null },
+      makeDeliveryFixture({
+        status: "merged",
+        mergedCommits: [],
+        targetBranch: null,
+        mergedAt: nowIso,
+        updatedAt: nowIso,
+        updatedBy: "human",
+      }),
+    );
+
+    const botMergedRun = attachDelivery(
+      { ...makeCleanableRun("wf_h2", "Bot合入回执", nowIso), status: "done", currentStage: null },
+      makeDeliveryFixture({
+        status: "merged",
+        targetBranch: "main",
+        mergedCommits: ["abcdef1234567890"],
+        p2Handled: [
+          { findingSummary: "修补空态文案", action: "fixed", note: "已补单测" },
+          { findingSummary: "重构动画", action: "deferred" },
+          { findingSummary: "格式调整", action: "skipped" },
+        ],
+        verificationSummary: "npm run typecheck && npm run build:web OK",
+        mergedAt: nowIso,
+        updatedAt: nowIso,
+        updatedBy: "project-bot",
+      }),
+    );
+
+    const root = createRoot(container as unknown as Element);
+    try {
+      // 1. Fresh merging: cleanup disabled, retry disabled (< 5 min)
+      await act(async () => {
+        root.render(
+          <WorkflowRunDetailBody
+            run={freshMergingRun}
+            liveStageByKey={{}}
+            showOverviewHeader
+            onOpenStageSubRoom={() => {}}
+            onRefreshRuns={async () => {}}
+          />,
+        );
+      });
+      assert.ok(findElementByTestId(container, "delivery-merging-card"));
+      assert.equal(findElementByTestId(container, "btn-retry-merge")?.disabled, true);
+      const cleanupBtns = findButtonsByText(container, "清理 worktree 现场");
+      assert.equal(cleanupBtns[0]?.disabled, true);
+
+      // 2. Stale merging (>= 5 min): retry enabled
+      await act(async () => {
+        root.render(
+          <WorkflowRunDetailBody
+            run={staleMergingRun}
+            liveStageByKey={{}}
+            showOverviewHeader
+            onOpenStageSubRoom={() => {}}
+            onRefreshRuns={async () => {}}
+          />,
+        );
+      });
+      assert.equal(findElementByTestId(container, "btn-retry-merge")?.disabled, false);
+
+      // 3. merge_blocked: shows blockedReason, supports retry_merge & manual mark_merged & mark_discarded
+      await act(async () => {
+        root.render(
+          <WorkflowRunDetailBody
+            run={blockedRun}
+            liveStageByKey={{}}
+            showOverviewHeader
+            onOpenStageSubRoom={() => {}}
+            onRefreshRuns={async () => {}}
+          />,
+        );
+      });
+      assert.ok(findElementByTestId(container, "delivery-blocked-reason")?.textContent.includes("workflow-delivery.test.ts"));
+
+      await act(async () => {
+        findElementByTestId(container, "btn-retry-merge")!.click();
+      });
+      await act(async () => {
+        setElementValue(findElementByTestId(container, "retry-merge-input")!, "已手动修好单测");
+      });
+      await act(async () => {
+        findElementByTestId(container, "btn-confirm-retry-merge")!.click();
+      });
+      assert.deepEqual(calls.at(-1), {
+        url: "/api/workflows/runs/wf_b1/finalize",
+        body: { action: "retry_merge", mergeInstruction: "已手动修好单测" },
+      });
+
+      // Manual mark_merged: invalid commit hash blocked inline; empty commits + empty branch sends exact { action: "mark_merged" }
+      await act(async () => {
+        findElementByTestId(container, "btn-open-manual-merged")!.click();
+      });
+      await act(async () => {
+        setElementValue(findElementByTestId(container, "manual-commits-input")!, "not-hex!!!");
+      });
+      await act(async () => {
+        findElementByTestId(container, "btn-confirm-manual-merged")!.click();
+      });
+      assert.ok(findElementByTestId(container, "manual-mark-merged-error")?.textContent.includes("无效的提交哈希"));
+      assert.equal(calls.length, 1, "invalid hash must not call API");
+
+      await act(async () => {
+        setElementValue(findElementByTestId(container, "manual-commits-input")!, "");
+      });
+      await act(async () => {
+        findElementByTestId(container, "btn-confirm-manual-merged")!.click();
+      });
+      assert.deepEqual(calls.at(-1), {
+        url: "/api/workflows/runs/wf_b1/finalize",
+        body: { action: "mark_merged" },
+      });
+
+      // Discard confirmation -> mark_discarded
+      await act(async () => {
+        findElementByTestId(container, "btn-open-discard")!.click();
+      });
+      assert.ok(findElementByTestId(container, "delivery-discard-confirm"));
+
+      // Switching runId clears pending discard confirmation & manual form state
+      await act(async () => {
+        root.render(
+          <WorkflowRunDetailBody
+            run={manualNoHashMergedRun}
+            liveStageByKey={{}}
+            showOverviewHeader
+            onOpenStageSubRoom={() => {}}
+            onRefreshRuns={async () => {}}
+          />,
+        );
+      });
+      assert.equal(findElementByTestId(container, "delivery-discard-confirm"), null);
+      assert.ok(
+        findElementByTestId(container, "delivery-manual-no-hash")?.textContent.includes(
+          "人工标记已合入，未提供提交哈希",
+        ),
+      );
+      assert.ok(!findElementByTestId(container, "delivery-merged-card")?.textContent.includes("main"));
+
+      // Bot merged receipt shows copyable full commit pill, p2Handled badges, and verificationSummary
+      await act(async () => {
+        root.render(
+          <WorkflowRunDetailBody
+            run={botMergedRun}
+            liveStageByKey={{}}
+            showOverviewHeader
+            onOpenStageSubRoom={() => {}}
+            onRefreshRuns={async () => {}}
+          />,
+        );
+      });
+      const commitPill = findElementByTestId(container, "delivery-commit-pill");
+      assert.ok(commitPill);
+      assert.ok(commitPill.textContent.includes("abcdef1"));
+      await act(async () => {
+        commitPill.click();
+      });
+      assert.deepEqual(writes, ["abcdef1234567890"]);
+      const p2HandledList = findElementByTestId(container, "delivery-p2-handled-list");
+      assert.ok(p2HandledList?.textContent.includes("已顺手修复"));
+      assert.ok(p2HandledList?.textContent.includes("延后记录"));
+      assert.ok(p2HandledList?.textContent.includes("跳过"));
+      assert.ok(findElementByTestId(container, "delivery-verification-summary")?.textContent.includes("build:web OK"));
+    } finally {
+      globalThis.fetch = origFetch;
+      await act(async () => root.unmount());
+    }
+  });
+});
+
+test("Proposal 1147: merged_cleanable hint shows only when probe succeeds and all existing worktrees are merged_cleanable", async () => {
+  // Pure helper boundary assertions
+  const makeWorktreeSnapshotItem = (exists: boolean) => ({
+    runId: "wf_1",
+    displayTitle: "测试运行",
+    projectRoomId: PROJECT_ROOM.id,
+    runStatus: "done" as const,
+    stageSubRoomId: null,
+    role: "backend" as const,
+    branch: "b",
+    path: "/wt/b",
+    exists,
+    registeredInGit: exists,
+    baseCommit: exists ? { hash: "aaa1111", shortHash: "aaa1111", subject: "base", committedAt: "2026-12-19T00:00:00Z" } : null,
+    headCommit: exists ? { hash: "bbb2222", shortHash: "bbb2222", subject: "head", committedAt: "2026-12-19T00:00:00Z" } : null,
+    aheadCount: 0,
+    behindMainCount: 0,
+    dirtyCount: 0,
+    changedFiles: [],
+    overlappingFiles: [],
+    healthState: "merged_cleanable" as const,
+  });
+
+  assert.equal(areAllExistingWorktreesMergedCleanable(null, false), false);
+  assert.equal(
+    areAllExistingWorktreesMergedCleanable(
+      { generatedAt: "2026-12-19T00:00:00Z", runId: "wf_1", projectRoot: "/tmp/tedcub", warnings: [], items: [] },
+      false,
+    ),
+    false,
+  );
+  assert.equal(
+    areAllExistingWorktreesMergedCleanable(
+      {
+        generatedAt: "2026-12-19T00:00:00Z",
+        runId: "wf_1",
+        projectRoot: "/tmp/tedcub",
+        warnings: [],
+        items: [makeWorktreeSnapshotItem(false)],
+      },
+      false,
+    ),
+    false,
+    "missing directory must never imply merged",
+  );
+  assert.equal(
+    areAllExistingWorktreesMergedCleanable(
+      {
+        generatedAt: "2026-12-19T00:00:00Z",
+        runId: "wf_1",
+        projectRoot: "/tmp/tedcub",
+        warnings: [],
+        items: [makeWorktreeSnapshotItem(true)],
+      },
+      true,
+    ),
+    false,
+    "probe failure must never imply merged",
+  );
+  assert.equal(
+    areAllExistingWorktreesMergedCleanable(
+      {
+        generatedAt: "2026-12-19T00:00:00Z",
+        runId: "wf_1",
+        projectRoot: "/tmp/tedcub",
+        warnings: [],
+        items: [makeWorktreeSnapshotItem(true)],
+      },
+      false,
+    ),
+    true,
+  );
+
+  // parseManualMergedCommitsInput & validateDeliveryTextInput v2 contract coverage
+  assert.deepEqual(parseManualMergedCommitsInput(""), { ok: true, commits: [] });
+  assert.deepEqual(parseManualMergedCommitsInput("55d91d4, c347194 55d91d4"), {
+    ok: true,
+    commits: ["55d91d4", "c347194"],
+  });
+  assert.equal(parseManualMergedCommitsInput("zzzz").ok, false);
+  assert.equal(parseManualMergedCommitsInput("55d91d4\0").ok, false, "NUL char must be rejected");
+  const seventeenCommits = Array.from({ length: 17 }, (_, i) =>
+    `${(i + 1).toString(16).padStart(7, "0")}`,
+  ).join(" ");
+  assert.equal(parseManualMergedCommitsInput(seventeenCommits).ok, false, ">16 commits must be rejected");
+  assert.equal(validateDeliveryTextInput("main", "目标分支", 255).ok, true);
+  assert.equal(validateDeliveryTextInput("a".repeat(256), "目标分支", 255).ok, false);
+  assert.equal(validateDeliveryTextInput("bad\0branch", "目标分支", 255).ok, false);
+  assert.equal(validateDeliveryTextInput("x".repeat(4001), "合入附言", 4000).ok, false);
+  assert.equal(shouldRefreshOnDeliveryError(409, "MERGE_IN_PROGRESS"), true);
+  assert.equal(shouldRefreshOnDeliveryError(503, "DELIVERY_WAKE_FAILED"), true);
+  assert.equal(shouldRefreshOnDeliveryError(503, "GIT_VERIFY_FAILED"), true);
+  assert.equal(shouldRefreshOnDeliveryError(400, "INVALID_ARGUMENT"), false);
+});
+
+test("Proposal 1147 v2: 503 DELIVERY_WAKE_FAILED refreshes run without auto-retry and frontend blocks oversized/NUL inputs before fetch", async () => {
+  await withMiniDom(async (_doc, container) => {
+    const origFetch = globalThis.fetch;
+    let fetchCount = 0;
+    let refreshCount = 0;
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method || "GET").toUpperCase();
+      assert.equal(method, "POST");
+      assert.equal(rawUrl, "/api/workflows/runs/wf_v2_err/finalize");
+      const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+      assert.equal(body.action, "approve_and_merge");
+      const allowedKeys = new Set(["action", "policy", "mergeInstruction"]);
+      for (const key of Object.keys(body)) {
+        assert.ok(allowedKeys.has(key), `Unexpected key: ${key}`);
+      }
+      fetchCount += 1;
+      return new Response(
+        JSON.stringify({
+          ok: false,
+          code: "DELIVERY_WAKE_FAILED",
+          message: "未能唤醒项目母房，可在详情中重试。",
+        }),
+        { status: 503, headers: { "Content-Type": "application/json" } },
+      );
+    }) as typeof fetch;
+
+    const run: WorkflowRunState = {
+      ...makeCleanableRun("wf_v2_err", "契约v2校验与刷新", "2026-12-19T05:00:00.000Z"),
+      status: "awaiting_final_review",
+    };
+
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () => {
+        root.render(
+          <WorkflowRunDetailBody
+            run={run}
+            liveStageByKey={{}}
+            showOverviewHeader
+            onOpenStageSubRoom={() => {}}
+            onRefreshRuns={async () => {
+              refreshCount += 1;
+            }}
+          />,
+        );
+      });
+
+      // 1. NUL char in mergeInstruction is blocked client-side without calling fetch
+      await act(async () => {
+        findElementByTestId(container, "toggle-merge-options")!.click();
+      });
+      await act(async () => {
+        setElementValue(findElementByTestId(container, "merge-instruction-input")!, "bad\0note");
+      });
+      await act(async () => {
+        findElementByTestId(container, "btn-approve-and-merge")!.click();
+      });
+      assert.equal(fetchCount, 0, "NUL mergeInstruction must not dispatch fetch");
+      assert.ok(container.textContent.includes("NUL"));
+
+      // 2. Oversized targetBranch (>255) in manual mark_merged is blocked client-side without calling fetch
+      await act(async () => {
+        findElementByTestId(container, "btn-open-manual-merged")!.click();
+      });
+      await act(async () => {
+        setElementValue(findElementByTestId(container, "manual-branch-input")!, "b".repeat(256));
+      });
+      await act(async () => {
+        findElementByTestId(container, "btn-confirm-manual-merged")!.click();
+      });
+      assert.equal(fetchCount, 0, "oversized targetBranch must not dispatch fetch");
+      assert.ok(findElementByTestId(container, "manual-mark-merged-error")?.textContent.includes("255"));
+
+      // 3. Valid approve_and_merge receiving 503 DELIVERY_WAKE_FAILED triggers refresh and does NOT auto-retry
+      await act(async () => {
+        setElementValue(findElementByTestId(container, "merge-instruction-input")!, "按策略执行");
+      });
+      await act(async () => {
+        findElementByTestId(container, "btn-approve-and-merge")!.click();
+      });
+      assert.equal(fetchCount, 1, "DELIVERY_WAKE_FAILED must never auto-retry");
+      assert.equal(refreshCount, 1, "DELIVERY_WAKE_FAILED must trigger onRefreshRuns");
+      assert.ok(container.textContent.includes("未能唤醒项目母房"));
+    } finally {
+      globalThis.fetch = origFetch;
+      await act(async () => root.unmount());
+    }
+  });
+});
+
+test("Proposal 1147 r2: 503 GIT_VERIFY_FAILED syncs rooms + refreshes run, and merge_blocked renders truncated/incomplete gitEvidence hint", async () => {
+  await withMiniDom(async (_doc, container) => {
+    const origFetch = globalThis.fetch;
+    let fetchCount = 0;
+    let refreshCount = 0;
+    const syncedRoomSnapshots: VirtualRoom[][] = [];
+
+    const archivedRoomsSnapshot: VirtualRoom[] = [
+      { ...PROJECT_ROOM, name: "tedcub · 已同步归档" },
+    ];
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method || "GET").toUpperCase();
+      assert.equal(method, "POST");
+      assert.equal(rawUrl, "/api/workflows/runs/wf_r2_evidence/finalize");
+      const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+      fetchCount += 1;
+      if (body.action === "approve_and_merge") {
+        const allowed = new Set(["action", "policy", "mergeInstruction"]);
+        for (const key of Object.keys(body)) {
+          assert.ok(allowed.has(key), `Unexpected approve_and_merge key: ${key}`);
+        }
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            statusCode: 503,
+            code: "GIT_VERIFY_FAILED",
+            message: "无法完整采集待合入文件证据，请人工核对本地分支。",
+            rooms: archivedRoomsSnapshot,
+          }),
+          { status: 503, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      assert.equal(body.action, "mark_merged");
+      const allowedManual = new Set(["action", "mergedCommits", "targetBranch", "summary"]);
+      for (const key of Object.keys(body)) {
+        assert.ok(allowedManual.has(key), `Unexpected mark_merged key: ${key}`);
+      }
+      return new Response(
+        JSON.stringify({ ok: true, statusCode: 200, message: "人工交付记录已保存。", rooms: archivedRoomsSnapshot }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as typeof fetch;
+
+    const awaitingRun: WorkflowRunState = {
+      ...makeCleanableRun("wf_r2_evidence", "证据完整性校验", "2026-12-19T05:20:00.000Z"),
+      status: "awaiting_final_review",
+    };
+
+    const truncatedBlockedRun = attachDelivery(
+      { ...makeCleanableRun("wf_r2_evidence", "证据截断受阻", "2026-12-19T05:21:00.000Z"), status: "done", currentStage: null },
+      makeDeliveryFixture({
+        status: "merge_blocked",
+        approvedBy: "human",
+        targetBranch: "main",
+        blockedReason: "待合入文件超过自动采集上限，无法自动核验完整合入。",
+        updatedAt: "2026-12-19T05:21:00.000Z",
+        updatedBy: "system",
+        gitEvidence: {
+          targetTip: "0123456789abcdef0123456789abcdef01234567",
+          complete: false,
+          truncated: true,
+          fileCount: 150,
+          byteCount: 17 * 1024 * 1024,
+          files: [],
+        },
+      }),
+    );
+
+    const incompleteBlockedRun = attachDelivery(
+      { ...makeCleanableRun("wf_r2_evidence", "证据不完整受阻", "2026-12-19T05:22:00.000Z"), status: "done", currentStage: null },
+      makeDeliveryFixture({
+        status: "merge_blocked",
+        approvedBy: "human",
+        targetBranch: "main",
+        blockedReason: "部分工作树未就绪，无法自动核验完整合入。",
+        updatedAt: "2026-12-19T05:22:00.000Z",
+        updatedBy: "system",
+        gitEvidence: {
+          targetTip: "0123456789abcdef0123456789abcdef01234567",
+          complete: false,
+          truncated: false,
+          fileCount: 3,
+          byteCount: 1024,
+          files: [],
+        },
+      }),
+    );
+
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () => {
+        root.render(
+          <WorkflowRunDetailBody
+            run={awaitingRun}
+            liveStageByKey={{}}
+            showOverviewHeader
+            onOpenStageSubRoom={() => {}}
+            onRoomsUpdated={(rooms) => {
+              syncedRoomSnapshots.push(rooms);
+            }}
+            onRefreshRuns={async () => {
+              refreshCount += 1;
+            }}
+          />,
+        );
+      });
+
+      // 1. approve_and_merge -> 503 GIT_VERIFY_FAILED with rooms payload syncs rooms and refreshes without retry
+      await act(async () => {
+        findElementByTestId(container, "btn-approve-and-merge")!.click();
+      });
+      assert.equal(fetchCount, 1, "503 GIT_VERIFY_FAILED must never auto-retry");
+      assert.equal(refreshCount, 1, "503 GIT_VERIFY_FAILED must trigger onRefreshRuns");
+      assert.equal(syncedRoomSnapshots.length, 1, "503 error payload rooms must be forwarded to onRoomsUpdated");
+      assert.equal(syncedRoomSnapshots[0][0].name, "tedcub · 已同步归档");
+      assert.ok(container.textContent.includes("无法完整采集待合入文件证据"));
+
+      // 2. Truncated gitEvidence on merge_blocked renders explicit limit hint with file count
+      await act(async () => {
+        root.render(
+          <WorkflowRunDetailBody
+            run={truncatedBlockedRun}
+            liveStageByKey={{}}
+            showOverviewHeader
+            onOpenStageSubRoom={() => {}}
+            onRoomsUpdated={(rooms) => {
+              syncedRoomSnapshots.push(rooms);
+            }}
+            onRefreshRuns={async () => {
+              refreshCount += 1;
+            }}
+          />,
+        );
+      });
+      const truncHint = findElementByTestId(container, "delivery-evidence-incomplete-hint");
+      assert.ok(truncHint, "truncated gitEvidence must show incomplete evidence hint");
+      assert.ok(truncHint.textContent.includes("自动采集上限"));
+      assert.ok(truncHint.textContent.includes("150"));
+      assert.ok(truncHint.textContent.includes("标记已手动合入"));
+
+      // 3. Non-truncated incomplete gitEvidence renders incomplete hint and allows manual mark_merged
+      await act(async () => {
+        root.render(
+          <WorkflowRunDetailBody
+            run={incompleteBlockedRun}
+            liveStageByKey={{}}
+            showOverviewHeader
+            onOpenStageSubRoom={() => {}}
+            onRoomsUpdated={(rooms) => {
+              syncedRoomSnapshots.push(rooms);
+            }}
+            onRefreshRuns={async () => {
+              refreshCount += 1;
+            }}
+          />,
+        );
+      });
+      const incompleteHint = findElementByTestId(container, "delivery-evidence-incomplete-hint");
+      assert.ok(incompleteHint?.textContent.includes("Git 证据不完整"));
+
+      await act(async () => {
+        findElementByTestId(container, "btn-open-manual-merged")!.click();
+      });
+      await act(async () => {
+        setElementValue(findElementByTestId(container, "manual-branch-input")!, "main");
+        setElementValue(findElementByTestId(container, "manual-commits-input")!, "a1b2c3d");
+      });
+      await act(async () => {
+        findElementByTestId(container, "btn-confirm-manual-merged")!.click();
+      });
+      assert.equal(fetchCount, 2);
+      assert.equal(refreshCount, 2);
+    } finally {
+      globalThis.fetch = origFetch;
+      await act(async () => root.unmount());
     }
   });
 });

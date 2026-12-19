@@ -399,6 +399,7 @@ export interface WorktreeStatusCardProps {
   busyCleanup?: boolean;
   onCopy: (text: string, label: string) => void;
   onRequestCleanup?: () => void;
+  onSnapshotChange?: (snapshot: RunWorktreesResponse | null, probeFailed: boolean) => void;
 }
 
 export const WorktreeStatusCard: React.FC<WorktreeStatusCardProps> = ({
@@ -408,6 +409,7 @@ export const WorktreeStatusCard: React.FC<WorktreeStatusCardProps> = ({
   busyCleanup = false,
   onCopy,
   onRequestCleanup,
+  onSnapshotChange,
 }) => {
   const hasAnyWorktreeRecord = Boolean(run.worktrees.backend || run.worktrees.frontend);
   const worktreeStateSignature = [
@@ -432,8 +434,14 @@ export const WorktreeStatusCard: React.FC<WorktreeStatusCardProps> = ({
   const abortRef = useRef<AbortController | null>(null);
   const expandedRef = useRef(expanded);
   expandedRef.current = expanded;
+  const onSnapshotChangeRef = useRef(onSnapshotChange);
+  onSnapshotChangeRef.current = onSnapshotChange;
   const prevRunIdRef = useRef(run.runId);
   const prevSyncKeyRef = useRef(`${run.runId}::${worktreeStateSignature}::${worktreeRevision}`);
+
+  useEffect(() => {
+    onSnapshotChangeRef.current?.(error ? null : snapshot, Boolean(error));
+  }, [snapshot, error]);
 
   const fetchRunWorktrees = useCallback(
     async (targetRunId: string) => {
