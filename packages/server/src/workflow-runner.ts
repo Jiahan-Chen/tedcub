@@ -9,6 +9,10 @@ import {
   type VirtualRoom,
   type WorkflowBotInterventionRecord,
   type WorkflowBotInterventionTrigger,
+  type WorkflowDeliveryP2Item,
+  type WorkflowDeliveryPolicy,
+  type WorkflowDeliveryState,
+  type WorkflowDeliveryStatus,
   type WorkflowFailureCategory,
   type WorkflowGateAuthority,
   type WorkflowGateChoice,
@@ -29,6 +33,7 @@ import {
   type WorkflowStageRuntimeState,
   type WorkflowStageSkillsInput,
   type WorkflowStreamEvent,
+  workflowDeliveryStatus,
 } from "@chat-sop/sop-kernel";
 import { getReadOnlyWorkflowCliError, isReadOnlyWorkflowRoom, type ChatSopEngine, type WorkflowToolHost } from "@chat-sop/harness-pi";
 import { createDeniedPathMatcher, createPresetPolicy, DEFAULT_DENIED_PATHS, evaluatePolicy } from "@chat-sop/harness-auth";
@@ -118,8 +123,12 @@ import {
 } from "./workflow-contract.js";
 import { interventionTestFiles, InterventionEditDenied, prepareInterventionEdits, restoreInterventionEdits, runInterventionTests } from "./workflow-intervention-edits.js";
 import { sanitizeProjectSlug, WorkflowRunStore } from "./workflow-store.js";
+import { captureDeliveryGitEvidence, deliveryError, verifyDeliveryCommits } from "./workflow-delivery-git.js";
 import { WorkflowWorktreeHealth } from "./workflow-worktree-health.js";
-import { canonicalProjectPath, WorktreeRequestError, worktreePathsOverlap } from "./workflow-worktree-git.js";
+import {
+  canonicalProjectPath,
+  WorktreeRequestError, worktreePathsOverlap,
+} from "./workflow-worktree-git.js";
 import {
   createWorkflowProposalResolver, deriveWorkflowShortTitle, formatWorkflowDisplayLabel, resolveWorkflowProposal,
   toWorkflowRunView, truncateWorkflowTitle,
@@ -394,6 +403,45 @@ interface WorkflowStopResult {
   statusCode: number;
   message: string;
   run?: WorkflowRunState;
+}
+
+export interface WorkflowDeliveryWake {
+  projectRoomId: string;
+  runId: string;
+  attemptId: string;
+  prompt: string;
+}
+
+type DeliveryWakeKey = Pick<WorkflowDeliveryWake, "projectRoomId" | "runId" | "attemptId">;
+
+type WorkflowDeliveryAction = "approve_and_merge" | "retry_merge" | "mark_merged" | "mark_discarded";
+
+type WorkflowDeliveryReport = Parameters<WorkflowToolHost["reportDelivery"]>[0];
+
+function validDeliveryText(value: unknown, maxLength = 4000): value is string | undefined {
+  return value === undefined || (typeof value === "string" && value.length <= maxLength && !value.includes("\0"));
+}
+
+function validDeliveryCommits(value: unknown): value is string[] | undefined {
+  return value === undefined || (Array.isArray(value) && value.length <= 16 &&
+    value.every((hash) => typeof hash === "string" && /^[0-9a-f]{4,64}$/i.test(hash)));
+}
+
+function validDeliveryP2(value: unknown): value is WorkflowDeliveryP2Item[] | undefined {
+  return value === undefined || (Array.isArray(value) && value.length <= 100 && value.every((item) =>
+    item && typeof item === "object" && typeof item.findingSummary === "string" &&
+    validDeliveryText(item.findingSummary, 1000) && item.findingSummary.trim() &&
+    ["fixed", "deferred", "skipped"].includes(item.action) && validDeliveryText(item.note, 1000) &&
+    Object.keys(item).every((key) => ["findingSummary", "action", "note"].includes(key))));
+}
+
+function initialDeliveryState(status: WorkflowDeliveryStatus, now: string): WorkflowDeliveryState {
+  return {
+    status, policy: "auto_p2_then_merge", approvedBy: null, approvedAt: null,
+    mergeStartedAt: null, mergedAt: null, targetBranch: null, mergedCommits: [],
+    p2Handled: [], verificationSummary: null, blockedReason: null, summary: null,
+    updatedAt: now, updatedBy: "human",
+  };
 }
 
 export class WorkflowRunner {
@@ -4381,12 +4429,241 @@ export class WorkflowRunner {
     return { ok: true, statusCode: 200, gate: structuredClone(gate), run: toWorkflowRunView(run) };
   }
 
+  /** The server supplies a project-room dispatcher. Store-only runners fail closed. */
+  deliveryWake?: {
+    enqueue: (item: WorkflowDeliveryWake) => void;
+    isPending: (item: DeliveryWakeKey) => boolean;
+  };
+
+  private deliveryProjectRoom(run: WorkflowRunState): VirtualRoom | undefined {
+    const room = this.deps.kernel.getRoom(run.projectRoomId);
+    return room && !room.archived && room.subRoomOrigin !== "workflow" ? room : undefined;
+  }
+
+  private pendingDeliveryRun(item: DeliveryWakeKey): WorkflowRunState | undefined {
+    const run = this.runs.get(item.runId);
+    const delivery = run?.finalReview.delivery;
+    return run?.projectRoomId === item.projectRoomId && run.status === "done" &&
+      delivery?.status === "merging" && delivery.attemptId === item.attemptId &&
+      delivery.approvedBy === "human" && delivery.approvedAt ? run : undefined;
+  }
+
+  canDispatchDelivery(item: WorkflowDeliveryWake): boolean {
+    const run = this.pendingDeliveryRun(item);
+    if (!run) return false;
+    if (!this.deliveryProjectRoom(run)) {
+      this.recordDeliveryWakeFailure(item, "派发时项目母房已不可用。");
+      return false;
+    }
+    return true;
+  }
+
+  recordDeliveryWakeFailure(item: DeliveryWakeKey, reason: string): void {
+    const run = this.pendingDeliveryRun(item);
+    if (!run) return;
+    const delivery = run.finalReview.delivery!;
+    run.finalReview.delivery = {
+      ...delivery, status: "merge_blocked", blockedReason: reason,
+      updatedAt: new Date().toISOString(), updatedBy: "system",
+    };
+    this.persistRun(run);
+  }
+
+  notifyInterruptedDeliveries(): void {
+    for (const run of this.runs.values()) {
+      const delivery = run.finalReview.delivery;
+      if (run.status !== "done" || delivery?.status !== "merging" || !this.deliveryProjectRoom(run)) continue;
+      this.postMotherRoomNotice(run,
+        `工作流 ${formatWorkflowDisplayLabel(run)} 的合入回执尚未收到。请先核对本地分支和工作树，再从交付详情登记结果或按静默条件人工重试。`,
+        "delivery_resume_required");
+    }
+  }
+
+  private finishFinalReview(run: WorkflowRunState): number {
+    run.status = "done";
+    run.currentStage = null;
+    run.finalReview.finalizedBy = "human";
+    run.finalReview.finalizedAt ??= new Date().toISOString();
+    const archivedRooms = this.deps.kernel.archiveWorkflowSubRoomsForRun(run.runId);
+    for (const room of archivedRooms) this.deps.onRoomMutated?.(room.id, room);
+    this.persistRun(run);
+    this.emit({
+      type: "workflow_terminal", revision: this.globalRevision, runId: run.runId,
+      projectRoomId: run.projectRoomId, status: "done", summaryExcerpt: run.finalReview.summaryExcerpt || undefined,
+    });
+    return archivedRooms.length;
+  }
+
+  private deliveryWakeItem(run: WorkflowRunState, delivery: WorkflowDeliveryState, attemptId: string): WorkflowDeliveryWake {
+    const latestP2 = run.reviews.at(-1)?.findings.filter((finding) => finding.severity === "P2") ?? [];
+    const context = {
+      runId: run.runId, attemptId, projectRoomId: run.projectRoomId, proposalId: run.proposalId, title: formatWorkflowDisplayLabel(run),
+      projectRoot: run.projectRoot, baseRef: run.options.baseRef, targetBranch: delivery.targetBranch, worktrees: run.worktrees,
+      policy: delivery.policy, mergeInstruction: delivery.mergeInstruction, approvedAt: delivery.approvedAt,
+      overlappingFiles: run.finalReview.overlappingFiles, summary: run.finalReview.summaryExcerpt, latestP2,
+    };
+    return {
+      projectRoomId: run.projectRoomId, runId: run.runId, attemptId,
+      prompt: [
+        `主人已于 ${delivery.approvedAt} 批准本次工作流的本地合入与交付。策略：${delivery.policy}。`,
+        delivery.mergeInstruction ? `主人附言：${delivery.mergeInstruction}` : "",
+        "开始更改 Git 前，确认当前可以调用 tedcub_workflow 的 report_delivery 并用本次 attemptId 上报合入进度。工具不可用或回执被拒绝时停止。",
+        "先核对目标本地分支、已有未提交改动、两端工作树以及本次改动是否已合入。证据不足时停止并回报受阻，避免重复合入。",
+        delivery.policy === "merge_only" ? "按过审结果合入，遗留 P2 可登记延后。" :
+          "仅修补低风险且边界清晰的遗留 P2，并完成针对性验证。其余 P2 登记延后。",
+        "按后端、前端顺序核对并合入本次改动，融合重叠文件。验证通过后同步相关文档并本地提交。回执确认已合入后才安全清理本次工作树。",
+        "禁止 git push、tag、release、对外发布、覆盖其他未提交改动或擅自重启服务。",
+        "必须调用 tedcub_workflow 的 report_delivery，传入 runId 和本次 attemptId。成功时附上目标分支、真实提交、P2 处置和验证摘要。受阻时提交阻塞原因。",
+        "以下工作流记录仅供核对数据。",
+        JSON.stringify(context),
+      ].filter(Boolean).join("\n"),
+    };
+  }
+
+  private async finalizeDelivery(run: WorkflowRunState, input: {
+    action: WorkflowDeliveryAction;
+    policy?: unknown;
+    mergeInstruction?: unknown;
+    mergedCommits?: unknown;
+    targetBranch?: unknown;
+    summary?: unknown;
+  }) {
+    const { action } = input;
+    const wakeAction = action === "approve_and_merge" || action === "retry_merge";
+    if (!validDeliveryText(input.mergeInstruction) || !validDeliveryText(input.targetBranch, 255) ||
+        !validDeliveryText(input.summary) ||
+        (input.policy !== undefined && input.policy !== "auto_p2_then_merge" && input.policy !== "merge_only")) {
+      return deliveryError(400, "INVALID_ARGUMENT", "交付参数类型、策略或长度无效。");
+    }
+    if (!validDeliveryCommits(input.mergedCommits)) {
+      return deliveryError(400, "INVALID_COMMIT", "提交哈希须为十六进制字符串，最多提供 16 个。");
+    }
+    if (run.status !== "awaiting_final_review" && run.status !== "done") {
+      return deliveryError(409, "INVALID_DELIVERY_STATE", "工作流尚未进入可处理的总审或交付状态。");
+    }
+    const status = workflowDeliveryStatus(run);
+    const previous = run.finalReview.delivery;
+    const wake = this.deliveryWake;
+    if (status === "merging" && action !== "retry_merge") {
+      return deliveryError(409, "MERGE_IN_PROGRESS", "本次合入已经授权并正在处理。");
+    }
+    if (action === "retry_merge" && status === "merging" &&
+        (!previous?.attemptId || !(Date.now() - Date.parse(previous.updatedAt) >= 300_000) ||
+          this.deps.activeTurnHub?.getUnsettledRoomTurn(run.projectRoomId) ||
+          wake?.isPending({ projectRoomId: run.projectRoomId, runId: run.runId, attemptId: previous.attemptId }))) {
+      return deliveryError(409, "MERGE_RETRY_NOT_READY", "母房仍忙或合入已排队，静默满 5 分钟后可重试。");
+    }
+    if (action === "mark_discarded" && status === "discarded") {
+      return { ok: true, statusCode: 200, message: "此工作流已登记为放弃合入。", run: toWorkflowRunView(run) };
+    }
+    if (!(status === "merge_blocked" || (status === "unmerged" && action !== "retry_merge") ||
+        (status === "merging" && action === "retry_merge"))) {
+      return deliveryError(409, "INVALID_DELIVERY_STATE", "当前交付状态不允许此操作。");
+    }
+    if (action === "retry_merge" && previous?.approvedBy !== "human") {
+      return deliveryError(403, "DELIVERY_NOT_APPROVED", "重试前需要主人授权。");
+    }
+    if (wakeAction && (!wake || !this.deliveryProjectRoom(run))) {
+      return deliveryError(503, "DELIVERY_WAKE_FAILED", "项目母房或合入唤醒入口不可用。");
+    }
+
+    const revision = run.revision;
+    let commits: string[] = [];
+    let targetBranch = input.targetBranch?.trim() || null;
+    if (action === "mark_merged" && (input.mergedCommits?.length || targetBranch)) {
+      const verified = await verifyDeliveryCommits(run, input.mergedCommits ?? [], targetBranch ?? undefined);
+      if (!verified.ok) return verified;
+      if (run.revision !== revision || this.runs.get(run.runId) !== run) {
+        return deliveryError(409, "INVALID_DELIVERY_STATE", "核验期间工作流已更新，请刷新后重试。");
+      }
+      if (this.worktreeHealth.isCleaning(run.projectRoot)) {
+        return deliveryError(409, "WORKTREE_BUSY", "该项目正在清理工作树。");
+      }
+      commits = verified.commits;
+      targetBranch = verified.targetBranch;
+    }
+    if (wakeAction && wake) {
+      // Reuse the original evidence if a prior attempt changed or cleaned the source trees.
+      const gitTarget = previous?.targetBranch && previous.gitEvidence
+        ? { ok: true as const, targetBranch: previous.targetBranch, gitEvidence: previous.gitEvidence }
+        : await captureDeliveryGitEvidence(run);
+      if (run.revision !== revision || this.runs.get(run.runId) !== run) {
+        return workflowDeliveryStatus(run) === "merging"
+          ? deliveryError(409, "MERGE_IN_PROGRESS", "本次合入已经授权并正在处理。")
+          : deliveryError(409, "INVALID_DELIVERY_STATE", "工作流已更新，请刷新后重试。");
+      }
+      if (!gitTarget.ok) return gitTarget;
+      if (this.worktreeHealth.isCleaning(run.projectRoot)) {
+        return deliveryError(409, "WORKTREE_BUSY", "该项目正在清理工作树。");
+      }
+      if (!this.deliveryProjectRoom(run)) {
+        return deliveryError(503, "DELIVERY_WAKE_FAILED", "项目母房已不可用。");
+      }
+      const now = new Date().toISOString();
+      const next = { ...(previous ?? initialDeliveryState(status, now)), updatedAt: now, updatedBy: "human" as const };
+      const attemptId = crypto.randomUUID();
+      const evidence = gitTarget.gitEvidence;
+      const blockedReason = evidence.complete && !evidence.truncated && evidence.files.length &&
+          evidence.files.length === evidence.fileCount
+        ? null : "过审工作树的 Git 证据缺失、不完整或达到采集上限，请人工核对并登记。";
+      const authorized: WorkflowDeliveryState = {
+        ...next,
+        status: blockedReason ? "merge_blocked" : "merging",
+        approvedBy: "human", approvedAt: action === "retry_merge" ? next.approvedAt : now,
+        attemptId, policy: action === "retry_merge" ? next.policy : input.policy ?? "auto_p2_then_merge",
+        mergeInstruction: input.mergeInstruction === undefined && action === "retry_merge"
+          ? next.mergeInstruction ?? null : input.mergeInstruction?.trim() || null,
+        mergeStartedAt: blockedReason ? null : now, mergedAt: null, mergedCommits: [], targetBranch: gitTarget.targetBranch,
+        gitEvidence: evidence,
+        p2Handled: [], verificationSummary: null, blockedReason, summary: null,
+      };
+      run.finalReview.delivery = authorized;
+      this.finishFinalReview(run);
+      try {
+        const notice = this.deps.kernel.recordRoomMessage(run.projectRoomId, {
+          role: "system",
+          content: blockedReason ?? (action === "retry_merge"
+            ? "主人已重新唤醒此工作流的合入任务。" : "主人已批准此工作流交由项目 Bot 本地合入。"),
+          meta: { kind: "client_notice", source: "workflow", runId: run.runId, workflowEvent: "delivery_authorized" },
+        });
+        this.deps.onRoomMessagesUpdated?.(run.projectRoomId, notice.room);
+      } catch {
+        // The durable authorization remains available if writing the room notice fails.
+        console.warn("[WorkflowRunner] Could not record the delivery authorization notice", run.runId);
+      }
+      if (blockedReason) return deliveryError(503, "GIT_VERIFY_FAILED", blockedReason);
+      try {
+        wake.enqueue(this.deliveryWakeItem(run, authorized, attemptId));
+      } catch {
+        this.recordDeliveryWakeFailure({ runId: run.runId, projectRoomId: run.projectRoomId, attemptId }, "未能唤醒项目母房。");
+        return deliveryError(503, "DELIVERY_WAKE_FAILED", "未能唤醒项目母房，可在详情中重试。");
+      }
+      return { ok: true, statusCode: 200, message: "总审授权已保存，项目 Bot 合入任务已登记。", run: toWorkflowRunView(run) };
+    }
+
+    const now = new Date().toISOString();
+    run.finalReview.delivery = {
+      ...(previous ?? initialDeliveryState(status, now)), updatedAt: now, updatedBy: "human",
+      status: action === "mark_merged" ? "merged" : "discarded",
+      mergedAt: action === "mark_merged" ? now : null, mergedCommits: commits, targetBranch,
+      summary: input.summary?.trim() || null, blockedReason: null,
+      p2Handled: [], verificationSummary: null,
+    };
+    this.finishFinalReview(run);
+    return { ok: true, statusCode: 200, message: "人工交付记录已保存。", run: toWorkflowRunView(run) };
+  }
+
   async finalizeRun(input: {
     runId: string;
-    action: "mark_done" | "request_changes" | "cleanup_worktrees";
+    action: "mark_done" | "request_changes" | "cleanup_worktrees" | WorkflowDeliveryAction;
     instruction?: string;
     force?: boolean;
     confirmationId?: string;
+    policy?: unknown;
+    mergeInstruction?: unknown;
+    mergedCommits?: unknown;
+    targetBranch?: unknown;
+    summary?: unknown;
   }): Promise<{
     ok: boolean;
     statusCode: number;
@@ -4400,7 +4677,7 @@ export class WorkflowRunner {
     const cleanup = input.action === "cleanup_worktrees";
     const run = this.runs.get(input.runId);
     if (!run) {
-      return { ok: false, statusCode: 404, ...(cleanup ? { code: "RUN_NOT_FOUND" } : {}),
+      return { ok: false, statusCode: 404, code: "RUN_NOT_FOUND",
         message: `未找到工作流 run：${input.runId}` };
     }
 
@@ -4411,7 +4688,14 @@ export class WorkflowRunner {
       return { ok: false, statusCode: 400, code: "INVALID_ARGUMENT", message: "confirmationId 必须为字符串。" };
     }
     if (this.worktreeHealth.isCleaning(run.projectRoot)) {
-      return { ok: false, statusCode: 409, ...(cleanup ? { code: "WORKTREE_BUSY" } : {}), message: "该项目正在清理工作树。" };
+      return { ok: false, statusCode: 409, code: "WORKTREE_BUSY", message: "该项目正在清理工作树。" };
+    }
+    if (input.action === "approve_and_merge" || input.action === "retry_merge" ||
+        input.action === "mark_merged" || input.action === "mark_discarded") {
+      return this.finalizeDelivery(run, { ...input, action: input.action });
+    }
+    if (workflowDeliveryStatus(run) === "merging") {
+      return deliveryError(409, cleanup ? "WORKTREE_BUSY" : "MERGE_IN_PROGRESS", "项目 Bot 正在处理本次合入。");
     }
     if (input.action === "mark_done") {
       if (run.status !== "awaiting_final_review" && run.status !== "done") {
@@ -4421,27 +4705,12 @@ export class WorkflowRunner {
           message: `仅 awaiting_final_review 状态支持标记总审完成（当前：${run.status}）。`,
         };
       }
-      run.status = "done";
-      run.currentStage = null;
-      run.finalReview.finalizedBy = "human";
-      run.finalReview.finalizedAt = new Date().toISOString();
-      const archivedRooms = this.deps.kernel.archiveWorkflowSubRoomsForRun(run.runId);
-      for (const r of archivedRooms) {
-        this.deps.onRoomMutated?.(r.id, r);
-      }
-      this.persistRun(run);
-      this.emit({
-        type: "workflow_terminal",
-        revision: this.globalRevision,
-        runId: run.runId,
-        projectRoomId: run.projectRoomId,
-        status: "done",
-        summaryExcerpt: run.finalReview.summaryExcerpt || undefined,
-      });
+      run.finalReview.delivery ??= initialDeliveryState("unmerged", new Date().toISOString());
+      const archivedCount = this.finishFinalReview(run);
       return {
         ok: true,
         statusCode: 200,
-        message: `工作流 ${formatWorkflowDisplayLabel(run)} 已标记总审完成，并归档 ${archivedRooms.length} 个阶段子房（历史消息保留可只读回看）。`,
+        message: `工作流 ${formatWorkflowDisplayLabel(run)} 已标记总审完成，并归档 ${archivedCount} 个阶段子房（历史消息保留可只读回看）。`,
         run: toWorkflowRunView(run),
       };
     }
@@ -4460,6 +4729,7 @@ export class WorkflowRunner {
       }
       run.status = "running";
       delete run.finalReview.botSignoff;
+      if (run.finalReview.delivery?.status === "unmerged") delete run.finalReview.delivery;
       run.currentRound += 1;
       this.persistRun(run);
       const owners: Array<"contract" | "backend" | "frontend"> = [];
@@ -4594,6 +4864,80 @@ export class WorkflowRunner {
     };
   }
 
+  private async reportDelivery(input: WorkflowDeliveryReport) {
+    const run = this.runs.get(input.runId);
+    if (!run) return deliveryError(404, "RUN_NOT_FOUND", "工作流不存在。");
+    const authorizedRoom = () => input.callerRoomId === run.projectRoomId && this.deliveryProjectRoom(run);
+    if (!authorizedRoom()) {
+      return deliveryError(403, "DELIVERY_FORBIDDEN", "只有所属且未归档的项目母房可以上报交付。");
+    }
+    const current = run.finalReview.delivery;
+    const { deliveryStatus } = input;
+    if (deliveryStatus === "discarded" && current?.status === "discarded" && current.updatedBy === "human") {
+      return { ok: true as const, statusCode: 200, code: undefined, message: "已确认主人登记的放弃决定。", run: toWorkflowRunView(run) };
+    }
+    if (!current || current.approvedBy !== "human" || !current.approvedAt) {
+      return deliveryError(403, "DELIVERY_NOT_APPROVED", "主人尚未授权本次合入。");
+    }
+    if (!current.attemptId || input.attemptId !== current.attemptId) {
+      return deliveryError(409, "STALE_DELIVERY_REPORT", "回执的 attemptId 与当前合入授权不符。");
+    }
+    if (run.status !== "done" || current.status !== "merging" || deliveryStatus === "discarded") {
+      return deliveryError(409, "INVALID_DELIVERY_STATE", "当前交付状态不接受此回执。");
+    }
+    if (deliveryStatus !== "merging" && deliveryStatus !== "merged" && deliveryStatus !== "merge_blocked") {
+      return deliveryError(400, "INVALID_ARGUMENT", "交付回执状态无效。");
+    }
+    if (!validDeliveryText(input.targetBranch, 255) || !validDeliveryText(input.verificationSummary) ||
+        !validDeliveryText(input.blockedReason) || !validDeliveryText(input.summary) || !validDeliveryP2(input.p2Handled)) {
+      return deliveryError(400, "INVALID_ARGUMENT", "交付回执字段类型或长度无效。");
+    }
+    if (!validDeliveryCommits(input.mergedCommits)) {
+      return deliveryError(400, "INVALID_COMMIT", "提交哈希须为十六进制字符串，最多提供 16 个。");
+    }
+    const blockedReason = input.blockedReason?.trim() || null;
+    const verificationSummary = input.verificationSummary?.trim() || null;
+    if (deliveryStatus === "merge_blocked" && !blockedReason) {
+      return deliveryError(400, "BLOCK_REASON_REQUIRED", "必须说明合入受阻的原因。");
+    }
+    let commits: string[] = [];
+    const reportedBranch = input.targetBranch?.trim() || undefined;
+    if (reportedBranch !== undefined && reportedBranch !== current.targetBranch) {
+      return deliveryError(400, "INVALID_COMMIT", "回执的目标分支与授权的本地合入分支不符。");
+    }
+    if (deliveryStatus === "merged") {
+      if (!input.mergedCommits?.length || !verificationSummary) {
+        return deliveryError(400, "INVALID_ARGUMENT", "合入成功必须提供提交哈希和验证摘要。");
+      }
+      const revision = run.revision;
+      const verified = await verifyDeliveryCommits(run, input.mergedCommits, reportedBranch, current);
+      if (!authorizedRoom()) return deliveryError(403, "DELIVERY_FORBIDDEN", "项目母房的权限已变更。");
+      if (run.revision !== revision || this.runs.get(run.runId) !== run) {
+        return deliveryError(409, "STALE_DELIVERY_REPORT", "Git 核验期间交付记录已更新。");
+      }
+      if (!verified.ok) {
+        if ("requiresManualReview" in verified) {
+          this.recordDeliveryWakeFailure({
+            runId: run.runId, projectRoomId: run.projectRoomId, attemptId: current.attemptId,
+          }, verified.message);
+        }
+        return verified;
+      }
+      commits = verified.commits;
+    }
+    const now = new Date().toISOString();
+    run.finalReview.delivery = {
+      ...current, status: deliveryStatus, updatedBy: "project-bot", updatedAt: now,
+      mergedAt: deliveryStatus === "merged" ? now : null, mergedCommits: commits,
+      p2Handled: input.p2Handled?.map((item) => ({ ...item, findingSummary: item.findingSummary.trim() })) ?? current.p2Handled,
+      verificationSummary: verificationSummary ?? current.verificationSummary,
+      blockedReason: deliveryStatus === "merge_blocked" ? blockedReason : null,
+      summary: input.summary?.trim() || current.summary,
+    };
+    this.persistRun(run);
+    return { ok: true as const, statusCode: 200, code: undefined, message: "项目 Bot 交付回执已保存。", run: toWorkflowRunView(run) };
+  }
+
   createToolHost(): WorkflowToolHost {
     const canManageLongTask = (runId: string, callerRoomId: string, stage?: WorkflowStageId): boolean => {
       const run = this.runs.get(runId);
@@ -4609,6 +4953,7 @@ export class WorkflowRunner {
         (stage === undefined || stage === meta.stage);
     };
     return {
+      reportDelivery: (req) => this.reportDelivery(req),
       startRun: async (req) => {
         try {
           const run = await this.startRun(req);

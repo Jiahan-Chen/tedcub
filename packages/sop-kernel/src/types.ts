@@ -1123,6 +1123,50 @@ export interface WorkflowWorktreeInfo {
   };
 }
 
+export type WorkflowDeliveryStatus = "not_ready" | "unmerged" | "merging" | "merged" | "merge_blocked" | "discarded";
+export type WorkflowDeliveryPolicy = "auto_p2_then_merge" | "merge_only";
+
+export interface WorkflowDeliveryP2Item {
+  findingSummary: string;
+  action: "fixed" | "deferred" | "skipped";
+  note?: string;
+}
+
+export interface WorkflowDeliveryState {
+  status: WorkflowDeliveryStatus;
+  policy: WorkflowDeliveryPolicy;
+  approvedBy: "human" | null;
+  approvedAt: string | null;
+  mergeInstruction?: string | null;
+  /** Rotated on every authorized dispatch so delayed reports cannot modify the next attempt. */
+  attemptId?: string;
+  mergeStartedAt: string | null;
+  mergedAt: string | null;
+  targetBranch: string | null;
+  /** Git evidence captured before the authorized Bot may change or clean a source worktree. */
+  gitEvidence?: {
+    targetTip: string;
+    /** Older authorization records have no completeness metadata. */
+    complete?: boolean;
+    truncated?: boolean;
+    fileCount?: number;
+    byteCount?: number;
+    files: Array<{
+      path: string;
+      blob: string | null;
+      mode?: "100644" | "100755";
+      role?: "backend" | "frontend";
+    }>;
+  };
+  mergedCommits: string[];
+  p2Handled: WorkflowDeliveryP2Item[];
+  verificationSummary: string | null;
+  blockedReason: string | null;
+  summary: string | null;
+  updatedAt: string;
+  updatedBy: "system" | "human" | "project-bot";
+}
+
 export interface WorkflowFinalReviewState {
   botSignoff?: { decidedAt: string; round: number; gateId: string; summary: string };
   summarySubRoomId: string | null;
@@ -1130,6 +1174,15 @@ export interface WorkflowFinalReviewState {
   overlappingFiles: string[];
   finalizedBy: "human" | null;
   finalizedAt: string | null;
+  delivery?: WorkflowDeliveryState;
+}
+
+/** Compatibility for schemaVersion 1 runs saved before delivery receipts existed. */
+export function workflowDeliveryStatus(run: Pick<WorkflowRunState, "status" | "finalReview">): WorkflowDeliveryStatus {
+  if (run.finalReview.delivery) return run.finalReview.delivery.status;
+  if (run.status === "awaiting_final_review" || run.status === "done") return "unmerged";
+  if (run.status === "stopped" || run.status === "failed") return "discarded";
+  return "not_ready";
 }
 
 export type WorkflowNotificationMode = "quiet" | "verbose";

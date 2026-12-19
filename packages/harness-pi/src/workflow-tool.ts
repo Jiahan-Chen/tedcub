@@ -3,6 +3,7 @@ import type {
   WorkflowGateChoice,
   WorkflowModelCandidate,
   WorkflowReviewOutput,
+  WorkflowRunState,
   WorkflowSkillMode,
   WorkflowStageId,
   WorkflowStageSkillsInput,
@@ -48,6 +49,19 @@ export interface WorkflowToolHost {
   pauseForIntervention?(req: { runId: string; callerRoomId: string; reason: string }): Promise<{ ok: boolean; statusCode: number; message: string; run?: unknown }>;
   getRunStatus(runId: string): { ok: boolean; summary: string; data?: unknown };
   listRuns(projectRoomId?: string): { ok: boolean; summary: string; data?: unknown };
+  reportDelivery(req: {
+    runId: string;
+    callerRoomId: string;
+    // The Runner validates raw tool arguments after checking room identity and authorization.
+    attemptId?: unknown;
+    deliveryStatus: unknown;
+    targetBranch?: unknown;
+    mergedCommits?: unknown;
+    p2Handled?: unknown;
+    verificationSummary?: unknown;
+    blockedReason?: unknown;
+    summary?: unknown;
+  }): Promise<{ ok: boolean; statusCode: number; code?: string; message: string; run?: WorkflowRunState }>;
   answerGate(req: {
     callerRoomId: string;
     runId: string;
@@ -106,14 +120,33 @@ export const TEDCUB_WORKFLOW_TOOL: McpToolDefinition = {
           "list_longtasks",
           "stop_longtask",
           "probe_loopback",
+          "report_delivery",
         ],
         description: "操作类型",
       },
       runId: {
         type: "string",
         description:
-          "工作流 runId（status / answer_gate / stop / start_longtask / list_longtasks / stop_longtask 必填；在阶段子房调用时可省略，默认取当前 runId）",
+          "工作流 runId（report_delivery 必填，取自授权任务包。其他动作在阶段子房调用时可默认取当前 runId）",
       },
+      attemptId: { type: "string", minLength: 1, description: "report_delivery 原样回传授权任务包的 ID。仅确认主人已放弃时可省略。" },
+      deliveryStatus: { type: "string", enum: ["merging", "merged", "merge_blocked", "discarded"] },
+      targetBranch: { type: "string", maxLength: 255 },
+      mergedCommits: { type: "array", maxItems: 16, items: { type: "string", pattern: "^[0-9a-fA-F]{4,64}$" } },
+      p2Handled: {
+        type: "array", maxItems: 100,
+        items: {
+          type: "object", required: ["findingSummary", "action"], additionalProperties: false,
+          properties: {
+            findingSummary: { type: "string", minLength: 1, maxLength: 1000 },
+            action: { type: "string", enum: ["fixed", "deferred", "skipped"] },
+            note: { type: "string", maxLength: 1000 },
+          },
+        },
+      },
+      verificationSummary: { type: "string", maxLength: 4000 },
+      blockedReason: { type: "string", maxLength: 4000 },
+      summary: { type: "string", maxLength: 4000 },
       url: {
         type: "string",
         description: "probe_loopback 的 HTTP 回环目标。配置了启动清单时可省略，以核验全部目标。无清单时必须传入。",
@@ -247,6 +280,14 @@ export const TEDCUB_WORKFLOW_TOOL: McpToolDefinition = {
       },
     },
     required: ["action"],
+    allOf: [{
+      if: { properties: { action: { const: "report_delivery" } } },
+      then: {
+        required: ["runId", "deliveryStatus"],
+        if: { properties: { deliveryStatus: { const: "discarded" } } },
+        else: { required: ["attemptId"] },
+      },
+    }],
   },
 };
 
@@ -318,6 +359,22 @@ export async function executeWorkflowTool(
   }
   const callerRoom = roomId ? kernel.getRoom(roomId) : null;
   const isStageSubRoom = callerRoom?.subRoomOrigin === "workflow";
+  if (action === "report_delivery") {
+    if (!callerRoom || callerRoom.archived || isStageSubRoom) {
+      return { ok: false, statusCode: 403, text: "403 DELIVERY_FORBIDDEN 只有所属且未归档的项目母房可以上报交付。" };
+    }
+    const runId = typeof args.runId === "string" ? args.runId.trim() : "";
+    if (!runId || runId.includes("\0")) {
+      return { ok: false, statusCode: 400, text: "400 INVALID_ARGUMENT 必须提供有效的 runId。" };
+    }
+    const { attemptId, deliveryStatus, targetBranch, mergedCommits, p2Handled, verificationSummary, blockedReason, summary } = args;
+    const res = await host.reportDelivery({
+      callerRoomId: callerRoom.id, runId, attemptId, deliveryStatus, targetBranch, mergedCommits,
+      p2Handled, verificationSummary, blockedReason, summary,
+    });
+    return { ok: res.ok, statusCode: res.statusCode,
+      text: res.ok ? res.message : [res.statusCode, res.code, res.message].filter(Boolean).join(" ") };
+  }
   const stageMeta = isStageSubRoom ? callerRoom?.workflowMeta : undefined;
   const projectRoomId =
     isStageSubRoom && stageMeta?.projectRoomId
