@@ -1454,6 +1454,51 @@ test("Proposal 1147: legacy delivery derivation, unmerged filter, retry idle thr
   assert.equal(canRetryWorkflowMerge(mergingRun, baseMs + WORKFLOW_MERGE_RETRY_IDLE_MS), true);
   assert.equal(canRetryWorkflowMerge(mergedRun, baseMs + WORKFLOW_MERGE_RETRY_IDLE_MS * 2), false);
 
+  // 4b. Retry is refused when the recorded git evidence is incomplete or truncated
+  //     (Runner reuses that evidence and would fail verification with 503 GIT_VERIFY_FAILED).
+  const evidenceBase = {
+    targetTip: "0123456789abcdef0123456789abcdef01234567",
+    fileCount: 3,
+    byteCount: 1024,
+    files: [],
+  };
+  const truncatedEvidenceRun = withDelivery(
+    makeRun({ runId: "wf_blocked_truncated", projectRoomId: "room_a", status: "done", revision: 15 }),
+    makeDelivery({
+      status: "merge_blocked",
+      approvedBy: "human",
+      blockedReason: "待合入文件超过自动采集上限",
+      updatedAt: "2026-12-19T04:06:00.000Z",
+      updatedBy: "system",
+      gitEvidence: { ...evidenceBase, complete: true, truncated: true },
+    }),
+  );
+  const incompleteEvidenceRun = withDelivery(
+    makeRun({ runId: "wf_blocked_incomplete", projectRoomId: "room_a", status: "done", revision: 16 }),
+    makeDelivery({
+      status: "merge_blocked",
+      approvedBy: "human",
+      blockedReason: "过审工作树的 Git 证据不完整",
+      updatedAt: "2026-12-19T04:07:00.000Z",
+      updatedBy: "system",
+      gitEvidence: { ...evidenceBase, complete: false, truncated: false },
+    }),
+  );
+  const usableEvidenceRun = withDelivery(
+    makeRun({ runId: "wf_blocked_ok", projectRoomId: "room_a", status: "done", revision: 17 }),
+    makeDelivery({
+      status: "merge_blocked",
+      approvedBy: "human",
+      blockedReason: "合入冲突",
+      updatedAt: "2026-12-19T04:08:00.000Z",
+      updatedBy: "system",
+      gitEvidence: { ...evidenceBase, complete: true, truncated: false },
+    }),
+  );
+  assert.equal(canRetryWorkflowMerge(truncatedEvidenceRun, baseMs), false);
+  assert.equal(canRetryWorkflowMerge(incompleteEvidenceRun, baseMs), false);
+  assert.equal(canRetryWorkflowMerge(usableEvidenceRun, baseMs), true);
+
   // 5. Latest review P2 extraction only pulls severity === "P2" from the final review round
   const runWithReviews = makeRun({
     runId: "wf_p2_check",

@@ -598,6 +598,10 @@ export function canRetryWorkflowMerge(
 ): boolean {
   const { delivery, effectiveStatus } = resolveWorkflowDeliveryState(run);
   if (delivery?.approvedBy !== "human") return false;
+  // 证据不完整或被截断时 Runner 固定复用旧证据必然核验失败（503 GIT_VERIFY_FAILED），
+  // 此时禁用「重试 Bot 合入」，引导走「标记已手动合入」人工登记。
+  const evidence = delivery?.gitEvidence;
+  if (evidence && (evidence.truncated === true || evidence.complete === false)) return false;
   if (effectiveStatus === "merge_blocked") return true;
   if (effectiveStatus !== "merging") return false;
   const elapsed = getWorkflowMergeIdleElapsedMs(run, nowMs);

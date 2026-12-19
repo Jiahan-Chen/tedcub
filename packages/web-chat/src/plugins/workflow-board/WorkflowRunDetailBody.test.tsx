@@ -5221,6 +5221,8 @@ test("Proposal 1147: merged_cleanable hint shows only when probe succeeds and al
     changedFiles: [],
     overlappingFiles: [],
     healthState: "merged_cleanable" as const,
+    runCreatedAt: "2026-12-19T00:00:00Z",
+    runUpdatedAt: "2026-12-19T00:30:00Z",
   });
 
   assert.equal(areAllExistingWorktreesMergedCleanable(null, false), false);
@@ -5528,6 +5530,11 @@ test("Proposal 1147 r2: 503 GIT_VERIFY_FAILED syncs rooms + refreshes run, and m
       assert.ok(truncHint.textContent.includes("自动采集上限"));
       assert.ok(truncHint.textContent.includes("150"));
       assert.ok(truncHint.textContent.includes("标记已手动合入"));
+      assert.equal(
+        findElementByTestId(container, "btn-retry-merge")?.disabled,
+        true,
+        "truncated gitEvidence must disable retry (Runner would reuse the broken evidence)",
+      );
 
       // 3. Non-truncated incomplete gitEvidence renders incomplete hint and allows manual mark_merged
       await act(async () => {
@@ -5548,6 +5555,11 @@ test("Proposal 1147 r2: 503 GIT_VERIFY_FAILED syncs rooms + refreshes run, and m
       });
       const incompleteHint = findElementByTestId(container, "delivery-evidence-incomplete-hint");
       assert.ok(incompleteHint?.textContent.includes("Git 证据不完整"));
+      assert.equal(
+        findElementByTestId(container, "btn-retry-merge")?.disabled,
+        true,
+        "incomplete gitEvidence must disable retry",
+      );
 
       await act(async () => {
         findElementByTestId(container, "btn-open-manual-merged")!.click();
