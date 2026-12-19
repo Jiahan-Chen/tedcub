@@ -8,28 +8,41 @@ import type {
 import {
   DEFAULT_MAX_CONSECUTIVE_STAGNANT_BOT_INTERVENTIONS,
   DEFAULT_MAX_TOTAL_REPAIR_ROUNDS,
+  WORKFLOW_MERGE_RETRY_IDLE_MS,
   buildRoomsByIdMap,
+  canRetryWorkflowMerge,
   classifyWorkflowTimeBucket,
   computeWorkflowOverviewCounts,
   computeWorkflowRailIndicator,
   deriveClientWorkflowShortTitle,
+  deriveLegacyDeliveryStatus,
   describeWorkflowCurrentStageAndRound,
   filterWorkflowRuns,
   formatConvergenceFuseProgress,
   formatConvergenceFuseReason,
   formatWorkflowDisplayLabel,
+  getExplicitWorkflowDelivery,
+  getLatestReviewP2Findings,
   getWorkflowBotSignoff,
   getWorkflowConvergenceFuseInfo,
+  getWorkflowMergeIdleElapsedMs,
   groupWorkflowRunsByProject,
   groupWorkflowRunsByTime,
+  isWorkflowDeliveryBlocked,
+  isWorkflowDeliveryMerging,
+  isWorkflowDeliveryUnmerged,
   isWorkflowNeedsHuman,
   isWorkflowRunningOrAutoGate,
+  matchesWorkflowStatusFilter,
+  mergeWorkflowDeliveryEventByRevision,
   mergeWorkflowRunByRevision,
   mergeWorkflowRunsSnapshotByRevision,
   mergeWorkflowStageLivePatch,
+  resolveWorkflowDeliveryState,
   resolveWorkflowDisplayMeta,
   resolveWorkflowProjectMeta,
   truncateUnicode,
+  type WorkflowDeliveryState,
 } from "./workflow-overview-model";
 import {
   loadPersistedWorkspaceState,
@@ -376,6 +389,7 @@ test("filterWorkflowRuns matches project name, slug, task, proposalId, runId com
   assert.deepEqual(counts, {
     all: 3,
     needsHuman: 0,
+    unmerged: 0,
     running: 1,
     paused: 1,
     done: 0,
@@ -656,6 +670,7 @@ test("host_verification gates preserve rail red-dot, status filter, priority ord
   assert.deepEqual(computeWorkflowOverviewCounts(allRuns), {
     all: 4,
     needsHuman: 2,
+    unmerged: 1,
     running: 2,
     paused: 0,
     done: 0,
@@ -803,6 +818,7 @@ test("bot_intervention gates keep quiet auto interventions out of human red-dot 
   assert.deepEqual(computeWorkflowOverviewCounts(allRuns), {
     all: 4,
     needsHuman: 2,
+    unmerged: 1,
     running: 2,
     paused: 0,
     done: 0,
@@ -958,6 +974,7 @@ test("mergeWorkflowRunsSnapshotByRevision preserves SSE-added runs and red-dot s
   assert.deepEqual(computeWorkflowOverviewCounts(mergedWithStaleSnapshot), {
     all: 2,
     needsHuman: 1,
+    unmerged: 0,
     running: 1,
     paused: 0,
     done: 0,
@@ -1279,4 +1296,386 @@ test("Proposal 1136: semantic display title derivation, Unicode truncation, form
     filterWorkflowRuns(runs, { statusFilter: "all", query: "防撞车 9b68", roomsById }).map((r) => r.runId),
     ["wf_legacy_9b68"],
   );
+});
+
+test("Proposal 1147: legacy delivery derivation, unmerged filter, retry idle threshold, latest P2 extraction, and revision-safe SSE merge", () => {
+  // 1. Legacy read-time derivation never mutates input and follows contract mapping
+  assert.equal(deriveLegacyDeliveryStatus("pending"), "not_ready");
+  assert.equal(deriveLegacyDeliveryStatus("running"), "not_ready");
+  assert.equal(deriveLegacyDeliveryStatus("waiting_gate"), "not_ready");
+  assert.equal(deriveLegacyDeliveryStatus("paused"), "not_ready");
+  assert.equal(deriveLegacyDeliveryStatus("awaiting_final_review"), "unmerged");
+  assert.equal(deriveLegacyDeliveryStatus("done"), "unmerged");
+  assert.equal(deriveLegacyDeliveryStatus("stopped"), "discarded");
+  assert.equal(deriveLegacyDeliveryStatus("failed"), "discarded");
+
+  const legacyDoneRun = makeRun({
+    runId: "wf_legacy_4c43",
+    projectRoomId: "room_a",
+    status: "done",
+    revision: 5,
+    worktrees: {
+      backend: { path: "/wt/be", branch: "wf/4c43/be", baseCommit: "abc", status: "active" },
+      frontend: null,
+    },
+  });
+  const legacyFrozenCopy = JSON.stringify(legacyDoneRun);
+  const resolvedLegacy = resolveWorkflowDeliveryState(legacyDoneRun);
+  assert.equal(resolvedLegacy.effectiveStatus, "unmerged");
+  assert.equal(resolvedLegacy.delivery, null);
+  assert.equal(resolvedLegacy.isDerivedLegacy, true);
+  assert.equal(JSON.stringify(legacyDoneRun), legacyFrozenCopy, "derivation must not mutate run");
+
+  // 2. Explicit run.finalReview.delivery takes precedence over derived status
+  const makeDelivery = (overrides: Partial<WorkflowDeliveryState>): WorkflowDeliveryState => ({
+    status: "unmerged",
+    policy: "auto_p2_then_merge",
+    approvedBy: null,
+    approvedAt: null,
+    mergeStartedAt: null,
+    mergedAt: null,
+    targetBranch: null,
+    mergedCommits: [],
+    p2Handled: [],
+    verificationSummary: null,
+    blockedReason: null,
+    summary: null,
+    updatedAt: "2026-12-19T04:00:00.000Z",
+    updatedBy: "system",
+    ...overrides,
+  });
+
+  const withDelivery = (run: WorkflowRunState, delivery: WorkflowDeliveryState): WorkflowRunState => ({
+    ...run,
+    finalReview: {
+      ...run.finalReview,
+      ...({ delivery } as Record<string, unknown>),
+    } as WorkflowRunState["finalReview"],
+  });
+
+  const awaitingRun = makeRun({
+    runId: "wf_awaiting",
+    projectRoomId: "room_a",
+    status: "awaiting_final_review",
+    revision: 10,
+  });
+  const mergingRun = withDelivery(
+    makeRun({ runId: "wf_merging", projectRoomId: "room_a", status: "done", revision: 11 }),
+    makeDelivery({
+      status: "merging",
+      approvedBy: "human",
+      approvedAt: "2026-12-19T04:00:00.000Z",
+      mergeStartedAt: "2026-12-19T04:00:00.000Z",
+      attemptId: "att_01",
+      updatedAt: "2026-12-19T04:00:00.000Z",
+      updatedBy: "human",
+    }),
+  );
+  const mergedRun = withDelivery(
+    makeRun({ runId: "wf_merged", projectRoomId: "room_a", status: "done", revision: 12 }),
+    makeDelivery({
+      status: "merged",
+      approvedBy: "human",
+      approvedAt: "2026-12-19T04:00:00.000Z",
+      mergeStartedAt: "2026-12-19T04:00:00.000Z",
+      mergedAt: "2026-12-19T04:05:00.000Z",
+      targetBranch: "main",
+      mergedCommits: ["55d91d4abc1234"],
+      updatedAt: "2026-12-19T04:05:00.000Z",
+      updatedBy: "project-bot",
+    }),
+  );
+  const blockedRun = withDelivery(
+    makeRun({ runId: "wf_blocked", projectRoomId: "room_a", status: "done", revision: 13 }),
+    makeDelivery({
+      status: "merge_blocked",
+      approvedBy: "human",
+      blockedReason: "types.ts 存在冲突",
+      updatedAt: "2026-12-19T04:02:00.000Z",
+      updatedBy: "project-bot",
+    }),
+  );
+  const discardedRun = withDelivery(
+    makeRun({ runId: "wf_discarded", projectRoomId: "room_a", status: "done", revision: 14 }),
+    makeDelivery({
+      status: "discarded",
+      updatedAt: "2026-12-19T04:03:00.000Z",
+      updatedBy: "human",
+    }),
+  );
+  const runningRun = makeRun({
+    runId: "wf_running",
+    projectRoomId: "room_a",
+    status: "running",
+    revision: 3,
+  });
+
+  assert.equal(getExplicitWorkflowDelivery(mergingRun)?.attemptId, "att_01");
+  assert.equal(isWorkflowDeliveryUnmerged(legacyDoneRun), true);
+  assert.equal(isWorkflowDeliveryUnmerged(awaitingRun), true);
+  assert.equal(isWorkflowDeliveryUnmerged(mergedRun), false);
+  assert.equal(isWorkflowDeliveryUnmerged(blockedRun), false);
+  assert.equal(isWorkflowDeliveryMerging(mergingRun), true);
+  assert.equal(isWorkflowDeliveryBlocked(blockedRun), true);
+
+  // 3. Overview counts & unmerged filter strictly match effectiveStatus === "unmerged"
+  const allRuns = [legacyDoneRun, awaitingRun, mergingRun, mergedRun, blockedRun, discardedRun, runningRun];
+  const counts = computeWorkflowOverviewCounts(allRuns);
+  assert.deepEqual(counts, {
+    all: 7,
+    needsHuman: 1,
+    unmerged: 2,
+    running: 1,
+    paused: 0,
+    done: 5,
+    ended: 0,
+  });
+  const unmergedIds = allRuns
+    .filter((r) => matchesWorkflowStatusFilter(r, "unmerged"))
+    .map((r) => r.runId);
+  assert.deepEqual(unmergedIds, ["wf_legacy_4c43", "wf_awaiting"]);
+
+  // 4. Retry threshold: merge_blocked requires approvedBy=human; merging requires >= 5min idle
+  const baseMs = Date.parse("2026-12-19T04:00:00.000Z");
+  const unapprovedBlockedRun = withDelivery(
+    makeRun({ runId: "wf_blocked_no_auth", projectRoomId: "room_a", status: "done", revision: 13 }),
+    makeDelivery({
+      status: "merge_blocked",
+      approvedBy: null,
+      blockedReason: "未授权异常状态",
+      updatedAt: "2026-12-19T04:02:00.000Z",
+      updatedBy: "system",
+    }),
+  );
+  assert.equal(canRetryWorkflowMerge(blockedRun, baseMs), true);
+  assert.equal(canRetryWorkflowMerge(unapprovedBlockedRun, baseMs), false);
+  assert.equal(canRetryWorkflowMerge(mergingRun, baseMs + WORKFLOW_MERGE_RETRY_IDLE_MS - 1), false);
+  assert.equal(getWorkflowMergeIdleElapsedMs(mergingRun, baseMs + 60_000), 60_000);
+  assert.equal(canRetryWorkflowMerge(mergingRun, baseMs + WORKFLOW_MERGE_RETRY_IDLE_MS), true);
+  assert.equal(canRetryWorkflowMerge(mergedRun, baseMs + WORKFLOW_MERGE_RETRY_IDLE_MS * 2), false);
+
+  // 5. Latest review P2 extraction only pulls severity === "P2" from the final review round
+  const runWithReviews = makeRun({
+    runId: "wf_p2_check",
+    projectRoomId: "room_a",
+    reviews: [
+      {
+        round: 1,
+        subRoomId: "room_rev_1",
+        verdict: "CHANGES_REQUESTED",
+        blockingCount: 1,
+        noteCount: 1,
+        summary: "round 1",
+        contractCheck: "ok",
+        requiredChecks: [],
+        findings: [
+          { severity: "P0", owner: "backend", location: "a.ts:1", problem: "p0 old", suggestion: "fix p0" },
+          { severity: "P2", owner: "frontend", location: "old.tsx:2", problem: "stale round 1 P2", suggestion: "old hint" },
+        ],
+        recordedAt: "2026-12-19T03:00:00.000Z",
+      },
+      {
+        round: 2,
+        subRoomId: "room_rev_2",
+        verdict: "PASS",
+        blockingCount: 0,
+        noteCount: 1,
+        summary: "round 2",
+        contractCheck: "ok",
+        requiredChecks: [],
+        findings: [
+          { severity: "P1", owner: "backend", location: "b.ts:5", problem: "not P2", suggestion: "fix p1" },
+          { severity: "P2", owner: "frontend", location: "new.tsx:10", problem: "latest P2 item", suggestion: "polish" },
+        ],
+        recordedAt: "2026-12-19T03:30:00.000Z",
+      },
+    ],
+  });
+  assert.deepEqual(
+    getLatestReviewP2Findings(runWithReviews).map((f) => f.problem),
+    ["latest P2 item"],
+  );
+  assert.deepEqual(getLatestReviewP2Findings(legacyDoneRun), []);
+
+  // 6. Contract v2 SSE mergeWorkflowDeliveryEventByRevision:
+  //    global revision (120) must NEVER clobber per-run runRevision (7 -> 8)
+  const runAtRev6 = makeRun({
+    runId: "wf_sse_v2",
+    projectRoomId: "room_a",
+    status: "awaiting_final_review",
+    revision: 6,
+  });
+  const afterRev7 = mergeWorkflowDeliveryEventByRevision([runAtRev6], {
+    type: "workflow_delivery_updated",
+    revision: 120,
+    runRevision: 7,
+    runId: "wf_sse_v2",
+    projectRoomId: "room_a",
+    delivery: makeDelivery({
+      status: "merging",
+      approvedBy: "human",
+      approvedAt: "2026-12-19T04:10:00.000Z",
+      mergeStartedAt: "2026-12-19T04:10:00.000Z",
+      attemptId: "att_v2_1",
+      updatedAt: "2026-12-19T04:10:00.000Z",
+      updatedBy: "human",
+    }),
+  });
+  assert.equal(afterRev7.matched, true);
+  assert.equal(afterRev7.needsRefresh, false);
+  assert.equal(afterRev7.runs[0].status, "done");
+  assert.equal(afterRev7.runs[0].currentStage, null);
+  assert.equal(afterRev7.runs[0].revision, 7, "must write runRevision=7, never global revision=120");
+  assert.equal(resolveWorkflowDeliveryState(afterRev7.runs[0]).effectiveStatus, "merging");
+
+  // Subsequent runRevision=8 cleanly updates run (not blocked by global revision=120)
+  const afterRev8 = mergeWorkflowDeliveryEventByRevision(afterRev7.runs, {
+    type: "workflow_delivery_updated",
+    revision: 121,
+    runRevision: 8,
+    runId: "wf_sse_v2",
+    projectRoomId: "room_a",
+    delivery: makeDelivery({
+      status: "merged",
+      approvedBy: "human",
+      approvedAt: "2026-12-19T04:10:00.000Z",
+      mergeStartedAt: "2026-12-19T04:10:00.000Z",
+      mergedAt: "2026-12-19T04:12:00.000Z",
+      targetBranch: "main",
+      mergedCommits: ["abcdef123456"],
+      updatedAt: "2026-12-19T04:12:00.000Z",
+      updatedBy: "project-bot",
+    }),
+  });
+  assert.equal(afterRev8.matched, true);
+  assert.equal(afterRev8.needsRefresh, false);
+  assert.equal(afterRev8.runs[0].revision, 8);
+  assert.equal(resolveWorkflowDeliveryState(afterRev8.runs[0]).effectiveStatus, "merged");
+
+  // Stale runRevision=7 must be ignored even when global revision is much higher (999)
+  const afterStaleRunRev = mergeWorkflowDeliveryEventByRevision(afterRev8.runs, {
+    type: "workflow_delivery_updated",
+    revision: 999,
+    runRevision: 7,
+    runId: "wf_sse_v2",
+    projectRoomId: "room_a",
+    delivery: makeDelivery({
+      status: "merging",
+      updatedAt: "2026-12-19T04:15:00.000Z",
+      updatedBy: "human",
+    }),
+  });
+  assert.equal(afterStaleRunRev.matched, true);
+  assert.equal(afterStaleRunRev.needsRefresh, false);
+  assert.equal(afterStaleRunRev.runs[0].revision, 8);
+  assert.equal(resolveWorkflowDeliveryState(afterStaleRunRev.runs[0]).effectiveStatus, "merged");
+
+  // Same runRevision=8 with older updatedAt must be ignored
+  const afterOlderSameRev = mergeWorkflowDeliveryEventByRevision(afterRev8.runs, {
+    type: "workflow_delivery_updated",
+    revision: 122,
+    runRevision: 8,
+    runId: "wf_sse_v2",
+    projectRoomId: "room_a",
+    delivery: makeDelivery({
+      status: "merge_blocked",
+      blockedReason: "old event",
+      updatedAt: "2026-12-19T04:11:00.000Z",
+      updatedBy: "project-bot",
+    }),
+  });
+  assert.equal(afterOlderSameRev.needsRefresh, false);
+  assert.equal(resolveWorkflowDeliveryState(afterOlderSameRev.runs[0]).effectiveStatus, "merged");
+
+  // Legacy compat event missing runRevision must NOT write global revision onto run and MUST request refresh
+  const afterMissingRunRev = mergeWorkflowDeliveryEventByRevision(afterRev8.runs, {
+    type: "workflow_delivery_updated",
+    revision: 500,
+    runId: "wf_sse_v2",
+    projectRoomId: "room_a",
+    delivery: makeDelivery({
+      status: "discarded",
+      updatedAt: "2026-12-19T04:20:00.000Z",
+      updatedBy: "human",
+    }),
+  });
+  assert.equal(afterMissingRunRev.matched, true);
+  assert.equal(afterMissingRunRev.needsRefresh, true);
+  assert.equal(afterMissingRunRev.runs[0].revision, 8, "missing runRevision must never write global revision");
+  assert.equal(resolveWorkflowDeliveryState(afterMissingRunRev.runs[0]).effectiveStatus, "merged");
+
+  // Unknown runId returns matched=false and needsRefresh=true so caller refreshes snapshot
+  const unknownEv = mergeWorkflowDeliveryEventByRevision(afterRev8.runs, {
+    type: "workflow_delivery_updated",
+    revision: 123,
+    runRevision: 1,
+    runId: "wf_unknown",
+    projectRoomId: "room_a",
+    delivery: makeDelivery({ status: "merged", updatedAt: "2026-12-19T04:12:00.000Z" }),
+  });
+  assert.equal(unknownEv.matched, false);
+  assert.equal(unknownEv.needsRefresh, true);
+
+  // 7. Round 2 backend alignment: merge_blocked transitions awaiting_final_review -> done
+  //    and normalizes/preserves gitEvidence completeness/truncation metadata
+  const awaitingTruncatedRun = makeRun({
+    runId: "wf_sse_truncated",
+    projectRoomId: "room_a",
+    status: "awaiting_final_review",
+    currentStage: "summary",
+    revision: 4,
+  });
+  const afterTruncatedBlocked = mergeWorkflowDeliveryEventByRevision([awaitingTruncatedRun], {
+    type: "workflow_delivery_updated",
+    revision: 130,
+    runRevision: 5,
+    runId: "wf_sse_truncated",
+    projectRoomId: "room_a",
+    delivery: makeDelivery({
+      status: "merge_blocked",
+      approvedBy: "human",
+      approvedAt: "2026-12-19T05:10:00.000Z",
+      attemptId: "att_trunc_1",
+      targetBranch: "main",
+      blockedReason: "Git 证据采集超出上限，请人工核对后登记。",
+      updatedAt: "2026-12-19T05:10:00.000Z",
+      updatedBy: "system",
+      gitEvidence: {
+        targetTip: "0123456789abcdef0123456789abcdef01234567",
+        complete: false,
+        truncated: true,
+        fileCount: 150,
+        byteCount: 2048,
+        files: [
+          {
+            path: "packages/web-chat/src/api.ts",
+            blob: "fedcba9876543210fedcba9876543210fedcba98",
+            mode: "100644",
+            role: "frontend",
+          },
+        ],
+      },
+    }),
+  });
+  assert.equal(afterTruncatedBlocked.matched, true);
+  assert.equal(afterTruncatedBlocked.needsRefresh, false);
+  assert.equal(afterTruncatedBlocked.runs[0].status, "done");
+  assert.equal(afterTruncatedBlocked.runs[0].currentStage, null);
+  assert.equal(afterTruncatedBlocked.runs[0].revision, 5);
+  const parsedEvidence = getExplicitWorkflowDelivery(afterTruncatedBlocked.runs[0])?.gitEvidence;
+  assert.deepEqual(parsedEvidence, {
+    targetTip: "0123456789abcdef0123456789abcdef01234567",
+    complete: false,
+    truncated: true,
+    fileCount: 150,
+    byteCount: 2048,
+    files: [
+      {
+        path: "packages/web-chat/src/api.ts",
+        blob: "fedcba9876543210fedcba9876543210fedcba98",
+        mode: "100644",
+        role: "frontend",
+      },
+    ],
+  });
 });

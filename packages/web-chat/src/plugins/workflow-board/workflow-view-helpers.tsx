@@ -1,17 +1,25 @@
 import React from "react";
 import {
+  AlertTriangle,
+  Archive,
   CheckCircle2,
   Clock,
+  GitMerge,
   Loader2,
   PauseCircle,
   XCircle,
 } from "lucide-react";
 import type {
   FindingCategory,
+  RunWorktreesResponse,
+  VirtualRoom,
   WorkflowBotInterventionRecord,
   WorkflowBotInterventionTrigger,
   WorkflowBotInterventionVerification,
   WorkflowContractMirrorRecord,
+  WorkflowDeliveryP2Item,
+  WorkflowDeliveryState,
+  WorkflowDeliveryStatus,
   WorkflowGateAuthority,
   WorkflowGateChoice,
   WorkflowGateKind,
@@ -31,11 +39,21 @@ import type {
 import {
   DEFAULT_MAX_CONSECUTIVE_STAGNANT_BOT_INTERVENTIONS,
   DEFAULT_MAX_TOTAL_REPAIR_ROUNDS,
+  WORKFLOW_MERGE_RETRY_IDLE_MS,
   WORKFLOW_STAGE_ORDER,
+  canRetryWorkflowMerge,
   formatConvergenceFuseProgress,
   formatConvergenceFuseReason,
+  getExplicitWorkflowDelivery,
+  getLatestReviewP2Findings,
   getWorkflowBotSignoff,
   getWorkflowConvergenceFuseInfo,
+  getWorkflowMergeIdleElapsedMs,
+  isWorkflowDeliveryBlocked,
+  isWorkflowDeliveryMerging,
+  isWorkflowDeliveryUnmerged,
+  resolveWorkflowDeliveryState,
+  type ResolvedWorkflowDelivery,
   type WorkflowBotSignoffCompat,
   type WorkflowConvergenceFuseInfo,
 } from "../../utils/workflow-overview-model";
@@ -43,10 +61,20 @@ import {
 export {
   DEFAULT_MAX_CONSECUTIVE_STAGNANT_BOT_INTERVENTIONS,
   DEFAULT_MAX_TOTAL_REPAIR_ROUNDS,
+  WORKFLOW_MERGE_RETRY_IDLE_MS,
+  canRetryWorkflowMerge,
   formatConvergenceFuseProgress,
   formatConvergenceFuseReason,
+  getExplicitWorkflowDelivery,
+  getLatestReviewP2Findings,
   getWorkflowBotSignoff,
   getWorkflowConvergenceFuseInfo,
+  getWorkflowMergeIdleElapsedMs,
+  isWorkflowDeliveryBlocked,
+  isWorkflowDeliveryMerging,
+  isWorkflowDeliveryUnmerged,
+  resolveWorkflowDeliveryState,
+  type ResolvedWorkflowDelivery,
   type WorkflowBotSignoffCompat,
   type WorkflowConvergenceFuseInfo,
 };
@@ -683,4 +711,366 @@ export function getActiveLiveStagesForRun(
     }
   }
   return active;
+}
+
+export function formatDeliveryLocalTime(
+  iso: string | null | undefined,
+  isZh: boolean = true,
+): string {
+  if (!iso) return isZh ? "未知时间" : "Unknown time";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return iso;
+  try {
+    return new Date(ms).toLocaleString(isZh ? "zh-CN" : "en-US", {
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    });
+  } catch {
+    return iso;
+  }
+}
+
+export function shortCommitHash(hash: string): string {
+  const trimmed = hash.trim();
+  return trimmed.length > 7 ? trimmed.slice(0, 7) : trimmed;
+}
+
+export function deliveryStatusBadge(
+  resolved: ResolvedWorkflowDelivery,
+  isZh: boolean = true,
+): {
+  status: WorkflowDeliveryStatus;
+  label: string;
+  className: string;
+  title: string;
+  spinning: boolean;
+  icon: React.ReactNode;
+} {
+  const { effectiveStatus: status, delivery, isDerivedLegacy } = resolved;
+  switch (status) {
+    case "not_ready":
+      return {
+        status,
+        label: isZh ? "研发中" : "In Dev",
+        className: "border-slate-200 bg-slate-50 text-slate-600",
+        title: isZh ? "流水线尚未到达提交前总审" : "Pipeline has not reached final review yet",
+        spinning: false,
+        icon: <Clock className="h-3 w-3 shrink-0" aria-hidden="true" />,
+      };
+    case "unmerged":
+      return {
+        status,
+        label: isZh ? "待合入" : "Unmerged",
+        className: "border-amber-300 bg-amber-50 text-amber-800",
+        title: !isDerivedLegacy
+          ? isZh
+            ? "代码尚未合入主分支，等待批准或手工回写"
+            : "Changes are not yet merged into the target branch"
+          : isZh
+            ? "历史记录缺少交付回执，请人工核对主分支状态后再决定是否合入"
+            : "Legacy run lacks a delivery receipt; verify target branch before merging",
+        spinning: false,
+        icon: <GitMerge className="h-3 w-3 shrink-0" aria-hidden="true" />,
+      };
+    case "merging":
+      return {
+        status,
+        label: isZh ? "Bot 合入中" : "Bot Merging",
+        className: "border-sky-300 bg-sky-50 text-sky-700",
+        title: delivery?.mergeStartedAt
+          ? isZh
+            ? `项目 Bot 合入中（开始于 ${formatDeliveryLocalTime(delivery.mergeStartedAt, true)}）`
+            : `Project Bot merging (started ${formatDeliveryLocalTime(delivery.mergeStartedAt, false)})`
+          : isZh
+            ? "项目 Bot 正在评估 P2、验证并合入本地主分支"
+            : "Project Bot is evaluating P2, verifying, and merging locally",
+        spinning: true,
+        icon: <Loader2 className="h-3 w-3 shrink-0 animate-spin" aria-hidden="true" />,
+      };
+    case "merged": {
+      const firstCommit = delivery?.mergedCommits?.[0];
+      const branch = delivery?.targetBranch || null;
+      let label: string;
+      if (firstCommit) {
+        const ref = branch ? `${branch}@${shortCommitHash(firstCommit)}` : shortCommitHash(firstCommit);
+        const extra =
+          (delivery?.mergedCommits.length ?? 0) > 1
+            ? ` +${delivery!.mergedCommits.length - 1}`
+            : "";
+        label = isZh ? `已合入 ${ref}${extra}` : `Merged ${ref}${extra}`;
+      } else {
+        label = isZh ? "人工标记已合入" : "Merged (Manual)";
+      }
+      const p2Count = delivery?.p2Handled?.length ?? 0;
+      const fixedCount =
+        delivery?.p2Handled?.filter((item) => item.action === "fixed").length ?? 0;
+      const timePart = delivery?.mergedAt
+        ? isZh
+          ? `合入时间：${formatDeliveryLocalTime(delivery.mergedAt, true)}`
+          : `Merged at: ${formatDeliveryLocalTime(delivery.mergedAt, false)}`
+        : isZh
+          ? "人工标记已合入，未提供提交哈希"
+          : "Manually marked merged (no commit hash provided)";
+      const p2Part =
+        p2Count > 0
+          ? isZh
+            ? ` · P2 处置 ${p2Count} 项（已修复 ${fixedCount}）`
+            : ` · ${p2Count} P2 handled (${fixedCount} fixed)`
+          : "";
+      return {
+        status,
+        label,
+        className: "border-emerald-300 bg-emerald-50 text-emerald-700",
+        title: `${timePart}${p2Part}`,
+        spinning: false,
+        icon: <CheckCircle2 className="h-3 w-3 shrink-0" aria-hidden="true" />,
+      };
+    }
+    case "merge_blocked":
+      return {
+        status,
+        label: isZh ? "合入受阻" : "Merge Blocked",
+        className: "border-rose-300 bg-rose-50 text-rose-700",
+        title:
+          delivery?.blockedReason ||
+          (isZh ? "合入遇到冲突、验证失败或超边界问题，需主人处理" : "Merge blocked; review required"),
+        spinning: false,
+        icon: <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />,
+      };
+    case "discarded":
+      return {
+        status,
+        label: isZh ? "已归档不合入" : "Archived (Not Merged)",
+        className: "border-slate-200 bg-slate-100 text-slate-600",
+        title: isZh ? "已明确归档不合入主分支" : "Archived without merging",
+        spinning: false,
+        icon: <Archive className="h-3 w-3 shrink-0" aria-hidden="true" />,
+      };
+  }
+}
+
+export function formatDeliveryP2ActionBadge(
+  action: WorkflowDeliveryP2Item["action"],
+  isZh: boolean = true,
+): { label: string; className: string } {
+  switch (action) {
+    case "fixed":
+      return {
+        label: isZh ? "已顺手修复" : "Fixed",
+        className: "border-emerald-200 bg-emerald-50 text-emerald-700",
+      };
+    case "deferred":
+      return {
+        label: isZh ? "延后记录" : "Deferred",
+        className: "border-amber-200 bg-amber-50 text-amber-800",
+      };
+    case "skipped":
+      return {
+        label: isZh ? "跳过" : "Skipped",
+        className: "border-slate-200 bg-slate-100 text-slate-600",
+      };
+  }
+}
+
+/**
+ * Contract rule: only hint manual verification when probe succeeded, at least one
+ * worktree exists on disk, and every reported worktree exists AND is merged_cleanable.
+ * Empty list, missing directory, or failed probe must NEVER imply merged.
+ */
+export function areAllExistingWorktreesMergedCleanable(
+  snapshot: RunWorktreesResponse | null | undefined,
+  probeFailed: boolean = false,
+): boolean {
+  if (probeFailed || !snapshot || !Array.isArray(snapshot.items) || snapshot.items.length === 0) {
+    return false;
+  }
+  return snapshot.items.every(
+    (item) => item.exists === true && item.healthState === "merged_cleanable",
+  );
+}
+
+const COMMIT_HASH_RE = /^[0-9a-fA-F]{4,64}$/;
+export const MAX_DELIVERY_COMMITS = 16;
+export const MAX_DELIVERY_BRANCH_LENGTH = 255;
+export const MAX_DELIVERY_TEXT_LENGTH = 4000;
+
+export function validateDeliveryTextInput(
+  raw: string,
+  fieldLabel: string,
+  maxLength: number = MAX_DELIVERY_TEXT_LENGTH,
+): { ok: true; value: string } | { ok: false; error: string } {
+  if (raw.includes("\0")) {
+    return {
+      ok: false,
+      error: `${fieldLabel}不能包含非法 NUL 字符`,
+    };
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length > maxLength) {
+    return {
+      ok: false,
+      error: `${fieldLabel}不能超过 ${maxLength} 个字符（当前 ${trimmed.length} 字符）`,
+    };
+  }
+  return { ok: true, value: trimmed };
+}
+
+export function parseManualMergedCommitsInput(raw: string):
+  | { ok: true; commits: string[] }
+  | { ok: false; error: string } {
+  if (raw.includes("\0")) {
+    return {
+      ok: false,
+      error: "提交哈希不能包含非法 NUL 字符",
+    };
+  }
+  const tokens = raw
+    .split(/[\s,，;；]+/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (tokens.length === 0) {
+    return { ok: true, commits: [] };
+  }
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const token of tokens) {
+    if (!COMMIT_HASH_RE.test(token)) {
+      return {
+        ok: false,
+        error: `无效的提交哈希「${token}」：仅支持 4–64 位十六进制哈希（可留空直接标记）`,
+      };
+    }
+    const lower = token.toLowerCase();
+    if (!seen.has(lower)) {
+      seen.add(lower);
+      unique.push(token);
+      if (unique.length > MAX_DELIVERY_COMMITS) {
+        return {
+          ok: false,
+          error: `提交哈希最多提供 ${MAX_DELIVERY_COMMITS} 个（当前超出限制）`,
+        };
+      }
+    }
+  }
+  return { ok: true, commits: unique };
+}
+
+export function extractErrorHttpStatus(err: unknown): number | undefined {
+  if (!err || typeof err !== "object") return undefined;
+  const candidate = err as { status?: unknown; statusCode?: unknown };
+  const raw = candidate.status ?? candidate.statusCode;
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  return undefined;
+}
+
+export function extractErrorCode(err: unknown): string | undefined {
+  if (!err || typeof err !== "object") return undefined;
+  const candidate = err as { code?: unknown; payload?: { code?: unknown } };
+  if (typeof candidate.code === "string" && candidate.code.trim()) return candidate.code.trim();
+  if (typeof candidate.payload?.code === "string" && candidate.payload.code.trim()) {
+    return candidate.payload.code.trim();
+  }
+  return undefined;
+}
+
+export function extractErrorRooms(err: unknown): VirtualRoom[] | null {
+  if (!err || typeof err !== "object") return null;
+  const candidate = err as { rooms?: unknown; payload?: { rooms?: unknown } };
+  const rooms = candidate.rooms ?? candidate.payload?.rooms;
+  return Array.isArray(rooms) ? (rooms as VirtualRoom[]) : null;
+}
+
+export function shouldRefreshOnDeliveryError(
+  statusCode: number | undefined,
+  code: string | undefined,
+): boolean {
+  return (
+    statusCode === 409 ||
+    code === "DELIVERY_WAKE_FAILED" ||
+    code === "GIT_VERIFY_FAILED"
+  );
+}
+
+export function formatDeliveryActionErrorMessage(
+  errOrRes: { code?: string; message?: string; statusCode?: number } | unknown,
+  isZh: boolean = true,
+): string {
+  const code = extractErrorCode(errOrRes);
+  const payloadMessage =
+    errOrRes &&
+    typeof errOrRes === "object" &&
+    "payload" in errOrRes &&
+    (errOrRes as { payload?: { message?: unknown } }).payload &&
+    typeof (errOrRes as { payload?: { message?: unknown } }).payload?.message === "string"
+      ? ((errOrRes as { payload: { message: string } }).payload.message).trim()
+      : "";
+  if (payloadMessage) return payloadMessage;
+  const rawMessage =
+    errOrRes instanceof Error
+      ? errOrRes.message
+      : errOrRes &&
+          typeof errOrRes === "object" &&
+          "message" in errOrRes &&
+          typeof (errOrRes as { message?: unknown }).message === "string"
+        ? (errOrRes as { message: string }).message
+        : "";
+  const trimmedRaw = rawMessage.trim();
+  const looksRawTechnical =
+    !trimmedRaw ||
+    trimmedRaw.startsWith("{") ||
+    trimmedRaw.startsWith("[") ||
+    /^HTTP\s+\d+$/i.test(trimmedRaw);
+  if (!looksRawTechnical) return trimmedRaw;
+  switch (code) {
+    case "MERGE_IN_PROGRESS":
+      return isZh
+        ? "项目 Bot 正在合入中，已自动刷新最新状态，请勿重复提交。"
+        : "Merge is already in progress. Refreshed to latest state.";
+    case "MERGE_RETRY_NOT_READY":
+      return isZh
+        ? "当前尚不满足重试条件（未达静默阈值或母房仍忙），请稍后再试。"
+        : "Retry is not ready yet (idle threshold not met or project room is busy).";
+    case "WORKTREE_BUSY":
+      return isZh
+        ? "合入进行中，暂不允许清理 worktree。"
+        : "Cannot clean up worktrees while merge is in progress.";
+    case "INVALID_DELIVERY_STATE":
+      return isZh
+        ? "当前交付状态不允许该操作，已刷新最新状态。"
+        : "Action not allowed in the current delivery state. Refreshed.";
+    case "STALE_DELIVERY_REPORT":
+      return isZh
+        ? "交付授权版本已变更，已自动刷新最新状态。"
+        : "Delivery authorization attempt has changed. Refreshed.";
+    case "INVALID_COMMIT":
+      return isZh
+        ? "提交哈希格式不合法或无法在仓库中解析，请核对后重试。"
+        : "Invalid or unresolvable commit hash.";
+    case "BLOCK_REASON_REQUIRED":
+      return isZh
+        ? "请提供合入受阻原因。"
+        : "Blocked reason is required.";
+    case "DELIVERY_NOT_APPROVED":
+      return isZh
+        ? "需要先经主人授权才能执行该合入操作。"
+        : "Owner approval is required before merging.";
+    case "DELIVERY_FORBIDDEN":
+      return isZh
+        ? "无权操作该工作流的交付状态。"
+        : "Not authorized to update delivery state for this run.";
+    case "DELIVERY_WAKE_FAILED":
+      return isZh
+        ? "项目母房当前不可用或唤醒失败，已刷新最新状态，请稍后重试。"
+        : "Failed to wake the project room. Refreshed to latest state.";
+    case "GIT_VERIFY_FAILED":
+      return isZh
+        ? "Git 证据采集或回执核验未能完整通过，已刷新最新状态，请先核对本地分支状态后按需人工登记。"
+        : "Git evidence capture or receipt verification failed. Refreshed to latest state.";
+    default:
+      return isZh ? "操作失败，请刷新后重试。" : "Operation failed. Please refresh and try again.";
+  }
 }

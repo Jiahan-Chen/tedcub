@@ -6,9 +6,11 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Copy,
   ExternalLink,
   FolderGit2,
   FolderOpen,
+  GitMerge,
   Layers,
   Loader2,
   Menu,
@@ -45,6 +47,7 @@ import {
   groupWorkflowRunsByTime,
   isWorkflowNeedsHuman,
   isWorkflowRunningOrAutoGate,
+  resolveWorkflowDeliveryState,
   resolveWorkflowProjectMeta,
   type WorkflowOverviewGroupBy,
   type WorkflowOverviewStatusFilter,
@@ -54,6 +57,7 @@ import {
   HOST_VERIFICATION_READY_HINT_EN,
   HOST_VERIFICATION_READY_HINT_ZH,
   STAGE_META,
+  deliveryStatusBadge,
   formatBotInterventionBadgeLabel,
   formatBotInterventionTriggerLabel,
   formatDurationMs,
@@ -67,11 +71,12 @@ import {
   isRunWaitingBotIntervention,
   isRunWaitingHostVerification,
   runStatusBadge,
+  shortCommitHash,
   stageStatusVisual,
   type WorkflowStageLivePatch,
 } from "../plugins/workflow-board/workflow-view-helpers";
 import { WorkflowRunDetailBody } from "../plugins/workflow-board/WorkflowRunDetailBody";
-import { WorkflowDisplayTitle } from "../plugins/workflow-board/WorkflowDisplayTitle";
+import { copyWorkflowText, WorkflowDisplayTitle } from "../plugins/workflow-board/WorkflowDisplayTitle";
 import {
   WorktreeTopologyWorkspace,
   computeWorktreeSummaryCounts,
@@ -159,6 +164,10 @@ const WorkflowOverviewCard = React.memo(function WorkflowOverviewCard({
     ? getGateRootCauseReport(run.activeGate)
     : null;
   const statusBadge = runStatusBadge(run.status, run.activeGate);
+  const resolvedDelivery = resolveWorkflowDeliveryState(run);
+  const deliveryBadge = deliveryStatusBadge(resolvedDelivery, isZh);
+  const effectiveDeliveryStatus = resolvedDelivery.effectiveStatus;
+  const primaryMergedCommit = resolvedDelivery.delivery?.mergedCommits[0] || null;
   const stageRoundLabel = describeWorkflowCurrentStageAndRound(run, isZh);
   const { latestReview, p0Count, p1Count, p2Count } = getLatestReviewCounts(run);
   const activeLiveStages = getActiveLiveStagesForRun(run, liveStageByKey);
@@ -234,11 +243,17 @@ const WorkflowOverviewCard = React.memo(function WorkflowOverviewCard({
 
   const accentBorderCls = needsHuman
     ? "border-l-[3px] border-l-rose-500"
-    : isRunningOrAuto
-      ? "border-l-[3px] border-l-sky-500"
-      : run.status === "paused"
-        ? "border-l-[3px] border-l-slate-400"
-        : "";
+    : effectiveDeliveryStatus === "merge_blocked"
+      ? "border-l-[3px] border-l-red-500"
+      : effectiveDeliveryStatus === "merging"
+        ? "border-l-[3px] border-l-sky-500"
+        : isRunningOrAuto
+          ? "border-l-[3px] border-l-sky-500"
+          : effectiveDeliveryStatus === "unmerged" && run.status === "done"
+            ? "border-l-[3px] border-l-amber-400"
+            : run.status === "paused"
+              ? "border-l-[3px] border-l-slate-400"
+              : "";
 
   return (
     <article
@@ -300,6 +315,41 @@ const WorkflowOverviewCard = React.memo(function WorkflowOverviewCard({
                   </span>
 
                   <span
+                    data-testid="workflow-delivery-badge"
+                    data-delivery-status={effectiveDeliveryStatus}
+                    title={deliveryBadge.title}
+                    className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-semibold ${deliveryBadge.className}`}
+                  >
+                    {deliveryBadge.icon}
+                    <span>{deliveryBadge.label}</span>
+                  </span>
+
+                  {effectiveDeliveryStatus === "merged" && primaryMergedCommit && (
+                    <button
+                      type="button"
+                      data-testid="overview-copy-commit"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void copyWorkflowText(
+                          primaryMergedCommit,
+                          isZh ? "提交哈希" : "Commit hash",
+                          isZh,
+                          onNotice,
+                        );
+                      }}
+                      title={
+                        isZh
+                          ? `复制完整提交哈希：${primaryMergedCommit}`
+                          : `Copy full commit hash: ${primaryMergedCommit}`
+                      }
+                      className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50/70 px-1.5 py-0.5 font-mono text-[10px] text-emerald-700 transition hover:bg-emerald-100"
+                    >
+                      <span>{shortCommitHash(primaryMergedCommit)}</span>
+                      <Copy className="h-2.5 w-2.5" />
+                    </button>
+                  )}
+
+                  <span
                     className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold ${
                       needsHuman
                         ? "bg-rose-100/80 text-rose-800"
@@ -314,6 +364,18 @@ const WorkflowOverviewCard = React.memo(function WorkflowOverviewCard({
                   <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600">
                     {run.profileName}
                   </span>
+
+                  {run.finalReview.overlappingFiles.length > 0 && (
+                    <span
+                      data-testid="overview-overlapping-files-badge"
+                      title={run.finalReview.overlappingFiles.join(", ")}
+                      className="rounded border border-rose-200 bg-rose-50 px-1.5 py-0.5 text-[10px] font-medium text-rose-700"
+                    >
+                      {isZh
+                        ? `重叠文件 ${run.finalReview.overlappingFiles.length}`
+                        : `Overlap ${run.finalReview.overlappingFiles.length}`}
+                    </span>
+                  )}
 
                   {latestReview && (
                     <span className="inline-flex items-center gap-1 text-[10px] font-mono">
@@ -379,6 +441,39 @@ const WorkflowOverviewCard = React.memo(function WorkflowOverviewCard({
               >
                 <AlertTriangle className="h-3.5 w-3.5" />
                 {isZh ? "提交前总审" : "Final Review"}
+              </button>
+            )}
+
+            {run.status === "done" && effectiveDeliveryStatus === "unmerged" && (
+              <button
+                type="button"
+                onClick={() => onOpenSection(run.runId, "final_review")}
+                className="inline-flex h-7 items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 text-[11px] font-medium text-amber-800 transition hover:bg-amber-100"
+              >
+                <GitMerge className="h-3.5 w-3.5" />
+                {isZh ? "去合入 / 交付" : "Merge / Deliver"}
+              </button>
+            )}
+
+            {effectiveDeliveryStatus === "merge_blocked" && (
+              <button
+                type="button"
+                onClick={() => onOpenSection(run.runId, "final_review")}
+                className="inline-flex h-7 items-center gap-1 rounded-lg bg-red-600 px-2.5 text-[11px] font-medium text-white shadow-xs transition hover:bg-red-700"
+              >
+                <AlertTriangle className="h-3.5 w-3.5" />
+                {isZh ? "查看受阻并重试" : "Inspect & Retry"}
+              </button>
+            )}
+
+            {effectiveDeliveryStatus === "merging" && !projectMeta.archived && (
+              <button
+                type="button"
+                onClick={() => onOpenProjectRoom(projectMeta.projectRoomId)}
+                className="inline-flex h-7 items-center gap-1 rounded-lg border border-sky-300 bg-sky-50 px-2.5 text-[11px] font-medium text-sky-800 transition hover:bg-sky-100"
+              >
+                <ExternalLink className="h-3 w-3" />
+                {isZh ? "查看母房进度" : "Project Room"}
               </button>
             )}
 
@@ -671,6 +766,90 @@ const WorkflowOverviewCard = React.memo(function WorkflowOverviewCard({
           </div>
         )}
 
+        {/* Delivery Status Alert Strip (merge_blocked / merging / legacy unmerged) */}
+        {effectiveDeliveryStatus === "unmerged" &&
+          run.status === "done" &&
+          resolvedDelivery.isDerivedLegacy && (
+            <div
+              data-testid="overview-delivery-legacy-strip"
+              className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50/80 px-2.5 py-1.5 text-[11px] text-amber-900"
+            >
+              <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                <GitMerge className="h-3.5 w-3.5 shrink-0 text-amber-600" aria-hidden="true" />
+                <span className="min-w-0 truncate">
+                  {isZh
+                    ? "历史记录缺少交付回执，请人工核对主分支状态后再决定交由 Bot 合入或手工标记。"
+                    : "Legacy run has no delivery receipt; verify target branch before merging or marking merged."}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenSection(run.runId, "final_review");
+                }}
+                className="shrink-0 rounded border border-amber-300 bg-white px-2 py-0.5 text-[10.5px] font-medium text-amber-800 hover:bg-amber-50"
+              >
+                {isZh ? "核对交付" : "Inspect"}
+              </button>
+            </div>
+          )}
+
+        {effectiveDeliveryStatus === "merge_blocked" && (
+          <div
+            data-testid="overview-delivery-blocked-strip"
+            className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-200 bg-red-50/85 px-2.5 py-1.5 text-[11px] text-red-800"
+          >
+            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-red-600" />
+              <span
+                className="min-w-0 truncate font-medium"
+                title={resolvedDelivery.delivery?.blockedReason || undefined}
+              >
+                {isZh ? "合入受阻：" : "Merge blocked: "}
+                {resolvedDelivery.delivery?.blockedReason ||
+                  (isZh ? "请展开查看详情后重试或人工合入" : "Expand details to inspect or retry")}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenSection(run.runId, "final_review");
+              }}
+              className="shrink-0 rounded bg-red-600 px-2 py-0.5 text-[10.5px] font-medium text-white hover:bg-red-700"
+            >
+              {isZh ? "处理受阻" : "Resolve"}
+            </button>
+          </div>
+        )}
+
+        {effectiveDeliveryStatus === "merging" && (
+          <div
+            data-testid="overview-delivery-merging-strip"
+            className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-200 bg-sky-50/80 px-2.5 py-1.5 text-[11px] text-sky-900"
+          >
+            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-600" />
+              <span className="min-w-0 truncate font-medium">
+                {isZh
+                  ? `项目 Bot 正在执行合入${resolvedDelivery.delivery?.targetBranch ? `（目标分支 ${resolvedDelivery.delivery.targetBranch}）` : ""}，期间锁定重复授权与 worktree 清理`
+                  : `Project Bot is merging${resolvedDelivery.delivery?.targetBranch ? ` into ${resolvedDelivery.delivery.targetBranch}` : ""}`}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenSection(run.runId, "final_review");
+              }}
+              className="shrink-0 rounded border border-sky-300 bg-white px-2 py-0.5 text-[10.5px] font-medium text-sky-700 hover:bg-sky-50"
+            >
+              {isZh ? "查看交付进度" : "Delivery Details"}
+            </button>
+          </div>
+        )}
+
         {/* Quick Action Error Banner */}
         {cardError && (
           <div
@@ -701,6 +880,7 @@ const WorkflowOverviewCard = React.memo(function WorkflowOverviewCard({
             focusSection={focusSection}
             focusSectionSeq={focusSectionSeq}
             worktreeRefreshSeq={worktreeRefreshSeq}
+            onOpenProjectRoom={projectMeta.archived ? undefined : onOpenProjectRoom}
             onOpenStageSubRoom={onOpenStageSubRoom}
             onRefreshRuns={onRefreshRuns}
             onWorktreesMutated={onWorktreesMutated}
@@ -955,6 +1135,16 @@ export const WorkflowOverviewStage = React.memo(function WorkflowOverviewStage({
       badgeClass:
         counts.needsHuman > 0
           ? "bg-rose-100 text-rose-700 font-semibold"
+          : "bg-slate-100 text-slate-500",
+    },
+    {
+      id: "unmerged",
+      label: t("workflows.filter.unmerged"),
+      count: counts.unmerged,
+      activeClass: "border-amber-600 bg-amber-600 text-white",
+      badgeClass:
+        counts.unmerged > 0
+          ? "bg-amber-100 text-amber-800 font-semibold"
           : "bg-slate-100 text-slate-500",
     },
     {

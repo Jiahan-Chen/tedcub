@@ -164,6 +164,7 @@ import { QuotaMonitorStage } from "./components/QuotaMonitorStage";
 import { WorkflowOverviewStage } from "./components/WorkflowOverviewStage";
 import {
   computeWorkflowRailIndicator,
+  mergeWorkflowDeliveryEventByRevision,
   mergeWorkflowRunByRevision,
   mergeWorkflowRunsSnapshotByRevision,
   mergeWorkflowStageLivePatch,
@@ -1734,6 +1735,20 @@ export default function App() {
         }
         if (ev.type === "workflow_run_updated") {
           setWorkflowRuns((prev) => mergeWorkflowRunByRevision(prev, ev.run));
+          return;
+        }
+        if (ev.type === "workflow_delivery_updated") {
+          let refreshScheduled = false;
+          setWorkflowRuns((prev) => {
+            const merged = mergeWorkflowDeliveryEventByRevision(prev, ev);
+            if (merged.needsRefresh && !refreshScheduled) {
+              refreshScheduled = true;
+              queueMicrotask(() => {
+                void refreshWorkflowRuns();
+              });
+            }
+            return merged.runs;
+          });
           return;
         }
         if (ev.type === "workflow_stage_live") {
