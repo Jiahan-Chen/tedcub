@@ -15,6 +15,7 @@ import type {
 } from "../../api";
 import { WorkflowOverviewStage } from "../../components/WorkflowOverviewStage";
 import {
+  WorktreeTopologyWorkspace,
   buildWorktreeNodeKey,
   computeWorktreeSummaryCounts,
   computeWorktreeTopologyLayout,
@@ -192,8 +193,24 @@ class MiniElement extends MiniNode {
   style: Record<string, string> = {};
   value = "";
   checked = false;
+  selected = false;
+  defaultSelected = false;
   disabled = false;
   type = "";
+
+  get options(): MiniElement[] {
+    const out: MiniElement[] = [];
+    const walk = (node: MiniNode) => {
+      for (const child of node.childNodes) {
+        if (child instanceof MiniElement) {
+          if (child.tagName === "OPTION") out.push(child);
+          else walk(child);
+        }
+      }
+    };
+    walk(this);
+    return out;
+  }
 
   constructor(tagName: string, doc: MiniDocument, ns = "http://www.w3.org/1999/xhtml") {
     super(1, tagName.toUpperCase(), doc);
@@ -558,6 +575,9 @@ function makeSampleProjects(): WorktreeProjectSnapshot[] {
           ],
           overlappingFiles: ["packages/shared/contract.ts"],
           healthState: "running",
+          runCreatedAt: "2026-12-18T07:55:00.000Z",
+          runUpdatedAt: "2026-12-18T08:02:00.000Z",
+          finalizedAt: null,
         },
         {
           runId: "wf_20261218_1200_2f32",
@@ -592,6 +612,9 @@ function makeSampleProjects(): WorktreeProjectSnapshot[] {
           ],
           overlappingFiles: [],
           healthState: "awaiting_merge",
+          runCreatedAt: "2026-12-18T04:00:00.000Z",
+          runUpdatedAt: "2026-12-18T07:20:00.000Z",
+          finalizedAt: null,
         },
       ],
       orphans: [
@@ -637,6 +660,9 @@ function makeSampleProjects(): WorktreeProjectSnapshot[] {
           changedFiles: [],
           overlappingFiles: [],
           healthState: "missing_dir",
+          runCreatedAt: "2026-12-17T01:00:00.000Z",
+          runUpdatedAt: "2026-12-17T02:00:00.000Z",
+          finalizedAt: "2026-12-17T02:00:00.000Z",
         },
       ],
       orphans: [],
@@ -1250,6 +1276,9 @@ test("rework regression: probe failure (dirtyCount=null) and missing_dir show un
           changedFiles: [],
           overlappingFiles: [],
           healthState: "running",
+          runCreatedAt: "2026-12-18T07:55:00.000Z",
+          runUpdatedAt: "2026-12-18T08:00:00.000Z",
+          finalizedAt: null,
         },
         {
           runId: "wf_20261218_1553_348d",
@@ -1270,6 +1299,9 @@ test("rework regression: probe failure (dirtyCount=null) and missing_dir show un
           changedFiles: [],
           overlappingFiles: [],
           healthState: "missing_dir",
+          runCreatedAt: "2026-12-18T07:55:00.000Z",
+          runUpdatedAt: "2026-12-18T08:00:00.000Z",
+          finalizedAt: "2026-12-18T08:00:00.000Z",
         },
       ],
     };
@@ -1422,6 +1454,9 @@ test("rework regression: cross-entry snapshot invalidation on cleanup and diff r
       ],
       overlappingFiles: [],
       healthState: "awaiting_merge",
+      runCreatedAt: "2026-12-18T07:55:00.000Z",
+      runUpdatedAt: "2026-12-18T08:00:00.000Z",
+      finalizedAt: "2026-12-18T08:00:00.000Z",
     });
 
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -1610,6 +1645,1544 @@ test("rework regression: cross-entry snapshot invalidation on cleanup and diff r
         findByTestId(container, "worktree-node-wf_20261218_1553_348d-backend"),
         undefined,
         "deleted node must vanish from topology graph too",
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+      if (root) {
+        await act(async () => {
+          root!.unmount();
+        });
+      }
+    }
+  });
+});
+
+test("Module A: bulk empty-dir cleanup only cleans empty_residual_dir, guards double-click, surfaces collapsed 409 errors, and never bulk-cleans untracked_git_worktree", async () => {
+  await withMiniDom(async (_doc, container) => {
+    const origFetch = globalThis.fetch;
+    const bulkCalls: Array<Record<string, unknown>> = [];
+    const orphanCalls: Array<Record<string, unknown>> = [];
+    const notices: string[] = [];
+    let emptyDirsCleaned = false;
+    let bulkMode: "busy" | "defer" = "busy";
+    let resolveDeferredBulk: (() => void) | null = null;
+    let refreshCount = 0;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method || "GET").toUpperCase();
+
+      if (url === "/api/workflows/worktrees/cleanup-empty-dirs" && method === "POST") {
+        const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+        // Strict API mock: reject unknown keys or missing projectRoot
+        assert.deepEqual(Object.keys(body).sort(), ["projectRoot"]);
+        assert.equal(typeof body.projectRoot, "string");
+        bulkCalls.push(body);
+
+        if (bulkMode === "busy") {
+          return new Response(
+            JSON.stringify({
+              ok: false,
+              code: "WORKTREE_BUSY",
+              message: "当前项目已有清理或长任务正在进行",
+            }),
+            { status: 409, headers: { "Content-Type": "application/json" } },
+          );
+        }
+
+        await new Promise<void>((resolve) => {
+          resolveDeferredBulk = resolve;
+        });
+        emptyDirsCleaned = true;
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            removedCount: 2,
+            removedPaths: [
+              "/home/martin/.tedcub/worktrees/tedcub/wf_empty_a",
+              "/home/martin/.tedcub/worktrees/tedcub/wf_empty_b",
+            ],
+            skippedCount: 0,
+            warnings: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      if (url === "/api/workflows/worktrees/cleanup-orphan" && method === "POST") {
+        const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+        orphanCalls.push(body);
+        return new Response(JSON.stringify({ ok: true, removedPath: body.targetPath, kind: "untracked_git_worktree", warnings: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+
+      return new Response(JSON.stringify({ error: `Unexpected ${method} ${url}` }), {
+        status: 404,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    const buildProjects = (): WorktreeProjectSnapshot[] => [
+      {
+        projectRoot: "/home/martin/tedcub",
+        projectSlug: "tedcub",
+        mainRepo: {
+          branch: "main",
+          headCommit: makeCommitInfo("204e1a7", "feat: main"),
+          mainDirtyCount: 0,
+        },
+        trunkCommits: [],
+        items: [],
+        orphans: [
+          ...(emptyDirsCleaned
+            ? []
+            : [
+                {
+                  kind: "empty_residual_dir" as const,
+                  path: "/home/martin/.tedcub/worktrees/tedcub/wf_empty_a",
+                  branch: null,
+                },
+                {
+                  kind: "empty_residual_dir" as const,
+                  path: "/home/martin/.tedcub/worktrees/tedcub/wf_empty_b",
+                  branch: null,
+                },
+              ]),
+          {
+            kind: "untracked_git_worktree" as const,
+            path: "/home/martin/.tedcub/worktrees/tedcub/wf_untracked_git/backend",
+            branch: "wf/untracked/backend",
+          },
+        ],
+        warnings: [],
+      },
+      {
+        projectRoot: "/home/martin/AI/EnzymeAgent",
+        projectSlug: "enzymeagent",
+        mainRepo: {
+          branch: "main",
+          headCommit: makeCommitInfo("abc1234", "feat: enzyme"),
+          mainDirtyCount: 0,
+        },
+        trunkCommits: [],
+        items: [],
+        orphans: [
+          {
+            kind: "untracked_git_worktree" as const,
+            path: "/home/martin/.tedcub/worktrees/enzymeagent/wf_untracked_only/backend",
+            branch: "wf/untracked/only",
+          },
+        ],
+        warnings: [],
+      },
+    ];
+
+    const Harness: React.FC = () => {
+      const [projects, setProjects] = React.useState<WorktreeProjectSnapshot[]>(() => buildProjects());
+      return (
+        <WorktreeTopologyWorkspace
+          projects={projects}
+          workflowRuns={[]}
+          nowMs={Date.parse("2026-12-19T04:00:00.000Z")}
+          generatedAt="2026-12-19T04:00:00.000Z"
+          loading={false}
+          error={null}
+          isZh
+          onRetry={async () => {
+            setProjects(buildProjects());
+          }}
+          onAfterMutation={async () => {
+            refreshCount += 1;
+            setProjects(buildProjects());
+          }}
+          onOpenStageSubRoom={() => {}}
+          onOpenProjectRoom={() => {}}
+          onNotice={(msg) => notices.push(msg)}
+        />
+      );
+    };
+
+    let root: Root | null = null;
+    try {
+      root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root!.render(<Harness />);
+      });
+
+      // 1. Project with ONLY untracked_git_worktree must NOT render bulk empty-dir button
+      assert.equal(
+        findByTestId(container, "worktree-clean-empty-dirs-enzymeagent"),
+        undefined,
+        "untracked_git_worktree-only project must never show bulk cleanup button",
+      );
+
+      // 2. Mixed project button counts ONLY empty_residual_dir (2), NOT untracked_git_worktree
+      const bulkBtn = findByTestId(container, "worktree-clean-empty-dirs-tedcub");
+      assert.ok(bulkBtn);
+      assert.ok(bulkBtn.textContent.includes("一键清理 2 个空壳目录"));
+
+      // 3. Collapsed 409 WORKTREE_BUSY surfaces error alert immediately without requiring expand
+      await act(async () => {
+        bulkBtn.click();
+      });
+      assert.equal(bulkCalls.length, 1);
+      assert.deepEqual(bulkCalls[0], { projectRoot: "/home/martin/tedcub" });
+      assert.ok(
+        findByTestId(container, "worktree-orphans-tedcub")!.textContent.includes(
+          "当前项目已有清理或长任务正在进行",
+        ),
+        "409 WORKTREE_BUSY must be visible even while orphan strip is collapsed",
+      );
+
+      // 4. Double-click while in flight sends only 1 request; completing removes empty dirs and preserves untracked git worktree
+      bulkMode = "defer";
+      await act(async () => {
+        const btn = findByTestId(container, "worktree-clean-empty-dirs-tedcub")!;
+        btn.click();
+        btn.click();
+      });
+      assert.equal(bulkCalls.length, 2, "double-click must be deduplicated while request is in flight");
+      assert.ok(resolveDeferredBulk);
+
+      await act(async () => {
+        resolveDeferredBulk!();
+      });
+
+      assert.equal(orphanCalls.length, 0, "bulk cleanup must never invoke single-orphan cleanup");
+      assert.ok(refreshCount >= 2);
+      assert.ok(notices.some((n) => n.includes("已清理 2 个空壳残留目录")));
+      // Bulk button disappears once empty dirs are zero, while untracked git orphan remains
+      assert.equal(findByTestId(container, "worktree-clean-empty-dirs-tedcub"), undefined);
+      const remainingStrip = findByTestId(container, "worktree-orphans-tedcub");
+      assert.ok(remainingStrip);
+      assert.ok(remainingStrip.textContent.includes("孤儿残留 (1)"));
+    } finally {
+      globalThis.fetch = origFetch;
+      if (root) {
+        await act(async () => {
+          root!.unmount();
+        });
+      }
+    }
+  });
+});
+
+test("Modules B & C: dual view, unified time filter, zero extra probes on timeline, neutral archive badges, and 5-stage review panel in both drawer & timeline", async () => {
+  await withMiniDom(async (_doc, container) => {
+    const origFetch = globalThis.fetch;
+    let diffFetchCount = 0;
+    let worktreeFetchCount = 0;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method || "GET").toUpperCase();
+      if (url.includes("/diff")) {
+        diffFetchCount += 1;
+      }
+      if (url.startsWith("/api/workflows/worktrees")) {
+        worktreeFetchCount += 1;
+      }
+      return new Response(JSON.stringify({ error: `Unexpected ${method} ${url}` }), {
+        status: 404,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    const nowMs = Date.parse("2026-12-19T06:00:00.000Z"); // Beijing 2026-12-19 14:00:00 (Sat)
+    const openedSubRooms: string[] = [];
+    const openedProjectRooms: string[] = [];
+
+    const makeStageState = (
+      status: WorkflowStageRuntimeState["status"],
+      activeSubRoomId: string | null,
+      supersededSubRoomIds: string[] = [],
+      excerpt: string | null = null,
+    ): WorkflowStageRuntimeState => ({
+      status,
+      activeSubRoomId,
+      supersededSubRoomIds,
+      attempts: activeSubRoomId
+        ? [
+            {
+              attempt: 1,
+              subRoomId: activeSubRoomId,
+              mode: "codex",
+              model: "gpt-5.4",
+              effort: "high",
+              outcome: status === "running" ? "running" : "ok",
+              error: null,
+              startedAt: "2026-12-19T02:00:00.000Z",
+              completedAt: status === "running" ? null : "2026-12-19T02:05:00.000Z",
+            },
+          ]
+        : [],
+      latestOutputExcerpt: excerpt,
+    });
+
+    const todayRun: WorkflowRunState = {
+      schemaVersion: 1,
+      runId: "wf_today_live",
+      revision: 3,
+      projectRoomId: "room_tedcub",
+      projectSlug: "tedcub",
+      projectRoot: "/home/martin/tedcub",
+      profileName: "default",
+      task: "今天活跃的 Worktree 时间线升级",
+      title: "Worktree 时间线升级",
+      proposalId: "20261219-1157",
+      proposalTitle: "Worktree 时间线与五阶段回顾",
+      options: {
+        skipFrontend: false,
+        skipBackend: false,
+        useWorktree: true,
+        baseRef: "main",
+        maxRounds: 5,
+        gateMode: "bot-auto",
+      },
+      status: "running",
+      currentStage: "dev",
+      currentRound: 1,
+      autoRoundsUsed: 0,
+      worktrees: {
+        backend: {
+          branch: "wf/wf_today_live/backend",
+          path: "/home/martin/.tedcub/worktrees/tedcub/wf_today_live/backend",
+          baseCommit: "204e1a7",
+          status: "active",
+        },
+        frontend: {
+          branch: "wf/wf_today_live/frontend",
+          path: "/home/martin/.tedcub/worktrees/tedcub/wf_today_live/frontend",
+          baseCommit: "204e1a7",
+          status: "active",
+        },
+      },
+      stages: {
+        research: makeStageState("done", "sub_today_res", [], "调研完成：确认 A/B/C 三模块边界"),
+        backend: makeStageState("done", "sub_today_be_2", ["sub_today_be_1"], "后端完成双空校验"),
+        frontend: makeStageState("running", "sub_today_fe_1", [], "前端构建时间线与五阶段面板"),
+        review: makeStageState("pending", null),
+        summary: makeStageState("pending", null),
+      },
+      reviews: [
+        {
+          round: 1,
+          subRoomId: "sub_today_rev_1",
+          verdict: "CHANGES_REQUESTED",
+          blockingCount: 99,
+          noteCount: 1,
+          contractCheck: "核对中",
+          requiredChecks: ["npm run typecheck"],
+          summary: "第 1 轮审阅发现 1 个 P0 与 1 个 P2",
+          findings: [
+            {
+              severity: "P0",
+              owner: "backend",
+              location: "workflow-worktree-health.ts:300",
+              problem: "注册表失败分支未隔离",
+              suggestion: "补齐标志位",
+            },
+            {
+              severity: "P2",
+              owner: "frontend",
+              location: "WorktreeTimelineView.tsx:100",
+              problem: "文案优化",
+              suggestion: "统一术语",
+            },
+          ],
+          recordedAt: "2026-12-19T03:00:00.000Z",
+        },
+      ],
+      activeGate: null,
+      gateDecisions: [],
+      finalReview: {
+        summarySubRoomId: null,
+        summaryExcerpt: null,
+        overlappingFiles: [],
+        finalizedBy: null,
+        finalizedAt: null,
+      },
+      createdAt: "2026-12-19T01:30:00.000Z", // Beijing 2026-12-19 09:30 (Today)
+      updatedAt: "2026-12-19T05:30:00.000Z",
+    };
+
+    const novArchivedRun = {
+      ...todayRun,
+      runId: "wf_nov_archived",
+      title: "上月已归档实验功能",
+      proposalId: "20261115-0800",
+      proposalTitle: "十一月归档提案",
+      status: "done" as const,
+      currentStage: null,
+      worktrees: {
+        backend: {
+          branch: "wf/wf_nov_archived/backend",
+          path: "/home/martin/.tedcub/worktrees/tedcub/wf_nov_archived/backend",
+          baseCommit: "111aaaa",
+          status: "cleaned" as const,
+          cleanedAt: "2026-11-16T08:00:00.000Z",
+          archiveSummary: {
+            headCommit: makeCommitInfo("999ffff", "feat: nov merged"),
+            aheadCount: 4,
+            changedFileCount: 3,
+            changedFilesSample: ["packages/server/a.ts", "packages/server/b.ts"],
+            mergedIntoMain: true,
+          },
+        },
+        frontend: {
+          branch: "wf/wf_nov_archived/frontend",
+          path: "/home/martin/.tedcub/worktrees/tedcub/wf_nov_archived/frontend",
+          baseCommit: "111aaaa",
+          status: "cleaned" as const,
+        },
+      },
+      stages: {
+        research: makeStageState("done", "sub_nov_res", [], "十一月调研结论"),
+        backend: makeStageState("done", "sub_nov_be", [], "十一月后端交付"),
+        frontend: makeStageState("done", "sub_nov_fe", [], "十一月前端交付"),
+        review: makeStageState("done", "sub_nov_rev", [], "审阅通过"),
+        summary: makeStageState("done", "sub_nov_sum", [], "已合并归档"),
+      },
+      reviews: [
+        {
+          round: 1,
+          subRoomId: "sub_nov_rev",
+          verdict: "PASS" as const,
+          blockingCount: 0,
+          noteCount: 0,
+          contractCheck: "通过",
+          requiredChecks: [],
+          summary: "全部通过",
+          findings: [],
+          recordedAt: "2026-11-15T10:00:00.000Z",
+        },
+      ],
+      finalReview: {
+        summarySubRoomId: "sub_nov_sum",
+        summaryExcerpt: "十一月提案总结完成",
+        overlappingFiles: [],
+        finalizedBy: "human" as const,
+        finalizedAt: "2026-11-16T07:50:00.000Z",
+      },
+      createdAt: "2026-11-15T04:00:00.000Z", // Beijing 2026-11-15 12:00 (2026-11)
+      updatedAt: "2026-11-16T08:00:00.000Z",
+    } as WorkflowRunState;
+
+    const stoppedArchivedRun = {
+      ...todayRun,
+      runId: "wf_stopped_old",
+      projectRoomId: "room_enzyme",
+      projectSlug: "enzymeagent",
+      projectRoot: "/home/martin/AI/EnzymeAgent",
+      title: "已中止的探索分支",
+      proposalId: undefined,
+      proposalTitle: undefined,
+      status: "stopped" as const,
+      currentStage: null,
+      worktrees: {
+        backend: {
+          branch: "wf/wf_stopped_old/backend",
+          path: "/home/martin/.tedcub/worktrees/enzymeagent/wf_stopped_old/backend",
+          baseCommit: "222bbbb",
+          status: "cleaned" as const,
+        },
+        frontend: null,
+      },
+      createdAt: "2026-12-18T02:00:00.000Z", // Beijing 2026-12-18 10:00 (Yesterday)
+      updatedAt: "2026-12-18T03:00:00.000Z",
+    } as WorkflowRunState;
+
+    const liveProjects: WorktreeProjectSnapshot[] = [
+      {
+        projectRoot: "/home/martin/tedcub",
+        projectSlug: "tedcub",
+        mainRepo: {
+          branch: "main",
+          headCommit: makeCommitInfo("204e1a7", "feat: main"),
+          mainDirtyCount: 0,
+        },
+        trunkCommits: [{ ...makeCommitInfo("204e1a7", "feat: main"), behindMainCount: 0 }],
+        items: [
+          {
+            runId: "wf_today_live",
+            displayTitle: "Worktree 时间线升级",
+            proposalId: "20261219-1157",
+            proposalTitle: "Worktree 时间线与五阶段回顾",
+            projectRoomId: "room_tedcub",
+            runStatus: "running",
+            stageSubRoomId: "sub_today_be_2",
+            role: "backend",
+            branch: "wf/wf_today_live/backend",
+            path: "/home/martin/.tedcub/worktrees/tedcub/wf_today_live/backend",
+            exists: true,
+            registeredInGit: true,
+            baseCommit: makeCommitInfo("204e1a7", "feat: main"),
+            headCommit: makeCommitInfo("aaa1111", "feat: reconcile"),
+            aheadCount: 2,
+            behindMainCount: 0,
+            dirtyCount: 0,
+            changedFiles: [
+              { path: "packages/server/src/workflow-worktree-health.ts", status: "M", additions: 80, deletions: 10 },
+            ],
+            overlappingFiles: [],
+            healthState: "running",
+            runCreatedAt: todayRun.createdAt,
+            runUpdatedAt: todayRun.updatedAt,
+            finalizedAt: null,
+          },
+        ],
+        orphans: [],
+        warnings: [],
+      },
+    ];
+
+    let root: Root | null = null;
+    try {
+      root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root!.render(
+          <WorktreeTopologyWorkspace
+            projects={liveProjects}
+            workflowRuns={[todayRun, novArchivedRun, stoppedArchivedRun]}
+            nowMs={nowMs}
+            generatedAt="2026-12-19T06:00:00.000Z"
+            loading={false}
+            error={null}
+            isZh
+            onRetry={async () => {}}
+            onAfterMutation={async () => {}}
+            onOpenStageSubRoom={(id) => openedSubRooms.push(id)}
+            onOpenProjectRoom={(id) => openedProjectRooms.push(id)}
+          />,
+        );
+      });
+
+      // 1. Defaults to topology view + all time range
+      assert.equal(
+        findByTestId(container, "worktree-view-topology")!.getAttribute("aria-pressed"),
+        "true",
+      );
+      assert.equal(
+        findByTestId(container, "worktree-time-all")!.getAttribute("aria-pressed"),
+        "true",
+      );
+
+      // 2. Entry 1 (Topology drawer): select node -> switch to 5-stage tab -> verify P0/P1/P2 counts & superseded sub-room
+      await act(async () => {
+        findByTestId(container, "worktree-node-wf_today_live-backend")!.click();
+      });
+      const drawer = findByTestId(container, "worktree-node-drawer")!;
+      assert.ok(drawer);
+      await act(async () => {
+        findByTestId(drawer, "drawer-tab-stages")!.click();
+      });
+      const drawerPanel = findByTestId(drawer, "worktree-run-stages-panel-wf_today_live")!;
+      assert.ok(drawerPanel);
+      await act(async () => {
+        findByTestId(drawerPanel, "stages-toggle-wf_today_live")!.click();
+      });
+      assert.ok(drawerPanel.textContent.includes("P0:1"));
+      assert.ok(drawerPanel.textContent.includes("P1:0"));
+      assert.ok(drawerPanel.textContent.includes("P2:1"));
+      assert.ok(!drawerPanel.textContent.includes("P0:99"), "must count findings[].severity, not blockingCount");
+
+      // Expand superseded sub-rooms in backend stage & click it
+      await act(async () => {
+        findByTestId(drawerPanel, "stage-superseded-toggle-wf_today_live-backend")!.click();
+      });
+      await act(async () => {
+        findByTestId(drawerPanel, "stage-superseded-room-sub_today_be_1")!.click();
+      });
+      assert.deepEqual(openedSubRooms, ["sub_today_be_1"]);
+
+      // 3. Switching time filter to 2026-11 closes open drawer & filters out today's live topology node
+      const monthSelect = findByTestId(container, "worktree-time-month-select")!;
+      await act(async () => {
+        monthSelect.value = "2026-11";
+        monthSelect.dispatchEvent(new MiniEvent("change", { bubbles: true }));
+      });
+      assert.equal(
+        findByTestId(container, "worktree-node-drawer"),
+        undefined,
+        "changing time range must close stale node drawer",
+      );
+      assert.equal(findByTestId(container, "worktree-node-wf_today_live-backend"), undefined);
+
+      // 4. Switch to Timeline view -> shows 2026-11 archived run with ZERO extra fetch calls
+      await act(async () => {
+        findByTestId(container, "worktree-view-timeline")!.click();
+      });
+      assert.equal(worktreeFetchCount, 0, "timeline view must reuse in-memory runs with zero extra Git probes");
+      assert.equal(diffFetchCount, 0);
+
+      const novCard = findByTestId(container, "timeline-run-card-wf_nov_archived");
+      assert.ok(novCard, "2026-11 archived run must appear in timeline under 2026-11 month filter");
+      assert.ok(novCard.textContent.includes("已合并归档"), "merged archive must show neutral merged badge");
+      assert.ok(novCard.textContent.includes("已完成归档"), "legacy cleaned done role shows honest neutral badge");
+      assert.ok(!novCard.textContent.includes("目录缺失"), "archived roles must never show missing_dir warning");
+      assert.equal(findByTestId(container, "timeline-run-card-wf_today_live"), undefined);
+
+      // 5. Entry 2 (Timeline card): expand 5-stage panel in place -> check archive snapshot & legacy fallback & project room
+      const novStages = findByTestId(novCard, "worktree-run-stages-panel-wf_nov_archived")!;
+      await act(async () => {
+        findByTestId(novStages, "stages-toggle-wf_nov_archived")!.click();
+      });
+      assert.ok(novStages.textContent.includes("999ffff"));
+      assert.ok(novStages.textContent.includes("历史工作树已清理归档，可进子房查看原交付记录"));
+      assert.equal(
+        findByTestId(novStages, "stage-open-diff-backend"),
+        undefined,
+        "archived roles must not expose live Diff buttons",
+      );
+      await act(async () => {
+        findByTestId(novStages, "stages-open-project-room-wf_nov_archived")!.click();
+      });
+      assert.deepEqual(openedProjectRooms, ["room_tedcub"]);
+
+      // 6. Switch time range back to "all" -> verify all 3 runs, neutral "已中止归档" badge, and secondary project filter
+      await act(async () => {
+        findByTestId(container, "worktree-time-all")!.click();
+      });
+      assert.ok(findByTestId(container, "timeline-run-card-wf_today_live"));
+      assert.ok(findByTestId(container, "timeline-run-card-wf_nov_archived"));
+      const stoppedCard = findByTestId(container, "timeline-run-card-wf_stopped_old")!;
+      assert.ok(stoppedCard);
+      assert.ok(stoppedCard.textContent.includes("已中止归档"));
+
+      // Filter by projectSlug = enzymeagent
+      const projectSelect = findByTestId(container, "timeline-project-filter")!;
+      await act(async () => {
+        projectSelect.value = "enzymeagent";
+        projectSelect.dispatchEvent(new MiniEvent("change", { bubbles: true }));
+      });
+      assert.ok(findByTestId(container, "timeline-run-card-wf_stopped_old"));
+      assert.equal(findByTestId(container, "timeline-run-card-wf_today_live"), undefined);
+      assert.equal(diffFetchCount, 0);
+      assert.equal(worktreeFetchCount, 0);
+    } finally {
+      globalThis.fetch = origFetch;
+      if (root) {
+        await act(async () => {
+          root!.unmount();
+        });
+      }
+    }
+  });
+});
+
+test("rework P1 #1: timeline and drawer 5-stage panels render unknown_probe (not archived) when probe times out or snapshot is stale", async () => {
+  await withMiniDom(async (doc) => {
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    const nowMs = Date.parse("2026-12-19T06:00:00.000Z");
+    let retryCount = 0;
+
+    const runningActiveRun = {
+      schemaVersion: 1,
+      runId: "wf_timeout_running",
+      revision: 2,
+      projectRoomId: "room_tedcub",
+      projectSlug: "tedcub",
+      projectRoot: "/home/martin/tedcub",
+      profileName: "default",
+      task: "运行中待体检任务",
+      options: {
+        skipFrontend: true,
+        skipBackend: false,
+        useWorktree: true,
+        baseRef: "main",
+        maxRounds: 5,
+        gateMode: "bot-auto",
+      },
+      status: "running",
+      currentStage: "backend",
+      currentRound: 0,
+      autoRoundsUsed: 0,
+      worktrees: {
+        backend: {
+          branch: "wf/wf_timeout_running/backend",
+          path: "/home/martin/.tedcub/worktrees/tedcub/wf_timeout_running/backend",
+          baseCommit: "204e1a7",
+          status: "active",
+        },
+        frontend: null,
+      },
+      stages: {},
+      reviews: [],
+      activeGate: null,
+      gateHistory: [],
+      finalReview: { status: "not_ready", summaryExcerpt: null, finalizedAt: null, finalizedBy: null },
+      createdAt: "2026-12-19T03:00:00.000Z",
+      updatedAt: "2026-12-19T05:00:00.000Z",
+    } as unknown as WorkflowRunState;
+
+    const doneActiveRun = {
+      ...runningActiveRun,
+      runId: "wf_timeout_done",
+      task: "已完成但体检超时任务",
+      status: "done",
+      currentStage: null,
+      worktrees: {
+        backend: {
+          branch: "wf/wf_timeout_done/backend",
+          path: "/home/martin/.tedcub/worktrees/tedcub/wf_timeout_done/backend",
+          baseCommit: "204e1a7",
+          status: "active",
+        },
+        frontend: {
+          branch: "wf/wf_timeout_done/frontend",
+          path: "/home/martin/.tedcub/worktrees/tedcub/wf_timeout_done/frontend",
+          baseCommit: "204e1a7",
+          status: "active",
+        },
+      },
+      finalReview: {
+        status: "done",
+        summaryExcerpt: "done",
+        finalizedAt: "2026-12-19T05:10:00.000Z",
+        finalizedBy: "user",
+      },
+    } as unknown as WorkflowRunState;
+
+    let root: Root | null = null;
+    try {
+      root = createRoot(container as unknown as Element);
+
+      // 1. Timeline entry with GIT_TIMEOUT and empty projects -> both running & done show unknown_probe
+      await act(async () => {
+        root!.render(
+          <WorktreeTopologyWorkspace
+            projects={[]}
+            workflowRuns={[runningActiveRun, doneActiveRun]}
+            nowMs={nowMs}
+            generatedAt={null}
+            stale={false}
+            loading={false}
+            error="GIT_TIMEOUT"
+            isZh={true}
+            onRetry={async () => {
+              retryCount += 1;
+            }}
+            onAfterMutation={async () => {}}
+            onOpenStageSubRoom={() => {}}
+            onOpenProjectRoom={() => {}}
+          />,
+        );
+      });
+
+      await act(async () => {
+        findByTestId(container, "worktree-view-timeline")!.click();
+      });
+
+      const runningCard = findByTestId(container, "timeline-run-card-wf_timeout_running")!;
+      const doneCard = findByTestId(container, "timeline-run-card-wf_timeout_done")!;
+      assert.ok(runningCard);
+      assert.ok(doneCard);
+
+      // Expand 5-stage panels in both cards
+      await act(async () => {
+        findByTestId(runningCard, "stages-toggle-wf_timeout_running")!.click();
+        findByTestId(doneCard, "stages-toggle-wf_timeout_done")!.click();
+      });
+
+      const runningPanel = findByTestId(runningCard, "worktree-run-stages-panel-wf_timeout_running")!;
+      const donePanel = findByTestId(doneCard, "worktree-run-stages-panel-wf_timeout_done")!;
+
+      assert.ok(findByTestId(runningPanel, "stage-worktree-unknown-backend"));
+      assert.equal(findByTestId(runningPanel, "stage-worktree-archived-backend"), undefined);
+      assert.ok(!runningPanel.textContent.includes("已清理归档"));
+      assert.ok(!runningPanel.textContent.includes("已完成归档"));
+      assert.ok(!runningPanel.textContent.includes("历史工作树已清理归档"));
+
+      assert.ok(findByTestId(donePanel, "stage-worktree-unknown-backend"));
+      assert.equal(findByTestId(donePanel, "stage-worktree-archived-backend"), undefined);
+      assert.ok(!donePanel.textContent.includes("已完成归档"));
+      assert.ok(!donePanel.textContent.includes("已清理归档"));
+      assert.ok(!donePanel.textContent.includes("历史工作树已清理归档"));
+
+      await act(async () => {
+        findByTestId(runningPanel, "stage-retry-probe-backend")!.click();
+      });
+      assert.equal(retryCount, 1);
+
+      // 2. Drawer entry with stale snapshot where backend is live and frontend is missing from snapshot
+      const staleSnapshot: WorktreeProjectSnapshot[] = [
+        {
+          projectRoot: "/home/martin/tedcub",
+          projectSlug: "tedcub",
+          mainRepo: {
+            branch: "main",
+            headCommit: {
+              hash: "204e1a7000000000000000000000000000000000",
+              shortHash: "204e1a7",
+              subject: "main",
+              committedAt: "2026-12-19T02:00:00.000Z",
+            },
+            mainDirtyCount: 0,
+          },
+          trunkCommits: [],
+          items: [
+            {
+              runId: "wf_timeout_done",
+              displayTitle: "已完成但体检超时任务",
+              projectRoomId: "room_tedcub",
+              runStatus: "done",
+              stageSubRoomId: null,
+              role: "backend",
+              branch: "wf/wf_timeout_done/backend",
+              path: "/home/martin/.tedcub/worktrees/tedcub/wf_timeout_done/backend",
+              exists: true,
+              registeredInGit: true,
+              baseCommit: {
+                hash: "204e1a7000000000000000000000000000000000",
+                shortHash: "204e1a7",
+                subject: "main",
+                committedAt: "2026-12-19T02:00:00.000Z",
+              },
+              headCommit: null,
+              aheadCount: 1,
+              behindMainCount: 0,
+              dirtyCount: 0,
+              changedFiles: [],
+              overlappingFiles: [],
+              healthState: "merged_cleanable",
+              runCreatedAt: "2026-12-19T03:00:00.000Z",
+              runUpdatedAt: "2026-12-19T05:00:00.000Z",
+              finalizedAt: "2026-12-19T05:10:00.000Z",
+            },
+          ],
+          orphans: [],
+          warnings: [],
+        },
+      ];
+
+      await act(async () => {
+        root!.render(
+          <WorktreeTopologyWorkspace
+            projects={staleSnapshot}
+            workflowRuns={[doneActiveRun]}
+            nowMs={nowMs}
+            generatedAt="2026-12-19T05:30:00.000Z"
+            stale={true}
+            loading={false}
+            error={null}
+            isZh={true}
+            onRetry={async () => {}}
+            onAfterMutation={async () => {}}
+            onOpenStageSubRoom={() => {}}
+            onOpenProjectRoom={() => {}}
+          />,
+        );
+      });
+
+      await act(async () => {
+        findByTestId(container, "worktree-view-topology")!.click();
+      });
+      await act(async () => {
+        findByTestId(container, "worktree-node-wf_timeout_done-backend")!.click();
+      });
+      const drawer = findByTestId(container, "worktree-node-drawer")!;
+      await act(async () => {
+        findByTestId(drawer, "drawer-tab-stages")!.click();
+      });
+      const drawerPanel = findByTestId(drawer, "worktree-run-stages-panel-wf_timeout_done")!;
+      await act(async () => {
+        findByTestId(drawerPanel, "stages-toggle-wf_timeout_done")!.click();
+      });
+      assert.ok(findByTestId(drawerPanel, "stage-worktree-live-backend"));
+      assert.ok(
+        findByTestId(drawerPanel, "stage-worktree-unknown-frontend"),
+        "drawer 5-stage panel must render unknown_probe (not archived) for missing active role under stale snapshot",
+      );
+      assert.equal(findByTestId(drawerPanel, "stage-worktree-archived-frontend"), undefined);
+    } finally {
+      if (root) {
+        await act(async () => {
+          root!.unmount();
+        });
+      }
+    }
+  });
+});
+
+test("rework P1 #2: stale snapshot missing_dir disappears in all-time & specific-month topology as soon as workflowRuns marks role cleaned, closing drawer & clearing confirm", async () => {
+  await withMiniDom(async (doc) => {
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    const nowMs = Date.parse("2026-12-19T06:00:00.000Z");
+    const origFetch = globalThis.fetch;
+
+    globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method || "GET").toUpperCase();
+      if (url === "/api/workflows/runs/wf_stale_reconcile/finalize" && method === "POST") {
+        const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+        assert.equal(body.action, "cleanup_worktrees");
+        assert.equal(body.force, false);
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            code: "CONFIRMATION_REQUIRED",
+            requiresConfirmation: true,
+            confirmationId: "conf_stale_reconcile_1",
+            message: "检测到未合并风险",
+            warnings: ["分支存在未合并提交"],
+          }),
+          { status: 409, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    }) as typeof fetch;
+
+    const staleProjects: WorktreeProjectSnapshot[] = [
+      {
+        projectRoot: "/home/martin/tedcub",
+        projectSlug: "tedcub",
+        mainRepo: {
+          branch: "main",
+          headCommit: {
+            hash: "204e1a7000000000000000000000000000000000",
+            shortHash: "204e1a7",
+            subject: "main",
+            committedAt: "2026-12-19T02:00:00.000Z",
+          },
+          mainDirtyCount: 0,
+        },
+        trunkCommits: [],
+        items: [
+          {
+            runId: "wf_stale_reconcile",
+            displayTitle: "已归档但旧快照滞后任务",
+            projectRoomId: "room_tedcub",
+            runStatus: "done",
+            stageSubRoomId: "sub_be_1",
+            role: "backend",
+            branch: "wf/wf_stale_reconcile/backend",
+            path: "/home/martin/.tedcub/worktrees/tedcub/wf_stale_reconcile/backend",
+            exists: false,
+            registeredInGit: false,
+            baseCommit: {
+              hash: "204e1a7000000000000000000000000000000000",
+              shortHash: "204e1a7",
+              subject: "main",
+              committedAt: "2026-12-19T02:00:00.000Z",
+            },
+            headCommit: null,
+            aheadCount: null,
+            behindMainCount: null,
+            dirtyCount: null,
+            changedFiles: [],
+            overlappingFiles: [],
+            healthState: "missing_dir",
+            runCreatedAt: "2026-12-19T03:00:00.000Z",
+            runUpdatedAt: "2026-12-19T05:00:00.000Z",
+            finalizedAt: "2026-12-19T05:00:00.000Z",
+          },
+          {
+            runId: "wf_unlisted_live",
+            displayTitle: "未在 runs 中的真实活跃工作树",
+            projectRoomId: "room_tedcub",
+            runStatus: "running",
+            stageSubRoomId: null,
+            role: "frontend",
+            branch: "wf/wf_unlisted_live/frontend",
+            path: "/home/martin/.tedcub/worktrees/tedcub/wf_unlisted_live/frontend",
+            exists: true,
+            registeredInGit: true,
+            baseCommit: {
+              hash: "204e1a7000000000000000000000000000000000",
+              shortHash: "204e1a7",
+              subject: "main",
+              committedAt: "2026-12-19T02:00:00.000Z",
+            },
+            headCommit: null,
+            aheadCount: 1,
+            behindMainCount: 0,
+            dirtyCount: 0,
+            changedFiles: [],
+            overlappingFiles: [],
+            healthState: "running",
+            runCreatedAt: "2026-12-19T04:00:00.000Z",
+            runUpdatedAt: "2026-12-19T05:30:00.000Z",
+            finalizedAt: null,
+          },
+        ],
+        orphans: [
+          {
+            kind: "empty_residual_dir",
+            path: "/home/martin/.tedcub/worktrees/tedcub/wf_empty_keep",
+            branch: null,
+          },
+        ],
+        warnings: [],
+      },
+    ];
+
+    const runBeforeCleaned = {
+      schemaVersion: 1,
+      runId: "wf_stale_reconcile",
+      revision: 3,
+      projectRoomId: "room_tedcub",
+      projectSlug: "tedcub",
+      projectRoot: "/home/martin/tedcub",
+      profileName: "default",
+      task: "已归档但旧快照滞后任务",
+      options: {
+        skipFrontend: true,
+        skipBackend: false,
+        useWorktree: true,
+        baseRef: "main",
+        maxRounds: 5,
+        gateMode: "bot-auto",
+      },
+      status: "done",
+      currentStage: null,
+      currentRound: 1,
+      autoRoundsUsed: 0,
+      worktrees: {
+        backend: {
+          branch: "wf/wf_stale_reconcile/backend",
+          path: "/home/martin/.tedcub/worktrees/tedcub/wf_stale_reconcile/backend",
+          baseCommit: "204e1a7",
+          status: "active",
+        },
+        frontend: null,
+      },
+      stages: {},
+      reviews: [],
+      activeGate: null,
+      gateHistory: [],
+      finalReview: {
+        status: "done",
+        summaryExcerpt: "done",
+        finalizedAt: "2026-12-19T05:00:00.000Z",
+        finalizedBy: "user",
+      },
+      createdAt: "2026-12-19T03:00:00.000Z",
+      updatedAt: "2026-12-19T05:00:00.000Z",
+    } as unknown as WorkflowRunState;
+
+    const runAfterCleaned = {
+      ...runBeforeCleaned,
+      revision: 4,
+      worktrees: {
+        backend: {
+          ...runBeforeCleaned.worktrees.backend!,
+          status: "cleaned",
+        },
+        frontend: null,
+      },
+    } as unknown as WorkflowRunState;
+
+    let root: Root | null = null;
+    try {
+      root = createRoot(container as unknown as Element);
+
+      // 1. Initial render: node is active in run -> click node & trigger 409 confirmation in drawer
+      await act(async () => {
+        root!.render(
+          <WorktreeTopologyWorkspace
+            projects={staleProjects}
+            workflowRuns={[runBeforeCleaned]}
+            nowMs={nowMs}
+            generatedAt="2026-12-19T05:30:00.000Z"
+            stale={false}
+            loading={false}
+            error={null}
+            isZh={true}
+            onRetry={async () => {}}
+            onAfterMutation={async () => {}}
+            onOpenStageSubRoom={() => {}}
+            onOpenProjectRoom={() => {}}
+          />,
+        );
+      });
+
+      const node = findByTestId(container, "worktree-node-wf_stale_reconcile-backend");
+      assert.ok(node);
+      await act(async () => {
+        node.click();
+      });
+      const drawer = findByTestId(container, "worktree-node-drawer")!;
+      assert.ok(drawer);
+      const cleanBtn = findButtonsByText(drawer, "安全清理本工作流全部 WT")[0]!;
+      assert.ok(cleanBtn);
+      await act(async () => {
+        cleanBtn.click();
+      });
+      assert.ok(
+        findByTestId(container, "drawer-cleanup-confirm"),
+        "409 cleanup confirmation must appear before role is cleaned",
+      );
+
+      // 2. Update ONLY workflowRuns (role -> cleaned) while keeping exact same staleProjects snapshot
+      await act(async () => {
+        root!.render(
+          <WorktreeTopologyWorkspace
+            projects={staleProjects}
+            workflowRuns={[runAfterCleaned]}
+            nowMs={nowMs}
+            generatedAt="2026-12-19T05:30:00.000Z"
+            stale={true}
+            loading={false}
+            error={null}
+            isZh={true}
+            onRetry={async () => {}}
+            onAfterMutation={async () => {}}
+            onOpenStageSubRoom={() => {}}
+            onOpenProjectRoom={() => {}}
+          />,
+        );
+      });
+
+      // Under All-Time: stale missing_dir node, drawer, confirm, Diff, run cleanup must all be gone
+      assert.equal(
+        findByTestId(container, "worktree-node-wf_stale_reconcile-backend"),
+        undefined,
+        "cleaned role must be stripped from all-time topology even with stale snapshot",
+      );
+      assert.equal(
+        findByTestId(container, "worktree-node-drawer"),
+        undefined,
+        "drawer must close automatically when selected role becomes cleaned",
+      );
+      assert.equal(
+        findByTestId(container, "drawer-cleanup-confirm"),
+        undefined,
+        "pending cleanup confirm must be revoked when selected role becomes cleaned",
+      );
+      assert.ok(!container.textContent.includes("目录缺失"));
+      assert.equal(findButtonsByText(container, "安全清理本工作流全部 WT").length, 0);
+
+      // Unassociated live run and orphan strip must remain intact
+      assert.ok(
+        findByTestId(container, "worktree-node-wf_unlisted_live-frontend"),
+        "unassociated live item must be preserved",
+      );
+      assert.ok(
+        findByTestId(container, "worktree-orphans-tedcub"),
+        "orphan residuals must be preserved",
+      );
+
+      // 3. Switch to specific month 2026-12: still zero missing_dir / drawer / cleanup for cleaned role
+      const monthSelect = findByTestId(container, "worktree-time-month-select")!;
+      await act(async () => {
+        monthSelect.value = "2026-12";
+        monthSelect.dispatchEvent(new MiniEvent("change", { bubbles: true }));
+      });
+      assert.equal(findByTestId(container, "worktree-node-wf_stale_reconcile-backend"), undefined);
+      assert.equal(findByTestId(container, "worktree-node-drawer"), undefined);
+      assert.ok(!container.textContent.includes("目录缺失"));
+      assert.equal(findButtonsByText(container, "安全清理本工作流全部 WT").length, 0);
+      assert.ok(findByTestId(container, "worktree-node-wf_unlisted_live-frontend"));
+    } finally {
+      globalThis.fetch = origFetch;
+      if (root) {
+        await act(async () => {
+          root!.unmount();
+        });
+      }
+    }
+  });
+});
+
+test("rework r2 P2 #1 & #2: aborted/zero-ahead badges render accurately and switching project filter revokes existing & late 409 confirmations", async () => {
+  await withMiniDom(async (_doc, container) => {
+    const origFetch = globalThis.fetch;
+    const nowMs = Date.parse("2026-12-19T06:00:00.000Z");
+
+    interface Deferred409 {
+      kind: "finalize" | "orphan";
+      signal: AbortSignal | null | undefined;
+      resolve: (res: Response) => void;
+    }
+    const deferredResponses: Deferred409[] = [];
+    let deferNextRequests = false;
+    let finalizeCallCount = 0;
+    let orphanCallCount = 0;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method || "GET").toUpperCase();
+
+      if (url === "/api/workflows/runs/wf_proj_a_live/finalize" && method === "POST") {
+        finalizeCallCount += 1;
+        const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+        const allowedKeys = new Set(["action", "force", "confirmationId"]);
+        assert.equal(body.action, "cleanup_worktrees");
+        assert.equal(typeof body.force, "boolean");
+        for (const key of Object.keys(body)) {
+          assert.ok(allowedKeys.has(key), `Unexpected finalize body key: ${key}`);
+        }
+        const make409 = () =>
+          new Response(
+            JSON.stringify({
+              ok: false,
+              code: "CONFIRMATION_REQUIRED",
+              requiresConfirmation: true,
+              confirmationId: `confirm-run-${finalizeCallCount}`,
+              warnings: ["项目 A 存在未合入提交"],
+              message: "需要二次确认",
+            }),
+            { status: 409, headers: { "Content-Type": "application/json" } },
+          );
+        if (deferNextRequests) {
+          return new Promise<Response>((resolve) => {
+            deferredResponses.push({
+              kind: "finalize",
+              signal: init?.signal,
+              resolve: () => resolve(make409()),
+            });
+          });
+        }
+        return make409();
+      }
+
+      if (url === "/api/workflows/worktrees/cleanup-orphan" && method === "POST") {
+        orphanCallCount += 1;
+        const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+        const allowedKeys = new Set(["projectRoot", "targetPath", "force", "confirmationId"]);
+        assert.equal(body.projectRoot, "/home/martin/tedcub");
+        assert.equal(body.targetPath, "/home/martin/.tedcub/worktrees/tedcub/wf_orphan_a/backend");
+        assert.equal(typeof body.force, "boolean");
+        for (const key of Object.keys(body)) {
+          assert.ok(allowedKeys.has(key), `Unexpected orphan cleanup body key: ${key}`);
+        }
+        const make409 = () =>
+          new Response(
+            JSON.stringify({
+              ok: false,
+              code: "CONFIRMATION_REQUIRED",
+              requiresConfirmation: true,
+              confirmationId: `confirm-orphan-${orphanCallCount}`,
+              warnings: ["孤儿分支存在未合入提交"],
+              message: "需要孤儿二次确认",
+            }),
+            { status: 409, headers: { "Content-Type": "application/json" } },
+          );
+        if (deferNextRequests) {
+          return new Promise<Response>((resolve) => {
+            deferredResponses.push({
+              kind: "orphan",
+              signal: init?.signal,
+              resolve: () => resolve(make409()),
+            });
+          });
+        }
+        return make409();
+      }
+
+      return new Response(JSON.stringify({ error: `Unexpected ${method} ${url}` }), {
+        status: 404,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    const projALiveRun = {
+      schemaVersion: 1,
+      runId: "wf_proj_a_live",
+      revision: 2,
+      projectRoomId: "room_tedcub",
+      projectRoot: "/home/martin/tedcub",
+      projectSlug: "tedcub",
+      profileName: "default",
+      task: "项目 A 活跃可清理任务",
+      options: {
+        skipFrontend: true,
+        skipBackend: false,
+        useWorktree: true,
+        baseRef: "main",
+        maxRounds: 5,
+        gateMode: "bot-auto",
+      },
+      status: "done",
+      currentStage: null,
+      currentRound: 1,
+      autoRoundsUsed: 0,
+      worktrees: {
+        backend: {
+          branch: "wf/wf_proj_a_live/backend",
+          path: "/home/martin/.tedcub/worktrees/tedcub/wf_proj_a_live/backend",
+          baseCommit: "204e1a7",
+          status: "active",
+        },
+        frontend: null,
+      },
+      stages: {},
+      reviews: [],
+      activeGate: null,
+      gateHistory: [],
+      finalReview: {
+        status: "done",
+        summaryExcerpt: "done",
+        finalizedAt: "2026-12-19T05:00:00.000Z",
+        finalizedBy: "user",
+      },
+      createdAt: "2026-12-19T04:00:00.000Z",
+      updatedAt: "2026-12-19T05:00:00.000Z",
+    } as unknown as WorkflowRunState;
+
+    const projAAbortedRun = {
+      ...projALiveRun,
+      runId: "wf_proj_a_aborted",
+      task: "项目 A 中止零提交归档任务",
+      status: "stopped",
+      worktrees: {
+        backend: {
+          branch: "wf/wf_proj_a_aborted/backend",
+          path: "/home/martin/.tedcub/worktrees/tedcub/wf_proj_a_aborted/backend",
+          baseCommit: "204e1a7",
+          status: "cleaned",
+          cleanedAt: "2026-12-19T04:30:00.000Z",
+          archiveSummary: {
+            aheadCount: 0,
+            changedFileCount: 35,
+            changedFilesSample: ["packages/web-chat/src/a.ts"],
+            mergedIntoMain: true,
+          },
+        },
+        frontend: null,
+      },
+      createdAt: "2026-12-19T03:00:00.000Z",
+      updatedAt: "2026-12-19T04:30:00.000Z",
+    } as unknown as WorkflowRunState;
+
+    const projBRun = {
+      ...projALiveRun,
+      runId: "wf_proj_b_archived",
+      projectRoomId: "room_enzyme",
+      projectRoot: "/home/martin/AI/EnzymeAgent",
+      projectSlug: "enzymeagent",
+      task: "项目 B 归档任务",
+      worktrees: {
+        backend: {
+          branch: "wf/wf_proj_b_archived/backend",
+          path: "/home/martin/.tedcub/worktrees/enzymeagent/wf_proj_b_archived/backend",
+          baseCommit: "204e1a7",
+          status: "cleaned",
+          archiveSummary: {
+            aheadCount: 0,
+            changedFileCount: 12,
+            mergedIntoMain: true,
+          },
+        },
+        frontend: null,
+      },
+      createdAt: "2026-12-19T02:00:00.000Z",
+      updatedAt: "2026-12-19T02:30:00.000Z",
+    } as unknown as WorkflowRunState;
+
+    const snapshotProjects: WorktreeProjectSnapshot[] = [
+      {
+        projectRoot: "/home/martin/tedcub",
+        projectSlug: "tedcub",
+        mainRepo: {
+          branch: "main",
+          headCommit: makeCommitInfo("204e1a7", "feat: main"),
+          mainDirtyCount: 0,
+        },
+        trunkCommits: [{ ...makeCommitInfo("204e1a7", "feat: main"), behindMainCount: 0 }],
+        warnings: [],
+        items: [
+          {
+            runId: "wf_proj_a_live",
+            displayTitle: "项目 A 活跃可清理任务",
+            projectRoomId: "room_tedcub",
+            runStatus: "done",
+            stageSubRoomId: "room_sub_a",
+            role: "backend",
+            branch: "wf/wf_proj_a_live/backend",
+            path: "/home/martin/.tedcub/worktrees/tedcub/wf_proj_a_live/backend",
+            exists: true,
+            registeredInGit: true,
+            baseCommit: makeCommitInfo("204e1a7", "base"),
+            headCommit: makeCommitInfo("a1b2c3d", "feat: a"),
+            aheadCount: 1,
+            behindMainCount: 0,
+            dirtyCount: 0,
+            changedFiles: [{ path: "src/a.ts", status: "M", additions: 1, deletions: 0 }],
+            overlappingFiles: [],
+            healthState: "merged_cleanable",
+            runCreatedAt: "2026-12-19T04:00:00.000Z",
+            runUpdatedAt: "2026-12-19T05:00:00.000Z",
+            finalizedAt: "2026-12-19T05:00:00.000Z",
+          },
+        ],
+        orphans: [
+          {
+            kind: "untracked_git_worktree",
+            path: "/home/martin/.tedcub/worktrees/tedcub/wf_orphan_a/backend",
+            branch: "wf/orphan-a/backend",
+          },
+        ],
+      },
+      {
+        projectRoot: "/home/martin/AI/EnzymeAgent",
+        projectSlug: "enzymeagent",
+        mainRepo: {
+          branch: "main",
+          headCommit: makeCommitInfo("204e1a7", "feat: enzyme"),
+          mainDirtyCount: 0,
+        },
+        trunkCommits: [{ ...makeCommitInfo("204e1a7", "feat: enzyme"), behindMainCount: 0 }],
+        warnings: [],
+        items: [],
+        orphans: [],
+      },
+    ];
+
+    let root: Root | null = null;
+    try {
+      root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root!.render(
+          <WorktreeTopologyWorkspace
+            projects={snapshotProjects}
+            workflowRuns={[projALiveRun, projAAbortedRun, projBRun]}
+            nowMs={nowMs}
+            generatedAt="2026-12-19T05:55:00.000Z"
+            stale={false}
+            loading={false}
+            error={null}
+            isZh={true}
+            onRetry={async () => {}}
+            onAfterMutation={async () => {}}
+            onOpenStageSubRoom={() => {}}
+            onOpenProjectRoom={() => {}}
+          />,
+        );
+      });
+
+      // Switch to timeline view
+      await act(async () => {
+        findByTestId(container, "worktree-view-timeline")!.click();
+      });
+
+      // Verify P2 #1 in timeline UI & embedded 5-stage panel
+      const abortedBadge = findByTestId(container, "timeline-archive-badge-wf_proj_a_aborted-backend")!;
+      assert.ok(abortedBadge.textContent.includes("已中止归档"));
+      assert.ok(!abortedBadge.textContent.includes("已合并归档"));
+      const abortedDetail = findByTestId(container, "timeline-archive-detail-wf_proj_a_aborted-backend")!;
+      assert.ok(abortedDetail.textContent.includes("HEAD 仍在主干，未提交改动未合入"));
+
+      const projBBadge = findByTestId(container, "timeline-archive-badge-wf_proj_b_archived-backend")!;
+      assert.ok(projBBadge.textContent.includes("已清理归档 · 无新增提交"));
+      assert.ok(!projBBadge.textContent.includes("已合并归档"));
+
+      // Expand aborted card's 5-stage panel -> backend stage also shows aborted badge + detail
+      const abortedCard = findByTestId(container, "timeline-run-card-wf_proj_a_aborted")!;
+      await act(async () => {
+        findByTestId(abortedCard, "stages-toggle-wf_proj_a_aborted")!.click();
+      });
+      const stageArchived = findByTestId(abortedCard, "stage-worktree-archived-backend")!;
+      assert.ok(stageArchived.textContent.includes("已中止归档"));
+      assert.ok(!stageArchived.textContent.includes("已合并归档"));
+      assert.ok(findByTestId(stageArchived, "stage-archive-detail-backend")!.textContent.includes("HEAD 仍在主干"));
+
+      // --- P2 #2 Part 1: Existing 409 confirmations under "All projects" MUST clear when filtering to project A ---
+      await act(async () => {
+        findByTestId(container, "timeline-clean-run-wf_proj_a_live")!.click();
+      });
+      assert.ok(
+        findByTestId(container, "timeline-cleanup-confirm-wf_proj_a_live"),
+        "run cleanup confirmation must appear under all projects",
+      );
+
+      const orphanStrip = findByTestId(container, "worktree-orphans-tedcub")!;
+      await act(async () => {
+        findButtonsByText(orphanStrip, "孤儿残留 (1)")[0].click();
+      });
+      await act(async () => {
+        findButtonsByText(orphanStrip, "安全清理")[0].click();
+      });
+      assert.ok(
+        findByTestId(orphanStrip, "orphan-cleanup-confirm"),
+        "orphan cleanup confirmation must appear under all projects",
+      );
+
+      // Filter from All ("") -> Project A ("tedcub")
+      const projectSelect = findByTestId(container, "timeline-project-filter")!;
+      await act(async () => {
+        projectSelect.value = "tedcub";
+        projectSelect.dispatchEvent(new MiniEvent("change", { bubbles: true }));
+      });
+      assert.ok(findByTestId(container, "timeline-run-card-wf_proj_a_live"), "Project A card remains mounted");
+      assert.equal(
+        findByTestId(container, "timeline-cleanup-confirm-wf_proj_a_live"),
+        undefined,
+        "switching All -> Project A must revoke existing run cleanup confirmation",
+      );
+      assert.equal(
+        findByTestId(container, "orphan-cleanup-confirm"),
+        undefined,
+        "switching All -> Project A must revoke existing orphan confirmation",
+      );
+
+      // --- P2 #2 Part 2: In-flight late 409 started under Project A MUST be aborted & ignored after switching back to All ---
+      deferNextRequests = true;
+      await act(async () => {
+        findByTestId(container, "timeline-clean-run-wf_proj_a_live")!.click();
+        findButtonsByText(findByTestId(container, "worktree-orphans-tedcub")!, "安全清理")[0].click();
+      });
+      assert.equal(deferredResponses.length, 2);
+
+      // Switch Project A ("tedcub") -> All ("") BEFORE the two 409 responses arrive
+      await act(async () => {
+        projectSelect.value = "";
+        projectSelect.dispatchEvent(new MiniEvent("change", { bubbles: true }));
+      });
+      assert.equal(deferredResponses[0].signal?.aborted, true, "finalize request signal must abort on Project A -> All");
+      assert.equal(deferredResponses[1].signal?.aborted, true, "orphan request signal must abort on Project A -> All");
+
+      // Resolve both late 409 responses
+      await act(async () => {
+        for (const pending of deferredResponses.splice(0)) {
+          pending.resolve(new Response());
+        }
+        await Promise.resolve();
+      });
+      assert.equal(
+        findByTestId(container, "timeline-cleanup-confirm-wf_proj_a_live"),
+        undefined,
+        "late 409 from Project A must NOT render confirmation after switching back to All",
+      );
+      assert.equal(
+        findByTestId(container, "orphan-cleanup-confirm"),
+        undefined,
+        "late orphan 409 from Project A must NOT render confirmation after switching back to All",
+      );
+
+      // --- P2 #2 Part 3: In-flight late 409 started under All MUST be aborted & ignored after switching to Project A ---
+      await act(async () => {
+        findByTestId(container, "timeline-clean-run-wf_proj_a_live")!.click();
+        findButtonsByText(findByTestId(container, "worktree-orphans-tedcub")!, "安全清理")[0].click();
+      });
+      assert.equal(deferredResponses.length, 2);
+
+      await act(async () => {
+        projectSelect.value = "tedcub";
+        projectSelect.dispatchEvent(new MiniEvent("change", { bubbles: true }));
+      });
+      assert.equal(deferredResponses[0].signal?.aborted, true, "finalize request signal must abort on All -> Project A");
+      assert.equal(deferredResponses[1].signal?.aborted, true, "orphan request signal must abort on All -> Project A");
+
+      await act(async () => {
+        for (const pending of deferredResponses.splice(0)) {
+          pending.resolve(new Response());
+        }
+        await Promise.resolve();
+      });
+      assert.equal(
+        findByTestId(container, "timeline-cleanup-confirm-wf_proj_a_live"),
+        undefined,
+        "late 409 from All must NOT render confirmation after filtering to Project A",
+      );
+      assert.equal(
+        findByTestId(container, "orphan-cleanup-confirm"),
+        undefined,
+        "late orphan 409 from All must NOT render confirmation after filtering to Project A",
       );
     } finally {
       globalThis.fetch = origFetch;

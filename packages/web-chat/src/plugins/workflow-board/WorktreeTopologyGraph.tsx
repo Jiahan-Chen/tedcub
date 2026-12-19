@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Calendar,
   ChevronDown,
   ChevronRight,
   Copy,
@@ -9,6 +10,8 @@ import {
   FolderOpen,
   GitBranch,
   GitCommitHorizontal,
+  History,
+  Layers,
   Loader2,
   RefreshCw,
   Trash2,
@@ -17,6 +20,7 @@ import {
 import {
   api,
   type VirtualRoom,
+  type WorkflowRunState,
   type WorktreeCommitInfo,
   type WorktreeItem,
   type WorktreeOrphan,
@@ -46,6 +50,20 @@ import {
   worktreeHealthMeta,
   worktreeRoleMeta,
 } from "./WorktreeStatusCard";
+import {
+  buildWorktreeTimeline,
+  extractAvailableWorktreeMonths,
+  filterWorktreeProjectsByTimeRange,
+  formatBeijingTimestamp,
+  formatWorktreeTimeRangeLabel,
+  isWorktreeProjectCoveredBySnapshot,
+  isWorktreeTimeRangeEqual,
+  reconcileWorktreeProjectsWithRuns,
+  type WorktreeTimeRange,
+  type WorktreeTimelineSnapshotMeta,
+} from "./worktree-timeline-model";
+import { WorktreeRunStagesPanel } from "./WorktreeRunStagesPanel";
+import { WorktreeTimelineView } from "./WorktreeTimelineView";
 
 export type WorktreeTopologyFilter =
   | "all"
@@ -771,6 +789,7 @@ export interface WorktreeOrphanStripProps {
   projectRoot: string;
   projectSlug: string;
   orphans: readonly WorktreeOrphan[];
+  cleanupScope?: string;
   defaultExpanded?: boolean;
   isZh?: boolean;
   onCopy: (text: string, label: string) => void;
@@ -782,6 +801,7 @@ export const WorktreeOrphanStrip: React.FC<WorktreeOrphanStripProps> = ({
   projectRoot,
   projectSlug,
   orphans,
+  cleanupScope = "",
   defaultExpanded = false,
   isZh = true,
   onCopy,
@@ -790,6 +810,7 @@ export const WorktreeOrphanStrip: React.FC<WorktreeOrphanStripProps> = ({
 }) => {
   const [expanded, setExpanded] = useState(defaultExpanded);
   const [busyPath, setBusyPath] = useState<string | null>(null);
+  const [busyBulkEmpty, setBusyBulkEmpty] = useState(false);
   const [orphanError, setOrphanError] = useState<string | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<PendingOrphanConfirm | null>(null);
 
@@ -799,12 +820,23 @@ export const WorktreeOrphanStrip: React.FC<WorktreeOrphanStripProps> = ({
     }
   }, [defaultExpanded]);
 
+  const emptyDirOrphans = useMemo(
+    () => orphans.filter((orphan) => orphan.kind === "empty_residual_dir"),
+    [orphans],
+  );
+
   const busyTargetRemoved = busyPath !== null && !orphans.some((orphan) => orphan.path === busyPath);
-  const cleanupTarget = JSON.stringify([projectRoot, expanded, busyTargetRemoved]);
+  const cleanupTarget = JSON.stringify([
+    projectRoot,
+    expanded,
+    busyTargetRemoved,
+    cleanupScope,
+  ]);
   const cleanupRequest = useWorktreeCleanupRequest(cleanupTarget);
 
   useEffect(() => {
     setBusyPath(null);
+    setBusyBulkEmpty(false);
     setPendingConfirm(null);
     setOrphanError(null);
   }, [cleanupTarget]);
@@ -814,6 +846,43 @@ export const WorktreeOrphanStrip: React.FC<WorktreeOrphanStripProps> = ({
       current && orphans.some((orphan) => orphan.path === current.targetPath) ? current : null,
     );
   }, [orphans]);
+
+  const handleCleanupEmptyDirs = useCallback(async () => {
+    if (emptyDirOrphans.length === 0) return;
+    const request = cleanupRequest.begin();
+    if (!request) return;
+    setPendingConfirm(null);
+    setBusyBulkEmpty(true);
+    setOrphanError(null);
+    try {
+      const res = await api.cleanupEmptyWorktreeDirs(
+        { projectRoot },
+        { signal: cleanupRequestSignal(request) },
+      );
+      if (!cleanupRequest.isCurrent(request)) return;
+      const parts: string[] = [
+        isZh
+          ? `已清理 ${res.removedCount} 个空壳残留目录`
+          : `Cleaned ${res.removedCount} empty residual dirs`,
+      ];
+      if (res.skippedCount > 0) {
+        parts.push(
+          isZh ? `跳过 ${res.skippedCount} 个` : `skipped ${res.skippedCount}`,
+        );
+      }
+      if (res.warnings.length > 0) {
+        parts.push(res.warnings.join(isZh ? "；" : "; "));
+      }
+      onNotice?.(parts.join(" · "));
+      await onCleaned();
+    } catch (err) {
+      if (!cleanupRequest.isCurrent(request)) return;
+      setOrphanError(formatWorktreeErrorMessage(err, isZh));
+      await onCleaned();
+    } finally {
+      if (cleanupRequest.finish(request)) setBusyBulkEmpty(false);
+    }
+  }, [emptyDirOrphans.length, cleanupRequest, projectRoot, isZh, onNotice, onCleaned]);
 
   const handleCleanupOrphan = useCallback(
     async (orphan: WorktreeOrphan, confirmation?: PendingOrphanConfirm) => {
@@ -861,60 +930,90 @@ export const WorktreeOrphanStrip: React.FC<WorktreeOrphanStripProps> = ({
 
   if (orphans.length === 0) return null;
 
+  const isAnyBusy = busyBulkEmpty || busyPath !== null;
+
   return (
     <div
       data-testid={`worktree-orphans-${projectSlug}`}
       className="rounded-lg border border-amber-200/90 bg-amber-50/65 px-3 py-2"
     >
-      <button
-        type="button"
-        aria-expanded={expanded}
-        onClick={() => setExpanded((v) => !v)}
-        className="flex w-full items-center justify-between gap-2 text-left text-[11.5px] font-medium text-amber-900"
-      >
-        <span className="inline-flex items-center gap-1.5">
-          {expanded ? (
-            <ChevronDown className="h-3.5 w-3.5 text-amber-700" />
-          ) : (
-            <ChevronRight className="h-3.5 w-3.5 text-amber-700" />
-          )}
-          <AlertTriangle className="h-3.5 w-3.5 text-amber-600" />
-          <span>
-            {isZh
-              ? `孤儿残留 (${orphans.length})`
-              : `Orphan Residuals (${orphans.length})`}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <button
+          type="button"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((v) => !v)}
+          className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left text-[11.5px] font-medium text-amber-900"
+        >
+          <span className="inline-flex items-center gap-1.5">
+            {expanded ? (
+              <ChevronDown className="h-3.5 w-3.5 text-amber-700" />
+            ) : (
+              <ChevronRight className="h-3.5 w-3.5 text-amber-700" />
+            )}
+            <AlertTriangle className="h-3.5 w-3.5 text-amber-600" />
+            <span>
+              {isZh
+                ? `孤儿残留 (${orphans.length})`
+                : `Orphan Residuals (${orphans.length})`}
+            </span>
           </span>
-        </span>
-        <span className="text-[10.5px] font-normal text-amber-700">
-          {expanded
-            ? isZh
-              ? "点击收起"
-              : "Hide"
-            : isZh
-              ? "展开查看与安全清理"
-              : "Expand to inspect & clean"}
-        </span>
-      </button>
+          <span className="text-[10.5px] font-normal text-amber-700">
+            {expanded
+              ? isZh
+                ? "点击收起"
+                : "Hide"
+              : isZh
+                ? "展开查看与安全清理"
+                : "Expand to inspect & clean"}
+          </span>
+        </button>
+
+        {emptyDirOrphans.length > 0 && (
+          <button
+            type="button"
+            data-testid={`worktree-clean-empty-dirs-${projectSlug}`}
+            disabled={isAnyBusy}
+            onClick={() => void handleCleanupEmptyDirs()}
+            title={
+              isZh
+                ? "仅批量清理空壳残留目录，不触碰未登记 Git Worktree"
+                : "Clean empty residual directories only; never touches untracked Git worktrees"
+            }
+            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-300 bg-white px-2 py-0.5 text-[10.5px] font-medium text-amber-900 hover:bg-amber-100/80 disabled:opacity-50"
+          >
+            {busyBulkEmpty ? (
+              <Loader2 className="h-3 w-3 animate-spin" />
+            ) : (
+              <Trash2 className="h-3 w-3" />
+            )}
+            <span>
+              {isZh
+                ? `一键清理 ${emptyDirOrphans.length} 个空壳目录`
+                : `Clean ${emptyDirOrphans.length} empty dirs`}
+            </span>
+          </button>
+        )}
+      </div>
+
+      {orphanError && (
+        <div
+          role="alert"
+          className="mt-2 flex items-center justify-between gap-2 rounded-md border border-red-200 bg-red-50 px-2.5 py-1.5 text-[11px] text-red-700"
+        >
+          <span className="min-w-0 flex-1 break-words">{orphanError}</span>
+          <button
+            type="button"
+            aria-label={isZh ? "关闭提示" : "Dismiss"}
+            onClick={() => setOrphanError(null)}
+            className="rounded p-0.5 text-red-500 hover:bg-red-100"
+          >
+            <X className="h-3 w-3" />
+          </button>
+        </div>
+      )}
 
       {expanded && (
         <div className="mt-2 space-y-1.5">
-          {orphanError && (
-            <div
-              role="alert"
-              className="flex items-center justify-between gap-2 rounded-md border border-red-200 bg-red-50 px-2.5 py-1.5 text-[11px] text-red-700"
-            >
-              <span className="min-w-0 flex-1 break-words">{orphanError}</span>
-              <button
-                type="button"
-                aria-label={isZh ? "关闭提示" : "Dismiss"}
-                onClick={() => setOrphanError(null)}
-                className="rounded p-0.5 text-red-500 hover:bg-red-100"
-              >
-                <X className="h-3 w-3" />
-              </button>
-            </div>
-          )}
-
           {orphans.map((orphan) => {
             const isConfirming =
               pendingConfirm?.projectRoot === projectRoot &&
@@ -965,7 +1064,7 @@ export const WorktreeOrphanStrip: React.FC<WorktreeOrphanStripProps> = ({
                     </button>
                     <button
                       type="button"
-                      disabled={busyPath !== null}
+                      disabled={isAnyBusy}
                       onClick={() => void handleCleanupOrphan(orphan)}
                       className="inline-flex items-center gap-1 rounded border border-amber-300 bg-amber-100/80 px-2 py-0.5 text-[10.5px] font-medium text-amber-900 hover:bg-amber-200/80 disabled:opacity-50"
                     >
@@ -986,8 +1085,8 @@ export const WorktreeOrphanStrip: React.FC<WorktreeOrphanStripProps> = ({
                   >
                     <div className="font-semibold">
                       {isZh
-                        ? "安全拦截：检测到未提交或未合并内容，请确认后再强制清理："
-                        : "Safety warning: uncommitted or unmerged changes detected:"}
+                        ? "安全拦截：请核对以下信息后确认清理此孤儿："
+                        : "Safety check: review before cleaning this orphan:"}
                     </div>
                     <ul className="list-disc space-y-0.5 pl-4 text-[10.5px]">
                       {pendingConfirm.warnings.map((w, idx) => (
@@ -1004,7 +1103,7 @@ export const WorktreeOrphanStrip: React.FC<WorktreeOrphanStripProps> = ({
                       </button>
                       <button
                         type="button"
-                        disabled={busyPath !== null}
+                        disabled={isAnyBusy}
                         onClick={() => void handleCleanupOrphan(orphan, pendingConfirm)}
                         className="rounded bg-red-600 px-2 py-0.5 text-[10.5px] font-medium text-white hover:bg-red-700 disabled:opacity-50"
                       >
@@ -1025,6 +1124,11 @@ export const WorktreeOrphanStrip: React.FC<WorktreeOrphanStripProps> = ({
 export interface WorktreeNodeDetailDrawerProps {
   project: WorktreeProjectSnapshot;
   item: WorktreeItem;
+  run?: WorkflowRunState;
+  runItems?: readonly WorktreeItem[];
+  snapshotMeta?: WorktreeTimelineSnapshotMeta;
+  projectCovered?: boolean;
+  nowMs?: number;
   diffRefreshToken?: string | number;
   retryingProbe?: boolean;
   isZh?: boolean;
@@ -1032,6 +1136,7 @@ export interface WorktreeNodeDetailDrawerProps {
   onRetryProbe?: () => Promise<void>;
   onOpenStageSubRoom: (subRoomId: string) => void;
   onOpenProjectRoom: (projectRoomId: string) => void;
+  onSelectRoleItem?: (targetItem: WorktreeItem) => void;
   onCopy: (text: string, label: string) => void;
   onNotice?: (message: string) => void;
   onRoomsUpdated?: (rooms: VirtualRoom[]) => void;
@@ -1041,6 +1146,11 @@ export interface WorktreeNodeDetailDrawerProps {
 export const WorktreeNodeDetailDrawer: React.FC<WorktreeNodeDetailDrawerProps> = ({
   project,
   item,
+  run,
+  runItems,
+  snapshotMeta,
+  projectCovered = false,
+  nowMs,
   diffRefreshToken,
   retryingProbe = false,
   isZh = true,
@@ -1048,16 +1158,23 @@ export const WorktreeNodeDetailDrawer: React.FC<WorktreeNodeDetailDrawerProps> =
   onRetryProbe,
   onOpenStageSubRoom,
   onOpenProjectRoom,
+  onSelectRoleItem,
   onCopy,
   onNotice,
   onRoomsUpdated,
   onAfterCleanup,
 }) => {
+  const [activeTab, setActiveTab] = useState<"diff" | "stages">("diff");
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
   const [busyCleanup, setBusyCleanup] = useState(false);
   const [cleanupError, setCleanupError] = useState<string | null>(null);
   const [cleanupConfirm, setCleanupConfirm] = useState<PendingCleanupConfirm | null>(null);
-  const cleanupAllowed = isCleanupAllowedForRunStatus(item.runStatus);
+  const roleWorktreeStatus = run?.worktrees?.[item.role]?.status;
+  const roleArchivedOrSkipped =
+    roleWorktreeStatus === "cleaned" || roleWorktreeStatus === "skipped";
+  const cleanupAllowed =
+    !roleArchivedOrSkipped &&
+    isCleanupAllowedForRunStatus(run?.status ?? item.runStatus);
   const nodeKey = buildWorktreeNodeKey(project.projectRoot, item.runId, item.role);
   const cleanupTarget = JSON.stringify([nodeKey, item.path, cleanupAllowed]);
   const cleanupRequest = useWorktreeCleanupRequest(cleanupTarget);
@@ -1065,6 +1182,7 @@ export const WorktreeNodeDetailDrawer: React.FC<WorktreeNodeDetailDrawerProps> =
 
   useEffect(() => {
     setSelectedFile(null);
+    setActiveTab("diff");
     drawerRef.current?.scrollIntoView?.({ block: "start" });
     drawerRef.current?.focus({ preventScroll: true });
   }, [nodeKey]);
@@ -1187,6 +1305,23 @@ export const WorktreeNodeDetailDrawer: React.FC<WorktreeNodeDetailDrawerProps> =
               <span>{item.runId}</span>
               <Copy className="h-2.5 w-2.5" />
             </button>
+            {item.runCreatedAt && (
+              <span className="inline-flex items-center gap-1 rounded bg-slate-50 px-1.5 py-0.5 font-mono text-[10px] text-slate-500">
+                <Calendar className="h-2.5 w-2.5 text-slate-400" />
+                <span>
+                  {isZh ? "创建 " : "Created "}
+                  {formatBeijingTimestamp(item.runCreatedAt)}
+                </span>
+              </span>
+            )}
+            {item.finalizedAt && (
+              <span className="inline-flex items-center gap-1 rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-[10px] text-emerald-700">
+                <span>
+                  {isZh ? "结单 " : "Finalized "}
+                  {formatBeijingTimestamp(item.finalizedAt)}
+                </span>
+              </span>
+            )}
           </div>
         </div>
 
@@ -1380,52 +1515,114 @@ export const WorktreeNodeDetailDrawer: React.FC<WorktreeNodeDetailDrawerProps> =
         </div>
       )}
 
-      {/* Changed Files List + Inline Read-only Diff */}
-      <div className="space-y-1.5">
-        <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-slate-700">
-          <span>
-            {probeState === "missing_dir"
-              ? isZh
-                ? "改动文件清单 (目录缺失)"
-                : "Changed Files (missing dir)"
-              : probeState === "unknown"
-                ? isZh
-                  ? "改动文件清单 (未知)"
-                  : "Changed Files (unknown)"
-                : isZh
-                  ? `改动文件清单 (${item.changedFiles.length})`
-                  : `Changed Files (${item.changedFiles.length})`}
-          </span>
-          {item.overlappingFiles.length > 0 && (
-            <span className="rounded border border-rose-300 bg-rose-50 px-1.5 py-0.2 text-[10px] font-semibold text-rose-700">
-              {isZh
-                ? `重叠预警 ${item.overlappingFiles.length} 个（已置顶）`
-                : `${item.overlappingFiles.length} overlapping (pinned)`}
-            </span>
-          )}
+      {/* Drawer Content Switcher: Changed Files & Diff vs 5-Stage Review */}
+      {run && (
+        <div
+          role="group"
+          aria-label={isZh ? "节点详情视图切换" : "Node detail view switcher"}
+          className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[11px]"
+        >
+          <button
+            type="button"
+            data-testid="drawer-tab-diff"
+            aria-pressed={activeTab === "diff"}
+            onClick={() => setActiveTab("diff")}
+            className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition ${
+              activeTab === "diff"
+                ? "bg-white text-slate-900 shadow-xs"
+                : "text-slate-600 hover:text-slate-900"
+            }`}
+          >
+            <span>{isZh ? "改动与 Diff" : "Changes & Diff"}</span>
+          </button>
+          <button
+            type="button"
+            data-testid="drawer-tab-stages"
+            aria-pressed={activeTab === "stages"}
+            onClick={() => setActiveTab("stages")}
+            className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition ${
+              activeTab === "stages"
+                ? "bg-white text-slate-900 shadow-xs"
+                : "text-slate-600 hover:text-slate-900"
+            }`}
+          >
+            <Layers className="h-3 w-3" />
+            <span>{isZh ? "5 阶段回顾" : "5-Stage Review"}</span>
+          </button>
         </div>
+      )}
 
-        <WorktreeChangedFileList
-          runId={item.runId}
-          role={item.role}
-          files={item.changedFiles}
-          overlappingFiles={item.overlappingFiles}
-          selectedFile={activeSelectedFile}
-          onSelectFile={setSelectedFile}
-          probeState={probeState}
-          diffRefreshToken={diffRefreshToken}
-          onRetryProbe={onRetryProbe ? () => void onRetryProbe() : undefined}
-          retryingProbe={retryingProbe}
-          onCopy={onCopy}
+      {activeTab === "stages" && run ? (
+        <WorktreeRunStagesPanel
+          run={run}
+          items={runItems ?? [item]}
+          snapshotMeta={snapshotMeta}
+          projectCovered={projectCovered}
+          nowMs={nowMs ?? Date.now()}
           isZh={isZh}
+          onRetryProbe={onRetryProbe}
+          retryingProbe={retryingProbe}
+          onOpenStageSubRoom={onOpenStageSubRoom}
+          onOpenProjectRoom={onOpenProjectRoom}
+          onOpenDiff={(targetItem) => {
+            if (targetItem.role !== item.role && onSelectRoleItem) {
+              onSelectRoleItem(targetItem);
+            }
+            setActiveTab("diff");
+          }}
         />
-      </div>
+      ) : (
+        /* Changed Files List + Inline Read-only Diff */
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-slate-700">
+            <span>
+              {probeState === "missing_dir"
+                ? isZh
+                  ? "改动文件清单 (目录缺失)"
+                  : "Changed Files (missing dir)"
+                : probeState === "unknown"
+                  ? isZh
+                    ? "改动文件清单 (未知)"
+                    : "Changed Files (unknown)"
+                  : isZh
+                    ? `改动文件清单 (${item.changedFiles.length})`
+                    : `Changed Files (${item.changedFiles.length})`}
+            </span>
+            {item.overlappingFiles.length > 0 && (
+              <span className="rounded border border-rose-300 bg-rose-50 px-1.5 py-0.2 text-[10px] font-semibold text-rose-700">
+                {isZh
+                  ? `重叠预警 ${item.overlappingFiles.length} 个（已置顶）`
+                  : `${item.overlappingFiles.length} overlapping (pinned)`}
+              </span>
+            )}
+          </div>
+
+          <WorktreeChangedFileList
+            runId={item.runId}
+            role={item.role}
+            files={item.changedFiles}
+            overlappingFiles={item.overlappingFiles}
+            selectedFile={activeSelectedFile}
+            onSelectFile={setSelectedFile}
+            probeState={probeState}
+            diffRefreshToken={diffRefreshToken}
+            onRetryProbe={onRetryProbe ? () => void onRetryProbe() : undefined}
+            retryingProbe={retryingProbe}
+            onCopy={onCopy}
+            isZh={isZh}
+          />
+        </div>
+      )}
     </aside>
   );
 };
 
+export type WorktreeWorkspaceViewMode = "topology" | "timeline";
+
 export interface WorktreeTopologyWorkspaceProps {
   projects: WorktreeProjectSnapshot[];
+  workflowRuns?: readonly WorkflowRunState[];
+  nowMs?: number;
   generatedAt: string | null;
   stale?: boolean;
   snapshotVersion?: number;
@@ -1442,6 +1639,8 @@ export interface WorktreeTopologyWorkspaceProps {
 
 export const WorktreeTopologyWorkspace: React.FC<WorktreeTopologyWorkspaceProps> = ({
   projects,
+  workflowRuns = [],
+  nowMs,
   generatedAt,
   stale = false,
   snapshotVersion,
@@ -1455,7 +1654,11 @@ export const WorktreeTopologyWorkspace: React.FC<WorktreeTopologyWorkspaceProps>
   onRoomsUpdated,
   onNotice,
 }) => {
+  const [viewMode, setViewMode] = useState<WorktreeWorkspaceViewMode>("topology");
+  const [timeRange, setTimeRange] = useState<WorktreeTimeRange>("all");
   const [filter, setFilter] = useState<WorktreeTopologyFilter>("all");
+  const [timelineProjectSlug, setTimelineProjectSlug] = useState<string>("");
+  const [timelineKeyword, setTimelineKeyword] = useState<string>("");
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const nodeTriggerRef = useRef<SVGElement | null>(null);
   const closeDrawer = useCallback(() => {
@@ -1481,25 +1684,114 @@ export const WorktreeTopologyWorkspace: React.FC<WorktreeTopologyWorkspaceProps>
   }, [snapshotVersion, projects, generatedAt]);
 
   const diffRefreshToken = snapshotVersion !== undefined ? snapshotVersion : localRefreshSeq;
+  const effectiveNowMs = nowMs ?? Date.now();
 
-  const summary = useMemo(() => computeWorktreeSummaryCounts(projects), [projects]);
-  const filteredProjects = useMemo(
-    () => filterWorktreeProjects(projects, filter),
-    [projects, filter],
+  const runsById = useMemo(() => {
+    const map = new Map<string, WorkflowRunState>();
+    for (const run of workflowRuns) {
+      map.set(run.runId, run);
+    }
+    return map;
+  }, [workflowRuns]);
+
+  const snapshotMeta = useMemo<WorktreeTimelineSnapshotMeta>(
+    () => ({
+      loaded: Boolean(generatedAt) && !loading,
+      error,
+      stale,
+    }),
+    [generatedAt, loading, error, stale],
   );
 
-  // Resolve currently selected (project, item) from latest snapshot
+  const reconciledProjects = useMemo(
+    () => reconcileWorktreeProjectsWithRuns(projects, runsById),
+    [projects, runsById],
+  );
+
+  const availableMonths = useMemo(
+    () => extractAvailableWorktreeMonths(workflowRuns, reconciledProjects),
+    [workflowRuns, reconciledProjects],
+  );
+
+  const timeScopedProjects = useMemo(
+    () =>
+      filterWorktreeProjectsByTimeRange(
+        reconciledProjects,
+        timeRange,
+        effectiveNowMs,
+        runsById,
+      ),
+    [reconciledProjects, timeRange, effectiveNowMs, runsById],
+  );
+
+  const summary = useMemo(() => {
+    const scopedCounts = computeWorktreeSummaryCounts(timeScopedProjects);
+    let globalOrphans = 0;
+    for (const project of reconciledProjects) {
+      globalOrphans += project.orphans.length;
+    }
+    return {
+      ...scopedCounts,
+      orphans: globalOrphans,
+    };
+  }, [timeScopedProjects, reconciledProjects]);
+
+  const filteredProjects = useMemo(() => {
+    if (filter === "orphans") {
+      return filterWorktreeProjects(reconciledProjects, "orphans");
+    }
+    return filterWorktreeProjects(timeScopedProjects, filter);
+  }, [reconciledProjects, timeScopedProjects, filter]);
+
+  const timelineModel = useMemo(
+    () =>
+      buildWorktreeTimeline(
+        workflowRuns,
+        reconciledProjects,
+        {
+          range: timeRange,
+          projectSlug: timelineProjectSlug || undefined,
+          keyword: timelineKeyword || undefined,
+          isZh,
+          snapshotMeta,
+        },
+        effectiveNowMs,
+      ),
+    [
+      workflowRuns,
+      reconciledProjects,
+      timeRange,
+      timelineProjectSlug,
+      timelineKeyword,
+      isZh,
+      snapshotMeta,
+      effectiveNowMs,
+    ],
+  );
+
+  // Resolve currently selected (project, item) from latest reconciled time-scoped snapshot
   const selectedEntry = useMemo(() => {
     if (!selectedKey) return null;
-    for (const project of projects) {
+    for (const project of timeScopedProjects) {
       for (const item of project.items) {
         if (buildWorktreeNodeKey(project.projectRoot, item.runId, item.role) === selectedKey) {
-          return { project, item };
+          const run = runsById.get(item.runId);
+          return {
+            project,
+            item,
+            run,
+            runItems: project.items.filter((entry) => entry.runId === item.runId),
+            projectCovered: isWorktreeProjectCoveredBySnapshot(
+              run?.projectRoot ?? project.projectRoot,
+              reconciledProjects,
+              snapshotMeta,
+            ),
+          };
         }
       }
     }
     return null;
-  }, [projects, selectedKey]);
+  }, [timeScopedProjects, selectedKey, runsById, reconciledProjects, snapshotMeta]);
 
   useEffect(() => {
     if (selectedKey && !selectedEntry) {
@@ -1507,12 +1799,43 @@ export const WorktreeTopologyWorkspace: React.FC<WorktreeTopologyWorkspaceProps>
     }
   }, [selectedKey, selectedEntry, closeDrawer]);
 
+  const handleViewModeChange = useCallback(
+    (nextMode: WorktreeWorkspaceViewMode) => {
+      if (nextMode === viewMode) return;
+      closeDrawer();
+      setViewMode(nextMode);
+    },
+    [viewMode, closeDrawer],
+  );
+
+  const handleTimeRangeChange = useCallback(
+    (nextRange: WorktreeTimeRange) => {
+      closeDrawer();
+      setTimeRange(nextRange);
+    },
+    [closeDrawer],
+  );
+
   const handleCopy = useCallback(
     (text: string, label: string) => {
       void copyWorkflowText(text, label, isZh, onNotice);
     },
     [isZh, onNotice],
   );
+
+  const timeRangePresets: Array<{
+    id: "today" | "week" | "month" | "last30days" | "all";
+    label: string;
+  }> = [
+    { id: "today", label: isZh ? "今天" : "Today" },
+    { id: "week", label: isZh ? "本周" : "This Week" },
+    { id: "month", label: isZh ? "本月" : "This Month" },
+    { id: "last30days", label: isZh ? "近 30 天" : "Last 30d" },
+    { id: "all", label: isZh ? "全部时间" : "All Time" },
+  ];
+
+  const selectedMonthValue =
+    typeof timeRange === "object" && "month" in timeRange ? timeRange.month : "";
 
   const summaryPills: Array<{
     id: WorktreeTopologyFilter;
@@ -1567,58 +1890,157 @@ export const WorktreeTopologyWorkspace: React.FC<WorktreeTopologyWorkspaceProps>
 
   return (
     <div data-testid="worktree-topology-workspace" className="space-y-4">
-      {/* Top Summary & Filter Capsules */}
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-white p-3">
-        <div
-          role="group"
-          aria-label={isZh ? "Worktree 状态筛选" : "Filter worktrees"}
-          className="flex flex-wrap items-center gap-1.5"
-        >
-          {summaryPills.map((pill) => {
-            const active = filter === pill.id;
-            return (
-              <button
-                key={pill.id}
-                type="button"
-                data-testid={`worktree-filter-${pill.id}`}
-                aria-pressed={active}
-                onClick={() => setFilter(pill.id)}
-                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition ${
-                  active
-                    ? pill.activeClass
-                    : "border-slate-200 bg-white text-slate-600 hover:border-slate-300 hover:bg-slate-50"
-                }`}
-              >
-                <span>{pill.label}</span>
-                <span
-                  className={`rounded-full px-1.5 py-0.2 text-[10px] tabular-nums ${
-                    active ? "bg-white/20 text-white" : pill.badgeClass
+      {/* Unified Top Control Bar: View Switcher + Time Range Filter + Probe Status */}
+      <div className="space-y-2.5 rounded-xl border border-slate-200/80 bg-white p-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {/* Dual View Switcher */}
+          <div
+            role="group"
+            aria-label={isZh ? "Worktree 视图切换" : "Worktree view mode"}
+            className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[11.5px]"
+          >
+            <button
+              type="button"
+              data-testid="worktree-view-topology"
+              aria-pressed={viewMode === "topology"}
+              onClick={() => handleViewModeChange("topology")}
+              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition ${
+                viewMode === "topology"
+                  ? "bg-white text-slate-900 shadow-xs"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              <GitBranch className="h-3.5 w-3.5" />
+              <span>{isZh ? "分支拓扑" : "Topology"}</span>
+            </button>
+            <button
+              type="button"
+              data-testid="worktree-view-timeline"
+              aria-pressed={viewMode === "timeline"}
+              onClick={() => handleViewModeChange("timeline")}
+              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition ${
+                viewMode === "timeline"
+                  ? "bg-white text-slate-900 shadow-xs"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              <History className="h-3.5 w-3.5" />
+              <span>{isZh ? "时间线回顾" : "Timeline"}</span>
+            </button>
+          </div>
+
+          {/* Unified Time Range Selector */}
+          <div
+            role="group"
+            aria-label={isZh ? "时间范围筛选" : "Time range filter"}
+            className="flex flex-wrap items-center gap-1"
+          >
+            {timeRangePresets.map((preset) => {
+              const active = isWorktreeTimeRangeEqual(timeRange, preset.id);
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  data-testid={`worktree-time-${preset.id}`}
+                  aria-pressed={active}
+                  onClick={() => handleTimeRangeChange(preset.id)}
+                  className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition ${
+                    active
+                      ? "border-slate-900 bg-slate-900 text-white"
+                      : "border-slate-200 bg-white text-slate-600 hover:border-slate-300 hover:bg-slate-50"
                   }`}
                 >
-                  {pill.count}
-                </span>
-              </button>
-            );
-          })}
+                  {preset.label}
+                </button>
+              );
+            })}
+
+            {availableMonths.length > 0 && (
+              <select
+                data-testid="worktree-time-month-select"
+                aria-label={isZh ? "按月筛选" : "Filter by month"}
+                value={selectedMonthValue}
+                onChange={(e) => {
+                  const value = e.target.value;
+                  if (value) {
+                    handleTimeRangeChange({ month: value });
+                  } else {
+                    handleTimeRangeChange("all");
+                  }
+                }}
+                className={`h-6 rounded-full border px-2 text-[11px] font-medium outline-none transition ${
+                  selectedMonthValue
+                    ? "border-slate-900 bg-slate-900 text-white"
+                    : "border-slate-200 bg-white text-slate-600 hover:border-slate-300"
+                }`}
+              >
+                <option value="" className="bg-white text-slate-700">
+                  {isZh ? "按月快选" : "By Month"}
+                </option>
+                {availableMonths.map((month) => (
+                  <option key={month} value={month} className="bg-white text-slate-700">
+                    {month}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+
+          {/* Snapshot Status & Re-probe */}
+          <div className="flex items-center gap-2 text-[10.5px] text-slate-400">
+            {generatedAt && (
+              <span className="font-mono">
+                {isZh ? "快照" : "Snapshot"}: {generatedAt.slice(11, 19)}
+                {stale && (isZh ? " · 待刷新" : " · Refresh needed")}
+              </span>
+            )}
+            <button
+              type="button"
+              disabled={loading}
+              onClick={() => void onRetry()}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
+              <span>{isZh ? "重新体检" : "Re-probe"}</span>
+            </button>
+          </div>
         </div>
 
-        <div className="flex items-center gap-2 text-[10.5px] text-slate-400">
-          {generatedAt && (
-            <span className="font-mono">
-              {isZh ? "快照" : "Snapshot"}: {generatedAt.slice(11, 19)}
-              {stale && (isZh ? " · 待刷新" : " · Refresh needed")}
-            </span>
-          )}
-          <button
-            type="button"
-            disabled={loading}
-            onClick={() => void onRetry()}
-            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+        {/* Topology-only Health Status Filter Capsules */}
+        {viewMode === "topology" && (
+          <div
+            role="group"
+            aria-label={isZh ? "Worktree 状态筛选" : "Filter worktrees"}
+            className="flex flex-wrap items-center gap-1.5 border-t border-slate-100 pt-2"
           >
-            <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
-            <span>{isZh ? "重新体检" : "Re-probe"}</span>
-          </button>
-        </div>
+            {summaryPills.map((pill) => {
+              const active = filter === pill.id;
+              return (
+                <button
+                  key={pill.id}
+                  type="button"
+                  data-testid={`worktree-filter-${pill.id}`}
+                  aria-pressed={active}
+                  onClick={() => setFilter(pill.id)}
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition ${
+                    active
+                      ? pill.activeClass
+                      : "border-slate-200 bg-white text-slate-600 hover:border-slate-300 hover:bg-slate-50"
+                  }`}
+                >
+                  <span>{pill.label}</span>
+                  <span
+                    className={`rounded-full px-1.5 py-0.2 text-[10px] tabular-nums ${
+                      active ? "bg-white/20 text-white" : pill.badgeClass
+                    }`}
+                  >
+                    {pill.count}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* Error State */}
@@ -1640,8 +2062,44 @@ export const WorktreeTopologyWorkspace: React.FC<WorktreeTopologyWorkspaceProps>
         </div>
       )}
 
-      {/* Initial Loading State */}
-      {loading && projects.length === 0 ? (
+      {viewMode === "timeline" ? (
+        <WorktreeTimelineView
+          model={timelineModel}
+          range={timeRange}
+          projectSlugFilter={timelineProjectSlug}
+          keyword={timelineKeyword}
+          onProjectSlugFilterChange={setTimelineProjectSlug}
+          onKeywordChange={setTimelineKeyword}
+          onResetFilters={() => {
+            setTimeRange("all");
+            setTimelineProjectSlug("");
+            setTimelineKeyword("");
+          }}
+          nowMs={effectiveNowMs}
+          diffRefreshToken={diffRefreshToken}
+          retryingProbe={loading}
+          isZh={isZh}
+          onRetryProbe={onRetry}
+          onOpenStageSubRoom={onOpenStageSubRoom}
+          onOpenProjectRoom={onOpenProjectRoom}
+          onCopy={handleCopy}
+          onNotice={onNotice}
+          onRoomsUpdated={onRoomsUpdated}
+          onAfterMutation={onAfterMutation}
+          renderOrphanStrip={(proj, cleanupScope) => (
+            <WorktreeOrphanStrip
+              projectRoot={proj.projectRoot}
+              projectSlug={proj.projectSlug}
+              orphans={proj.orphans}
+              cleanupScope={cleanupScope}
+              isZh={isZh}
+              onCopy={handleCopy}
+              onNotice={onNotice}
+              onCleaned={onAfterMutation}
+            />
+          )}
+        />
+      ) : loading && projects.length === 0 ? (
         <div className="flex items-center justify-center gap-2 rounded-2xl border border-slate-200 bg-white px-6 py-14 text-xs text-slate-500">
           <Loader2 className="h-4 w-4 animate-spin text-sky-600" />
           <span>{isZh ? "正在扫描跨项目 Worktree 实时状态与分支拓扑…" : "Probing worktree topology…"}</span>
@@ -1650,26 +2108,57 @@ export const WorktreeTopologyWorkspace: React.FC<WorktreeTopologyWorkspaceProps>
         <div className="rounded-2xl border border-dashed border-slate-200 bg-white px-6 py-12 text-center">
           <FolderGit2 className="mx-auto h-9 w-9 text-slate-300" />
           <div className="mt-3 text-[13.5px] font-semibold text-slate-700">
-            {isZh ? "暂无受管项目的 Worktree 记录" : "No managed project worktrees"}
+            {isZh ? "暂无受管项目的活跃 Worktree 记录" : "No active managed project worktrees"}
           </div>
           <div className="mx-auto mt-1 max-w-md text-[12px] text-slate-400">
             {isZh
               ? "当工作流启用独立 git worktree 执行前后端并行开发时，分支拓扑与实时体检将在此呈现。"
               : "Worktree topology appears here once workflows use isolated git worktrees."}
           </div>
+          {workflowRuns.length > 0 && (
+            <button
+              type="button"
+              onClick={() => handleViewModeChange("timeline")}
+              className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <History className="h-3.5 w-3.5" />
+              <span>{isZh ? "查看时间线历史归档" : "View timeline archive"}</span>
+            </button>
+          )}
         </div>
       ) : filteredProjects.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-slate-200 bg-white px-6 py-10 text-center">
           <div className="text-[13px] font-semibold text-slate-700">
-            {isZh ? "当前筛选条件下暂无匹配的 Worktree 节点" : "No worktrees match this filter"}
+            {timeRange !== "all"
+              ? isZh
+                ? `${formatWorktreeTimeRangeLabel(timeRange, isZh)} 内暂无匹配的活跃 Worktree 节点`
+                : `No active worktrees match ${formatWorktreeTimeRangeLabel(timeRange, isZh)}`
+              : isZh
+                ? "当前筛选条件下暂无匹配的 Worktree 节点"
+                : "No worktrees match this filter"}
           </div>
-          <button
-            type="button"
-            onClick={() => setFilter("all")}
-            className="mt-3 rounded-lg border border-slate-200 bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
-          >
-            {isZh ? "显示全部节点" : "Show all"}
-          </button>
+          <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setFilter("all");
+                setTimeRange("all");
+              }}
+              className="rounded-lg border border-slate-200 bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              {isZh ? "显示全部节点" : "Show all"}
+            </button>
+            {workflowRuns.length > 0 && (
+              <button
+                type="button"
+                onClick={() => handleViewModeChange("timeline")}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+              >
+                <History className="h-3.5 w-3.5" />
+                <span>{isZh ? "切换时间线查看已归档记录" : "View archived in timeline"}</span>
+              </button>
+            )}
+          </div>
         </div>
       ) : (
         <div className="space-y-4">
@@ -1776,6 +2265,11 @@ export const WorktreeTopologyWorkspace: React.FC<WorktreeTopologyWorkspaceProps>
             <WorktreeNodeDetailDrawer
               project={selectedEntry.project}
               item={selectedEntry.item}
+              run={selectedEntry.run}
+              runItems={selectedEntry.runItems}
+              snapshotMeta={snapshotMeta}
+              projectCovered={selectedEntry.projectCovered}
+              nowMs={effectiveNowMs}
               diffRefreshToken={diffRefreshToken}
               retryingProbe={loading}
               isZh={isZh}
@@ -1783,6 +2277,15 @@ export const WorktreeTopologyWorkspace: React.FC<WorktreeTopologyWorkspaceProps>
               onRetryProbe={onRetry}
               onOpenStageSubRoom={onOpenStageSubRoom}
               onOpenProjectRoom={onOpenProjectRoom}
+              onSelectRoleItem={(targetItem) => {
+                setSelectedKey(
+                  buildWorktreeNodeKey(
+                    selectedEntry.project.projectRoot,
+                    targetItem.runId,
+                    targetItem.role,
+                  ),
+                );
+              }}
               onCopy={handleCopy}
               onNotice={onNotice}
               onRoomsUpdated={onRoomsUpdated}

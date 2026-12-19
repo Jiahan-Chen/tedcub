@@ -1124,6 +1124,8 @@ export const WorkflowOverviewStage = React.memo(function WorkflowOverviewStage({
           {activeView === "worktrees" ? (
             <WorktreeTopologyWorkspace
               projects={worktreeOverview?.projects ?? []}
+              workflowRuns={workflowRuns}
+              nowMs={nowMs}
               generatedAt={worktreeOverview?.generatedAt ?? null}
               stale={worktreeOverviewStale}
               snapshotVersion={worktreeSnapshotVersion}
