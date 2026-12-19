@@ -72,11 +72,17 @@ elif [ -f "$ROOT_DIR/docs/assets/tedcub-icon.png" ]; then
   cp "$ROOT_DIR/docs/assets/tedcub-icon.png" "$DIST_DIR/tedcub-icon.png"
 fi
 
+printf -v QUOTED_ROOT_DIR '%q' "$ROOT_DIR"
 cat > "$DIST_DIR/Tedcub" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 SELF_DIR="\$(cd "\$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
-export TEDCUB_PROTOTYPE_DIR="\${TEDCUB_PROTOTYPE_DIR:-$ROOT_DIR}"
+DEFAULT_PROTOTYPE_DIR=$QUOTED_ROOT_DIR
+export TEDCUB_PROTOTYPE_DIR="\${TEDCUB_PROTOTYPE_DIR:-\$DEFAULT_PROTOTYPE_DIR}"
+SRC_SHELL="\$TEDCUB_PROTOTYPE_DIR/shells/linux/tedcub_linux_shell.py"
+if [ "\${TEDCUB_LINUX_SHELL_USE_DIST:-0}" != "1" ] && [ -f "\$SRC_SHELL" ]; then
+  exec python3 "\$SRC_SHELL" "\$@"
+fi
 exec python3 "\$SELF_DIR/tedcub_linux_shell.py" "\$@"
 EOF
 chmod +x "$DIST_DIR/Tedcub"

@@ -6,7 +6,8 @@
 
 - **操作系统**：Linux Desktop（X11 / Wayland，如 Ubuntu 22.04 / 24.04 / 26.04）
 - **Node.js**：**22+**（内置 `node:sqlite`）
-- **系统桌面库**（Ubuntu 桌面默认已包含）：`python3`、`python3-gi`、`gir1.2-gtk-3.0`、`gir1.2-webkit2-4.1`（兼容 `4.0`）
+- **Python**：**3.10+**
+- **系统桌面库**（Ubuntu 桌面默认已包含）：`python3-gi`、`gir1.2-gtk-3.0`、`gir1.2-webkit2-4.1`（兼容 `4.0`）
 
 ## 快速构建与启动
 
@@ -29,6 +30,11 @@ bash shells/linux/build-app.sh --skip-js
 - **`tedcub.desktop`**：XDG 桌面快捷方式（可按需复制到 `~/.local/share/applications/tedcub.desktop` 加入应用启动器）
 - **`start-tedcub-web.sh`**：浏览器模式快捷启动脚本
 
+启动器默认执行 `TEDCUB_PROTOTYPE_DIR` 下的 `shells/linux/tedcub_linux_shell.py`。
+源码文件缺失或设置 `TEDCUB_LINUX_SHELL_USE_DIST=1` 时，启动器执行随包分发的副本。
+已有桌面快捷方式首次升级时，在仓库根目录运行一次 `bash shells/linux/build-app.sh --skip-js`，
+然后关闭并重新打开桌面窗口。之后的源码改动在下次打开窗口时生效。
+
 ## 原生桌面能力
 
 - **`window.TedcubNativeShell` 桥接**：
@@ -48,8 +54,14 @@ bash shells/linux/build-app.sh --skip-js
 | `TEDCUB_DATA_DIR` | 聊天数据库（SQLite）与附件目录 | 若存在 `<root>/../data` 则复用，否则 `~/.local/share/tedcub/data` |
 | `TEDCUB_NODE_BIN` | 指定 `node` 可执行文件绝对路径 | 自动从 `PATH` 与常见路径查找 |
 | `TEDCUB_PROTOTYPE_DIR` | 指定 Tedcub 仓库根目录 | 自动定位 |
+| `TEDCUB_LINUX_SHELL_USE_DIST` | 启动器设为 `1` 时强制使用打包的桌面壳 | `0` |
 | `TEDCUB_APP_URL` | 自定义加载地址（如连接 Vite 开发服） | `http://127.0.0.1:<PORT>/` |
 | `TEDCUB_DEVTOOLS` | 设为 `1` 开启 WebKit Inspector（`F12` / `Ctrl+Shift+I`） | 关闭 |
 
 - **核心服务日志**：`~/.local/state/tedcub/logs/core.log`
 - **桌面壳日志**：`~/.local/state/tedcub/logs/shell.log`
+
+设置 `XDG_STATE_HOME` 时，日志写入 `$XDG_STATE_HOME/tedcub/logs/`。
+`shell.log` 中的 `Linux shell entry=` 记录实际执行路径、版本和构建号。打包副本与源码存在代码差异时，
+日志会提示重新构建。其他端口和非入口资源加载失败时，Tedcub 不会显示核心连接重试页。
+主文档加载失败时，WebKit 可能显示自己的默认错误页。
