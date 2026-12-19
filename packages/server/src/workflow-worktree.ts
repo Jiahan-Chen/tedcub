@@ -9,9 +9,10 @@ import { sanitizeProjectSlug } from "./workflow-store.js";
 import { contractChangedFiles, readWorkflowGit, safeWorktreePath, workflowPathAllowed } from "./workflow-contract.js";
 
 import {
-  canonicalProjectPath, cleanupConfirmationRequired, cleanupTargetChanged, forbiddenWorktreePath,
-  gitCommit, gitCount, gitMainRef, gitProbeFailed, gitStatus, gitWorktreeRegistrations,
+  canonicalProjectPath, cleanupConfirmationRequired, cleanupTargetChanged, forbiddenWorktreePath, GIT_DIFF_FLAGS,
+  gitCommit, gitCount, gitMainRef, gitProbeFailed, gitStatus, gitWorktreeRegistrations, isPathInside,
   managedWorktreePath, probeWorktreeGit, verifyLinkedWorktree, verifyWorktreeTopLevel, WorktreeRequestError,
+  worktreePathsOverlap, type GitWorktreeRegistration,
 } from "./workflow-worktree-git.js";
 
 const execFileAsync = promisify(execFile);
@@ -278,6 +279,7 @@ export interface WorktreeSafetyItem {
   directory: { dev: number; ino: number } | null;
   identity: string;
   fingerprint: string;
+  recheckForRemoval?: () => Promise<() => Promise<void>>;
 }
 
 interface CleanupTargetSnapshot {
@@ -288,6 +290,12 @@ interface CleanupTargetSnapshot {
 
 export class WorktreeCleanupConfirmations {
   private readonly pending = new Map<string, CleanupTargetSnapshot & { expiresAt: number }>();
+
+  constructor(
+    readonly getDeniedPaths: () => string[] = () => [],
+    readonly canReclaimParent: (root: string, parent: string, registrations: GitWorktreeRegistration[]) => boolean =
+      (_root, parent, registrations) => !registrations.some((record) => worktreePathsOverlap(parent, record.path)),
+  ) {}
 
   authorize(target: CleanupTargetSnapshot, force: boolean, hasRisk: boolean, confirmationId?: string):
     { authorized: true } | { authorized: false; confirmationId: string } {
@@ -310,6 +318,141 @@ export class WorktreeCleanupConfirmations {
   }
 }
 
+export function managedRoleParent(base: string, slug: string, target: string): string | undefined {
+  const parent = path.dirname(target);
+  if (["backend", "frontend"].includes(path.basename(target)) && path.basename(parent).startsWith("wf_") &&
+      path.dirname(parent) === path.join(base, slug)) return parent;
+}
+
+export function removeEmptyWorktreeDir(
+  base: string, slug: string, root: string, target: string, identity: Pick<fs.Stats, "dev" | "ino">,
+): boolean {
+  try {
+    const current = fs.lstatSync(target, { throwIfNoEntry: false });
+    if (!current?.isDirectory() || current.dev !== identity.dev || current.ino !== identity.ino ||
+        !managedWorktreePath(base, slug, root, target) || fs.readdirSync(target).length) return false;
+    fs.rmdirSync(target);
+    return true;
+  } catch (error) {
+    if (["ENOENT", "ENOTEMPTY", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return false;
+    throw error;
+  }
+}
+
+async function captureArchiveSummary(
+  root: string, worktree: WorkflowWorktreeInfo, getDeniedPaths: () => string[],
+): Promise<NonNullable<WorkflowWorktreeInfo["archiveSummary"]>> {
+  const hasBase = /^[a-f0-9]{40,64}$/.test(worktree.baseCommit);
+  const [head, changes] = await Promise.allSettled([
+    gitCommit(worktree.path, "HEAD"),
+    (async () => {
+      if (!hasBase) throw gitProbeFailed();
+      const [tracked, untracked] = await Promise.all([
+        probeWorktreeGit(worktree.path, "diff", ...GIT_DIFF_FLAGS, "--name-only", "-z", worktree.baseCommit, "--"),
+        probeWorktreeGit(worktree.path, "ls-files", "--others", "--exclude-standard", "-z"),
+      ]);
+      const allowed = workflowPathAllowed([worktree.path, root], getDeniedPaths());
+      return [...new Set((tracked + untracked).split("\0").filter(Boolean))].sort().filter((file) => {
+        if (!allowed(file)) return false;
+        try { safeWorktreePath(worktree.path, file); return true; } catch { return false; }
+      });
+    })(),
+  ]);
+  const summary: NonNullable<WorkflowWorktreeInfo["archiveSummary"]> = {};
+  if (head.status === "fulfilled") {
+    summary.headCommit = head.value;
+    summary.aheadCount = hasBase ? await gitCount(worktree.path, `${worktree.baseCommit}..${head.value.hash}`).catch(() => null) : null;
+  }
+  if (changes.status === "fulfilled") {
+    summary.changedFileCount = changes.value.length;
+    summary.changedFilesSample = changes.value.slice(0, 30);
+  }
+  return summary;
+}
+
+function cleanupFileVersion(stat: fs.BigIntStats | null): string | null {
+  return stat && [stat.dev, stat.ino, stat.mode, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+}
+
+function isMissingPath(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
+async function cleanupFileVersions(root: string, rootStat: fs.BigIntStats, status: string[]) {
+  const hash = createHash("sha256");
+  const deadline = performance.now() + 5_000;
+  const versions = new Map([[root, cleanupFileVersion(rootStat)]]);
+  const record = async (file: string, mayBeDeleted = false): Promise<void> => {
+    if (performance.now() > deadline) throw cleanupTargetChanged();
+    const stat = await fs.promises.lstat(file, { bigint: true }).catch((error: unknown) => {
+      if (mayBeDeleted && isMissingPath(error)) return null;
+      throw error;
+    });
+    const relative = path.relative(root, file);
+    const version = cleanupFileVersion(stat);
+    if (versions.has(file) && versions.get(file) !== version) throw cleanupTargetChanged();
+    versions.set(file, version);
+    hash.update(JSON.stringify([relative, version]));
+    if (!stat) return;
+
+    const parent = path.dirname(file);
+    if (await fs.promises.realpath(parent) !== parent) throw cleanupTargetChanged();
+    for (let dir = parent; !versions.has(dir); dir = path.dirname(dir)) {
+      const directory = await fs.promises.lstat(dir, { bigint: true });
+      if (!directory.isDirectory()) throw cleanupTargetChanged();
+      versions.set(dir, cleanupFileVersion(directory));
+    }
+    // Ignored directories and dirty submodules may be reported as a single path.
+    if (stat.isDirectory()) {
+      if (await fs.promises.realpath(file) !== file) throw cleanupTargetChanged();
+      for (const entry of (await fs.promises.readdir(file)).sort()) await record(path.join(file, entry));
+    }
+  };
+
+  try {
+    for (const entry of status) {
+      const relative = entry.slice(3).replace(/\/$/, "");
+      const file = path.resolve(root, relative);
+      if (entry[2] !== " " || entry.includes("\uFFFD") || !isPathInside(root, file) ||
+          path.relative(root, file).split(path.sep).join("/") !== relative) throw cleanupTargetChanged();
+      await record(file, entry.slice(0, 2).includes("D"));
+    }
+  } catch {
+    throw cleanupTargetChanged();
+  }
+
+  const BATCH_SIZE = 256;
+  const assertUnchanged = async () => {
+    // Batch lstat calls to avoid blocking the event loop on large worktrees.
+    const deadline = performance.now() + 5_000;
+    let batch: Array<[string, string | null]> = [];
+    for (const entry of versions) {
+      batch.push(entry);
+      if (batch.length >= BATCH_SIZE) {
+        await processBatch(batch, deadline);
+        batch = [];
+      }
+    }
+    if (batch.length > 0) await processBatch(batch, deadline);
+  };
+  async function processBatch(entries: Array<[string, string | null]>, deadline: number): Promise<void> {
+    for (const [file, version] of entries) {
+      if (performance.now() > deadline) throw cleanupTargetChanged();
+      let current = null;
+      try {
+        current = cleanupFileVersion(fs.lstatSync(file, { bigint: true }));
+      } catch (error) {
+        if (!isMissingPath(error)) throw cleanupTargetChanged();
+      }
+      if (current !== version) throw cleanupTargetChanged();
+    }
+    // Yield to the event loop after each batch.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+  return { fingerprint: hash.digest("hex"), assertUnchanged };
+}
+
 export async function inspectWorktreeSafety(
   projectRoot: string,
   role: WorktreeRole,
@@ -319,7 +462,7 @@ export async function inspectWorktreeSafety(
   await verifyWorktreeTopLevel(root);
   const registered = (await gitWorktreeRegistrations(root))
     .find((record) => record.path === wt.path && !record.bare && record.path !== root);
-  const stat = fs.lstatSync(wt.path, { throwIfNoEntry: false });
+  const stat = fs.lstatSync(wt.path, { bigint: true, throwIfNoEntry: false });
   if (!stat && !registered) {
     const identity = JSON.stringify([role, wt.path, wt.branch, null]);
     return {
@@ -337,14 +480,36 @@ export async function inspectWorktreeSafety(
     gitStatus(wt.path, true),
     gitCommit(root, main.ref),
   ]);
-  const unmergedCommits = await gitCount(root, `${mainHead.hash}..${registered.head}`);
-  const directory = { dev: stat.dev, ino: stat.ino };
+  const hasStagedChanges = status.some((entry) => ![" ", "?", "!"].includes(entry[0]));
+  const readStaged = () => hasStagedChanges ? probeWorktreeGit(wt.path, "ls-files", "--stage", "-z") : "";
+  const [unmergedCommits, staged] = await Promise.all([
+    gitCount(root, `${mainHead.hash}..${registered.head}`),
+    readStaged(),
+  ]);
+  status.sort();
+  const files = await cleanupFileVersions(wt.path, stat, status);
+  const directory = { dev: Number(stat.dev), ino: Number(stat.ino) };
   const identity = JSON.stringify([role, wt.path, directory, registered.branch]);
   const fingerprint = createHash("sha256").update(JSON.stringify([
-    identity, registered.head, main.ref, mainHead.hash, status.sort(),
-  ])).digest("hex");
+    identity, registered.head, main.ref, mainHead.hash, status, files.fingerprint,
+  ])).update(staged).digest("hex");
+  const recheckForRemoval = async () => {
+    try {
+      // Git also reports new changes outside the directories visited by the scan.
+      const [latestStatus, latestStaged, registrations, latestMain] = await Promise.all([
+        gitStatus(wt.path, true), readStaged(), gitWorktreeRegistrations(root), gitCommit(root, main.ref),
+      ]);
+      const latest = registrations.find((record) => record.path === wt.path);
+      if (!latest || latest.locked || latest.head !== registered.head || latest.branch !== registered.branch ||
+          latestMain.hash !== mainHead.hash || latestStaged !== staged || latestStatus.length !== status.length ||
+          latestStatus.sort().some((entry, index) => entry !== status[index])) throw cleanupTargetChanged();
+    } catch {
+      throw cleanupTargetChanged();
+    }
+    return files.assertUnchanged;
+  };
   return { role, path: wt.path, branch: wt.branch, exists: true, hasUncommittedChanges: status.length > 0,
-    unmergedCommits, directory, identity, fingerprint };
+    unmergedCommits, directory, identity, fingerprint, recheckForRemoval };
 }
 
 export async function cleanupWorktreesForRun(
@@ -360,6 +525,7 @@ export async function cleanupWorktreesForRun(
   const root = canonicalProjectPath(run.projectRoot);
   const base = options.worktreeBaseDir ?? resolveDefaultWorktreeBaseDir();
   const removedRoles: WorktreeRole[] = [];
+  const parents = new Map<string, fs.Stats>();
 
   const check = async (role: WorktreeRole, worktree: WorkflowWorktreeInfo) => {
     if (!managedWorktreePath(base, run.projectSlug, root, worktree.path, true)) throw forbiddenWorktreePath();
@@ -392,30 +558,54 @@ export async function cleanupWorktreesForRun(
 
     for (const [index, { role, worktree }] of active.entries()) {
       const previous = safety[index];
-      // A successful first removal is retained if the remaining worktree needs a new confirmation.
-      const current = index === 0 ? previous : await check(role, worktree);
-      if (current.identity !== previous.identity) throw cleanupTargetChanged();
-      if (current.fingerprint !== previous.fingerprint) authorize([current], true);
+      const verify = (current: WorktreeSafetyItem) => {
+        if (current.identity !== previous.identity) throw cleanupTargetChanged();
+        if (current.fingerprint !== previous.fingerprint) authorize([current, ...safety.slice(index + 1)], true);
+      };
+      if (index > 0) verify(await check(role, worktree));
+      const parent = managedRoleParent(base, run.projectSlug, worktree.path);
+      const parentIdentity = parent ? fs.lstatSync(parent, { throwIfNoEntry: false }) : undefined;
+      const archive = previous.exists ? await captureArchiveSummary(root, worktree, options.confirmations.getDeniedPaths) : undefined;
+      const current = await check(role, worktree);
+      verify(current);
 
+      const assertUnchanged = await current.recheckForRemoval?.();
       const stat = fs.lstatSync(worktree.path, { throwIfNoEntry: false });
       if (current.directory) {
-        if (!stat || stat.dev !== current.directory.dev || stat.ino !== current.directory.ino ||
+        if (!assertUnchanged || !stat || stat.dev !== current.directory.dev || stat.ino !== current.directory.ino ||
             !managedWorktreePath(base, run.projectSlug, root, worktree.path)) throw cleanupTargetChanged();
+        await assertUnchanged();
         try {
           await probeWorktreeGit(root, "worktree", "remove", ...(current.hasUncommittedChanges ? ["--force"] : []), "--", worktree.path);
         } catch (error) {
           if (error instanceof WorktreeRequestError && error.status === 504) throw error;
           throw new WorktreeRequestError(500, "CLEANUP_FAILED", `无法移除 ${role} 工作树，请刷新并核对状态。`);
         }
+        worktree.cleanedAt = new Date().toISOString();
+        worktree.archiveSummary = { ...archive, mergedIntoMain: current.unmergedCommits === 0 };
       } else if (stat) {
         throw cleanupTargetChanged();
       }
       worktree.status = "cleaned";
       removedRoles.push(role);
+      if (parent && parentIdentity?.isDirectory()) parents.set(parent, parentIdentity);
     }
 
     return { removedRoles };
   } catch (error) {
     return { removedRoles, failure: error instanceof WorktreeRequestError ? error : gitProbeFailed() };
+  } finally {
+    for (const [parent, identity] of parents) {
+      try {
+        if (fs.readdirSync(parent).length) continue;
+        const registrations = await gitWorktreeRegistrations(root);
+        if (!options.confirmations.canReclaimParent(root, parent, registrations)) continue;
+        removeEmptyWorktreeDir(base, run.projectSlug, root, parent, identity);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+          console.warn(`[WorkflowWorktree] Could not reclaim empty directory for ${run.runId}.`);
+        }
+      }
+    }
   }
 }

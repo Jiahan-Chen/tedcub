@@ -158,6 +158,16 @@ export function mountWorkflowWorktreeRoutes(app: Hono, health: WorkflowWorktreeH
     try { return c.json(await health.diff(c.req.param("runId"), c.req.param("role"), c.req.query("file"))); }
     catch (error) { return worktreeError(c, error); }
   });
+  app.post("/api/workflows/worktrees/cleanup-empty-dirs", async (c) => {
+    c.header("Cache-Control", "no-store");
+    try {
+      const body: unknown = await c.req.json().catch(() => undefined);
+      if (!body || typeof body !== "object" || Object.keys(body).length !== 1 || !("projectRoot" in body)) {
+        throw invalidWorktreeArgument("请求体仅接受 projectRoot。");
+      }
+      return c.json(await health.cleanupEmptyDirs(body.projectRoot));
+    } catch (error) { return worktreeError(c, error); }
+  });
   app.post("/api/workflows/worktrees/cleanup-orphan", async (c) => {
     c.header("Cache-Control", "no-store");
     try {

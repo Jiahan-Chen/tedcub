@@ -488,6 +488,8 @@ export class WorkflowRunner {
       }
     }
     this.watchProfilesFile();
+    void Promise.resolve().then(() => this.worktreeHealth.reconcileTerminalWorktrees((run) => this.persistRun(run)))
+      .catch((error) => console.warn("[WorkflowRunner] Worktree reconciliation failed", error));
   }
 
   private watchProfilesFile(): void {

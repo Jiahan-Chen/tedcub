@@ -1113,6 +1113,14 @@ export interface WorkflowWorktreeInfo {
   baseCommit: string;
   status: "active" | "cleaned" | "skipped";
   skipReason?: string;
+  cleanedAt?: string;
+  archiveSummary?: {
+    headCommit?: CommitInfo | null;
+    aheadCount?: number | null;
+    changedFileCount?: number;
+    changedFilesSample?: string[];
+    mergedIntoMain?: boolean;
+  };
 }
 
 export interface WorkflowFinalReviewState {
@@ -1310,6 +1318,9 @@ export interface WorktreeItem {
   proposalId?: string;
   projectRoomId: string;
   runStatus: WorkflowRunStatus;
+  runCreatedAt: string;
+  runUpdatedAt: string;
+  finalizedAt?: string | null;
   stageSubRoomId: string | null;
   role: WorktreeRole;
   branch: string;
