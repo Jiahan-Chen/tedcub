@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { LlmCatalog, normalizeAgyModels, parseModelMetadata } from "./llm-catalog.js";
 import { resolveAgyModel, splitAgyModel } from "@chat-sop/sop-kernel";
 
@@ -14,6 +18,106 @@ test("Antigravity legacy selections round-trip and only advertised variants are 
   assert.equal(resolveAgyModel("gemini-4-neon", "xhigh", ids), ids[1]);
   assert.equal(resolveAgyModel("gemini-4-neon-high", undefined, ids), ids[0]);
   assert.equal(resolveAgyModel("unlisted-custom", undefined, ids), "unlisted-custom");
+});
+
+test("Antigravity catalog keeps official names and uses the shared effort levels", () => {
+  const [helium, deepseek, named, neon, carbon, ultra] = normalizeAgyModels([
+    { id: "gemini-helium-high", displayName: "Gemini Helium (High)" },
+    { id: "gemini-helium-xhigh", displayName: "Gemini Helium (XHigh)" },
+    { id: "gemini-helium-low", displayName: "Gemini Helium (Low)" },
+    { id: "gemini-helium-medium", displayName: "Gemini Helium (Medium)" },
+    { id: "deepseek-r2-high", displayName: "DeepSeek R2 (High)" },
+    { id: "my-new-codename-medium", displayName: "Codename X (High)" },
+    { id: "gemini-pro-orchestrator-neon", displayName: "Orchestrator (Neon)" },
+    { id: "external-carbon", displayName: "Orchestrator (Carbon)" },
+    { id: "extended-model-ultra", displayName: "Extended (ULTRA)" },
+  ]);
+  assert.equal(helium.displayName, "Gemini Helium");
+  assert.deepEqual(helium.effortLevels, ["low", "medium", "high", "xhigh"]);
+  assert.equal(helium.rawModelId, "gemini-helium-medium");
+  assert.equal(deepseek.displayName, "DeepSeek R2");
+  assert.equal(deepseek.providerGroup, "agy-3p");
+  assert.equal(named.displayName, "Codename X (High)");
+  assert.equal(neon.displayName, "Orchestrator (Neon)");
+  assert.equal(carbon.displayName, "Orchestrator (Carbon)");
+  assert.equal(carbon.providerGroup, "agy-gemini");
+  assert.equal(ultra.displayName, "Extended");
+  assert.deepEqual(ultra.effortLevels, ["ultra"]);
+  assert.equal(resolveAgyModel("extended-model", "ultra", []), "extended-model-ultra");
+});
+
+test("Antigravity catalog awaits startup discovery and a cached ordinary request cannot swallow refresh", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "tedcub-catalog-test-"));
+  const bin = join(home, "agy");
+  const calls = join(home, "calls");
+  const output = join(home, "models.tsv");
+  const release = join(home, "release");
+  const env = { HOME: process.env.HOME, AGY_CLI_BIN: process.env.AGY_CLI_BIN };
+  t.after(() => {
+    for (const [key, value] of Object.entries(env)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(home, { recursive: true, force: true });
+  });
+  process.env.HOME = home;
+  process.env.AGY_CLI_BIN = bin;
+  writeFileSync(bin, `#!/bin/sh
+[ "$1" = models ] || exit 1
+printf 'models\\n' >> "$HOME/calls"
+while [ ! -f "$HOME/release" ]; do sleep 0.01; done
+exec cat "$HOME/models.tsv"
+`, { mode: 0o700 });
+  const module = {
+    id: "gemini-cli" as const, enabled: true, available: true,
+    models: ["obsolete-preset"], defaultModel: "gemini-pro-orchestrator-argon",
+  };
+  const catalog = new LlmCatalog();
+  writeFileSync(output, "gemini-helium-high\tGemini Helium (High)\n");
+  catalog.prewarmAgy([module]);
+  for (let attempt = 0; attempt < 300 && !existsSync(calls); attempt++) await delay(10);
+  const launchedBeforeRequest = existsSync(calls);
+  let settled = false;
+  const initial = catalog.get(module).then((value) => { settled = true; return value; });
+  const refreshDuringWarmup = catalog.get(module, undefined, true);
+  try {
+    assert.ok(launchedBeforeRequest, "warmup must launch the CLI before the first request");
+    await delay(20);
+    assert.equal(settled, false);
+  } finally {
+    writeFileSync(release, "");
+    await Promise.allSettled([initial, refreshDuringWarmup]);
+  }
+  const first = await initial;
+  assert.equal(await refreshDuringWarmup, first);
+  assert.equal(first.source, "live");
+  assert.equal(first.stale, false);
+  assert.deepEqual(first.models.map(({ id, displayName }) => [id, displayName]), [["gemini-helium", "Gemini Helium"]]);
+  assert.equal(readFileSync(calls, "utf8"), "models\n");
+
+  const anotherCatalog = new LlmCatalog();
+  writeFileSync(output, "new-vendor-ultra\tNew Vendor (Ultra)\n");
+  const ordinary = anotherCatalog.get(module);
+  const [old, refreshed, concurrent] = await Promise.all([
+    ordinary,
+    anotherCatalog.get(module, undefined, true),
+    anotherCatalog.get(module, undefined, true),
+  ]);
+  assert.equal(old.models[0].id, "gemini-helium");
+  assert.equal(refreshed, concurrent);
+  assert.deepEqual(refreshed.models.map(({ id, displayName }) => [id, displayName]), [["new-vendor", "New Vendor"]]);
+  assert.equal(await anotherCatalog.get(module), refreshed);
+  assert.equal(readFileSync(calls, "utf8"), "models\nmodels\n");
+  const snapshot = JSON.parse(readFileSync(join(home, ".tedcub", "cache", "agy-models-snapshot.json"), "utf8"));
+  assert.deepEqual(snapshot.models, [{ id: "new-vendor-ultra", displayName: "New Vendor (Ultra)" }]);
+
+  writeFileSync(output, "");
+  const fallback = await anotherCatalog.get(module, undefined, true);
+  assert.deepEqual(fallback, { ...refreshed, stale: true });
+  assert.equal(anotherCatalog.peek(module.id, module.defaultModel), undefined);
+  assert.equal(readFileSync(calls, "utf8"), "models\nmodels\nmodels\n");
 });
 
 test("model metadata preserves explicit empty levels and Codex extended efforts", () => {

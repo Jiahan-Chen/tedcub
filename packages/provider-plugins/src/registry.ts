@@ -1,26 +1,15 @@
 import type { ProviderPluginDescriptor, ProviderPluginId } from "./types.js";
 
+// Offline fallback for a new install without a successful Antigravity discovery.
 export const AGY_PLUGIN_PRESET_MODELS = [
   "gemini-4-hydrogen-xhigh",
   "gemini-4-hydrogen-high",
   "gemini-4-hydrogen-medium",
   "gemini-4-hydrogen-low",
-  "gemini-4-neon-xhigh",
-  "gemini-4-neon-high",
-  "gemini-4-neon-medium",
-  "gemini-4-neon-low",
-  "gemini-4-carbon-high",
-  "gemini-4-carbon-medium",
-  "gemini-4-carbon-low",
-  "gemini-pro-orchestrator",
-  "gemini-pro-orchestrator-neon",
-  "gemini-pro-orchestrator-argon",
-  "claude-opus-5-5-high",
-  "claude-opus-5-5-medium",
-  "claude-opus-5-5-low",
-  "claude-sonnet-5-5-high",
-  "claude-sonnet-5-5-medium",
-  "claude-sonnet-5-5-low",
+  "gemini-helium-xhigh",
+  "gemini-helium-high",
+  "gemini-helium-medium",
+  "gemini-helium-low",
 ];
 
 export const CLAUDE_CLI_PRESET_MODELS = [

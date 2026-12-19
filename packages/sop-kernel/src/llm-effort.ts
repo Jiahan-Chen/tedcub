@@ -9,8 +9,11 @@ export function isThinkingEffort(value: unknown): value is ThinkingEffort {
 }
 
 export function splitAgyModel(model: string): { model: string; effort?: ThinkingEffort } {
-  const match = /^(.+)-(low|medium|high|xhigh)$/.exec(model);
-  return match && isThinkingEffort(match[2]) ? { model: match[1], effort: match[2] } : { model };
+  const separator = model.lastIndexOf("-");
+  const effort = model.slice(separator + 1);
+  return separator > 0 && isThinkingEffort(effort)
+    ? { model: model.slice(0, separator), effort }
+    : { model };
 }
 
 export function resolveAgyModel(model: string, effort: ThinkingEffort | undefined, ids: string[]): string {
@@ -25,5 +28,5 @@ export function resolveAgyModel(model: string, effort: ThinkingEffort | undefine
   });
   return variants.find((id) => id.endsWith("-medium"))
     ?? THINKING_EFFORTS.map((level) => `${legacy.model}-${level}`).find((id) => variants.includes(id))
-    ?? (desired && /-(low|medium|high|xhigh)$/.test(desired) ? desired : model);
+    ?? (isThinkingEffort(selectedEffort) ? `${legacy.model}-${selectedEffort}` : model);
 }
