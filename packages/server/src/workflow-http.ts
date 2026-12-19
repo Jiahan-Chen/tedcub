@@ -154,8 +154,17 @@ export function mountWorkflowFinalizeRoute(
       if (cleanup) return worktreeError(c, invalidWorktreeArgument("force 必须为布尔值。"));
       return c.json({ ok: false, error: "force must be a boolean" }, 400);
     }
-    if (cleanup && confirmationId !== undefined && typeof confirmationId !== "string") {
-      return worktreeError(c, invalidWorktreeArgument("confirmationId 必须为字符串。"));
+    const validLegacyText = (value: unknown, limit: number) =>
+      value === undefined || (typeof value === "string" && value.length <= limit && !value.includes("\0"));
+    if (!validLegacyText(instruction, 4000)) {
+      return invalid("instruction 必须为长度不超过 4000 且不含 NUL 的字符串。");
+    }
+    if (action === "request_changes" && !(typeof instruction === "string" && instruction.trim())) {
+      return invalid("追加返修必须在 instruction 中写明修改要求。");
+    }
+    if (cleanup && confirmationId !== undefined &&
+        (typeof confirmationId !== "string" || confirmationId.includes("\0"))) {
+      return worktreeError(c, invalidWorktreeArgument("confirmationId 必须为不含 NUL 的字符串。"));
     }
     return respond({
       runId, action,

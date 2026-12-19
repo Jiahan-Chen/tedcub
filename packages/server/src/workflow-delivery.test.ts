@@ -336,6 +336,12 @@ test("the mounted finalize route forwards seven actions and rejects invalid deli
     { action: "mark_merged", summary: "x".repeat(4001) },
     { action: "mark_merged", summary: "bad\0text" },
     { action: "mark_discarded", runId: "spoofed" },
+    { action: "request_changes" },
+    { action: "request_changes", instruction: "" },
+    { action: "request_changes", instruction: 42 },
+    { action: "request_changes", instruction: "bad\0text" },
+    { action: "cleanup_worktrees", confirmationId: "bad\0text" },
+    { action: "mark_done", instruction: 42 },
   ]) {
     const response = await app.request(finalizePath("path_run"), post(payload));
     assert.equal(response.status, 400, JSON.stringify(payload).slice(0, 90));
