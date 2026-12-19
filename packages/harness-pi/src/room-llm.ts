@@ -14,7 +14,7 @@ export function publicLlmSelection<T extends RoomLlm>(selection: T): T {
 
 export function providerSupportsRoomEffort(mode: ProviderPluginId, effort: ThinkingEffort): boolean {
   if (mode === "claude-cli") return ["low", "medium", "high", "xhigh", "max"].includes(effort);
-  if (mode === "gemini-cli") return ["low", "medium", "high", "xhigh"].includes(effort);
+  if (mode === "gemini-cli") return isThinkingEffort(effort);
   return mode === "codex-cli" || mode === "openai-compatible";
 }
 

@@ -4,8 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { Hono } from "hono";
-import { ChatSopEngine } from "@chat-sop/harness-pi";
-import { SopKernel, type VirtualRoom } from "@chat-sop/sop-kernel";
+import { ChatSopEngine, parseAgyModelsTsv, providerSupportsRoomEffort } from "@chat-sop/harness-pi";
+import { SopKernel, THINKING_EFFORTS, type VirtualRoom } from "@chat-sop/sop-kernel";
+import { normalizeAgyModels } from "./llm-catalog.js";
 import { mountRoomCreationRoutes } from "./room-creation.js";
 
 const mimo = { mode: "openai-compatible", model: "xiaomi/mimo-v2.6-pro" };
@@ -13,7 +14,11 @@ const override = { mode: "gemini-cli", model: "gemini-4-neon-xhigh" };
 const normalizedOverride = { mode: "gemini-cli", model: "gemini-4-neon", effort: "xhigh" };
 const options = { rolloverSoftTokenLimit: 12000, rolloverWindowTurns: 8 };
 
-function setup(t: TestContext) {
+function setup(
+  t: TestContext,
+  effortSupported: Parameters<typeof mountRoomCreationRoutes>[1]["effortSupported"] =
+    (mode, _model, effort) => mode === "gemini-cli" && effort === "xhigh",
+) {
   const dataDir = mkdtempSync(join(tmpdir(), "tedcub-room-default-llm-"));
   const kernel = new SopKernel({ dataDir, ...options });
   t.after(() => {
@@ -27,7 +32,7 @@ function setup(t: TestContext) {
     kernel,
     authManager: engine.authManager,
     emitRoomUpdated: (room) => emitted.push(room),
-    effortSupported: (mode, _model, effort) => mode === "gemini-cli" && effort === "xhigh",
+    effortSupported,
   });
 
   const persona = (name: string) => kernel.createPersona({ name, role: "Fixture", systemPrompt: "Fixture" });
@@ -200,4 +205,43 @@ test("room and group requests support overrides and null, and reject invalid sel
   assert.equal((await create("/api/rooms", 201)).preferredLlm, undefined);
   assert.equal((await create("/api/groups", 201, { personaIds: [persona("Global group").id] })).preferredLlm, undefined);
   assert.equal((await post("/api/groups", { personaIds: [] })).status, 400);
+});
+
+test("room creation stores advertised Antigravity efforts from both selection formats", async (t) => {
+  const rows = THINKING_EFFORTS.map((effort) => `new-model-${effort}\tNew Model (${effort})`);
+  const catalog = normalizeAgyModels(parseAgyModelsTsv([...rows, "high-only-high\tHigh Only (High)"].join("\n")));
+  const { dataDir, kernel, post, create } = setup(t, (mode, model, effort) => {
+    const advertised = catalog.find(({ id }) => id === model);
+    return providerSupportsRoomEffort(mode, effort) && (!advertised || advertised.effortLevels.includes(effort));
+  });
+  const mode = "gemini-cli";
+  const count = kernel.listRooms().length;
+  for (const selection of [
+    { mode, model: "high-only", effort: "ultra" },
+    { mode, model: "high-only-ultra" },
+    { mode, model: "new-model", effort: "invalid" },
+  ]) {
+    const result = await post("/api/rooms", { preferredLlm: selection });
+    assert.equal(result.status, 400);
+    assert.deepEqual(await result.json(), { error: "Invalid preferredLlm.effort" });
+  }
+  assert.equal(kernel.listRooms().length, count);
+
+  const created = [];
+  for (const effort of THINKING_EFFORTS) {
+    const preference = { mode, model: "new-model", effort };
+    for (const selection of [preference, { mode, model: `new-model-${effort}` }]) {
+      const room = await create("/api/rooms", 201, { preferredLlm: selection });
+      assert.deepEqual(room.preferredLlm, preference);
+      created.push({ id: room.id, preference });
+    }
+  }
+  const reloaded = new SopKernel({ dataDir, ...options });
+  try {
+    for (const { id, preference } of created) {
+      assert.deepEqual(reloaded.getRoom(id)?.preferredLlm, preference);
+    }
+  } finally {
+    reloaded.dispose();
+  }
 });

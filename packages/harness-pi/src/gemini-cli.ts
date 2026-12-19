@@ -1,7 +1,9 @@
 import { execFile, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import type {
   AppLocale,
   ExecutionStep,
@@ -353,81 +355,157 @@ export function findAgyCliBinary(): string {
 }
 
 const AGY_MODELS_CACHE_TTL_MS = 15 * 60_000;
-let cachedDiscoveredAgyModels: string[] = [];
-let agyModelsLastRefreshedAt = 0;
-let agyModelsRefreshInFlight: Promise<void> | null = null;
+const AGY_MODELS_RETRY_DELAY_MS = 30_000;
 
-/**
- * Parses model IDs from `agy models` stdout while stripping spinner / ANSI lines.
- */
-export function parseAgyModelsOutput(stdout: string): string[] {
-  if (!stdout) return [];
-  const cleaned = stdout.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").replace(/\r/g, "\n");
-  const ids: string[] = [];
-  const seen = new Set<string>();
-  for (const rawLine of cleaned.split("\n")) {
-    const line = rawLine.trim();
-    if (!line || /fetching available models/i.test(line)) continue;
-    const token = line.split(/\s+/)[0] || "";
-    if (/^(?:gemini|claude|gpt|o\d)[a-z0-9._-]*$/i.test(token) && !seen.has(token)) {
-      seen.add(token);
-      ids.push(token);
-    }
+export interface AgyDiscoveredModel {
+  id: string;
+  displayName?: string;
+}
+
+interface AgyModelDiscoveryResult {
+  models: AgyDiscoveredModel[];
+  stale: boolean;
+}
+
+interface AgyModelDiscoveryOptions {
+  force?: boolean;
+  timeoutMs?: number;
+}
+
+let cachedAgyModels: AgyModelDiscoveryResult = { models: [], stale: false };
+let agyModelsLastSuccessAt = 0;
+let agyModelsLastAttemptAt = 0;
+let agyModelsInFlight: Promise<AgyModelDiscoveryResult> | undefined;
+
+function validateAgyModel(id: unknown, displayName: unknown): AgyDiscoveredModel | undefined {
+  if (typeof id !== "string" || id.length > 128 || /[^a-z0-9._/:-]/i.test(id) || !/[a-z0-9]/i.test(id)) return;
+  if (typeof displayName === "string" && displayName.length <= 100 && !/[^\p{L}\p{N}\p{M}_ .+:/()-]/u.test(displayName)
+    && !/(?:sk-|bearer |token[: ])/i.test(displayName) && displayName.trim()) {
+    return { id, displayName: displayName.trim() };
   }
-  return ids;
+  return { id };
 }
 
-function triggerBackgroundAgyModelsRefresh(): void {
-  if (agyModelsRefreshInFlight) return;
-  const now = Date.now();
-  if (now - agyModelsLastRefreshedAt < AGY_MODELS_CACHE_TTL_MS) return;
-  const bin = findAgyCliBinary();
-  if (!path.isAbsolute(bin) || !fs.existsSync(bin)) return;
-  // Skip background `models` spawn when AGY_CLI_BIN points to a custom test stub (prevents race with mock state sequences).
-  if (Boolean(process.env.AGY_CLI_BIN) && path.basename(bin) !== "agy") return;
+export function parseAgyModelsTsv(stdout: string): AgyDiscoveredModel[] {
+  const models = new Map<string, AgyDiscoveredModel>();
+  for (const line of stripVTControlCharacters(stdout).split(/\r\n?|\n/)) {
+    const columns = line.includes("\t") ? line.split("\t") : line.split(/ {2,}/);
+    if (columns.length !== 2) continue;
+    const model = validateAgyModel(columns[0], columns[1]);
+    if (model && !models.has(model.id)) models.set(model.id, model);
+  }
+  return [...models.values()];
+}
 
-  agyModelsLastRefreshedAt = now;
-  agyModelsRefreshInFlight = new Promise<void>((resolve) => {
-    const launch = resolvePlatformSpawn(bin, ["models"]);
-    execFile(
-      launch.command,
-      launch.args,
-      {
-        timeout: 12_000,
-        maxBuffer: 512 * 1024,
-        shell: launch.shell,
-        windowsHide: true,
-        env: { ...process.env, NO_COLOR: "1" },
-      },
-      (err, stdout) => {
-        if (!err && stdout) {
-          const parsed = parseAgyModelsOutput(stdout);
-          if (parsed.length > 0) {
-            cachedDiscoveredAgyModels = parsed;
-          }
-        }
-        agyModelsRefreshInFlight = null;
-        resolve();
-      },
-    );
+export function parseAgyModelsOutput(stdout: string): string[] {
+  return parseAgyModelsTsv(stdout).map(({ id }) => id);
+}
+
+async function readAgyModelsSnapshot(file: string): Promise<AgyDiscoveredModel[]> {
+  try {
+    const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+    const handle = await fs.promises.open(file, O_RDONLY | (O_NOFOLLOW ?? 0) | (O_NONBLOCK ?? 0));
+    let snapshot: { updatedAt?: unknown; models?: unknown };
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.size > 4 * 1024 * 1024) return [];
+      snapshot = JSON.parse(await handle.readFile("utf8"));
+    } finally {
+      await handle.close();
+    }
+    if (typeof snapshot?.updatedAt !== "string" || !Number.isFinite(Date.parse(snapshot.updatedAt))
+      || new Date(snapshot.updatedAt).toISOString() !== snapshot.updatedAt || !Array.isArray(snapshot.models)) return [];
+    const models = new Map<string, AgyDiscoveredModel>();
+    for (const row of snapshot.models) {
+      const model = validateAgyModel(row?.id, row?.displayName);
+      if (!model) return [];
+      if (!models.has(model.id)) models.set(model.id, model);
+    }
+    return [...models.values()];
+  } catch {
+    return [];
+  }
+}
+
+async function writeAgyModelsSnapshot(file: string, models: AgyDiscoveredModel[], updatedAt: number): Promise<void> {
+  await fs.promises.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+  const temp = `${file}.${randomUUID()}.tmp`;
+  const handle = await fs.promises.open(temp, "wx", 0o600);
+  try {
+    try {
+      await handle.writeFile(JSON.stringify({ updatedAt: new Date(updatedAt).toISOString(), models }));
+    } finally {
+      await handle.close();
+    }
+    await fs.promises.rename(temp, file);
+  } catch (error) {
+    await fs.promises.unlink(temp).catch(() => {});
+    throw error;
+  }
+}
+
+async function queryAgyModels(timeoutMs = 12_000): Promise<AgyDiscoveredModel[]> {
+  const launch = resolvePlatformSpawn(findAgyCliBinary(), ["models"]);
+  const stdout = await new Promise<string>((resolve, reject) => {
+    execFile(launch.command, launch.args, {
+      timeout: Number.isInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 2 ** 31 - 1 ? timeoutMs : 12_000,
+      killSignal: "SIGKILL",
+      maxBuffer: 512 * 1024,
+      shell: launch.shell,
+      windowsVerbatimArguments: launch.windowsVerbatimArguments,
+      windowsHide: true,
+      env: { ...process.env, NO_COLOR: "1" },
+    }, (error, output) => {
+      if (error) reject(error);
+      else resolve(output);
+    });
   });
+  return parseAgyModelsTsv(stdout);
 }
 
-/**
- * Non-blocking model list for Antigravity CLI (`agy`): immediately returns full preset list
- * merged with any live models discovered asynchronously via `agy models`.
- */
+export function discoverAgyModelsWithStatus(options: AgyModelDiscoveryOptions = {}): Promise<AgyModelDiscoveryResult> {
+  if (agyModelsInFlight) return agyModelsInFlight;
+  if (!options.force && !cachedAgyModels.stale && cachedAgyModels.models.length
+    && Date.now() - agyModelsLastSuccessAt < AGY_MODELS_CACHE_TTL_MS) return Promise.resolve(cachedAgyModels);
+
+  const file = path.join(os.homedir(), ".tedcub", "cache", "agy-models-snapshot.json");
+  agyModelsInFlight = queryAgyModels(options.timeoutMs).catch(() => []).then(async (models) => {
+    if (models.length) {
+      agyModelsLastSuccessAt = Date.now();
+      cachedAgyModels = { models, stale: false };
+      await writeAgyModelsSnapshot(file, models, agyModelsLastSuccessAt).catch(() => {});
+    } else {
+      const fallback = cachedAgyModels.models.length ? cachedAgyModels.models : await readAgyModelsSnapshot(file);
+      cachedAgyModels = { models: fallback, stale: fallback.length > 0 };
+    }
+    return cachedAgyModels;
+  }).finally(() => {
+    agyModelsLastAttemptAt = Date.now();
+    agyModelsInFlight = undefined;
+  });
+  return agyModelsInFlight;
+}
+
+export async function discoverAgyModels(options?: AgyModelDiscoveryOptions): Promise<AgyDiscoveredModel[]> {
+  return (await discoverAgyModelsWithStatus(options)).models;
+}
+
+export function canPrewarmAgyModels(): boolean {
+  // Custom CLI test stubs must only run on explicit discovery requests.
+  const override = process.env.AGY_CLI_BIN;
+  return !override || /^agy(?:\.exe|\.cmd|\.bat|\.com)?$/i.test(path.basename(override));
+}
+
 export function getDiscoveredAgyModels(): string[] {
-  triggerBackgroundAgyModelsRefresh();
-  return [...cachedDiscoveredAgyModels];
+  if (!agyModelsInFlight && Date.now() - agyModelsLastAttemptAt >= AGY_MODELS_RETRY_DELAY_MS && canPrewarmAgyModels()) {
+    void discoverAgyModelsWithStatus().catch(() => {});
+  }
+  return cachedAgyModels.models.map(({ id }) => id);
 }
 
 export function getAgyCliModels(): string[] {
-  triggerBackgroundAgyModelsRefresh();
-  if (cachedDiscoveredAgyModels.length === 0) {
-    return AGY_CLI_PRESET_MODELS;
-  }
-  return Array.from(new Set([...AGY_CLI_PRESET_MODELS, ...cachedDiscoveredAgyModels]));
+  const models = getDiscoveredAgyModels();
+  return models.length ? models : AGY_CLI_PRESET_MODELS;
 }
 
 export function formatToolTitle(toolName: string, detail?: string): string {

@@ -380,6 +380,7 @@ engine
   .then(({ changed, modules }) => {
     const persistedModules = engine.getPersistedModulesSnapshot();
     llmCatalog.prewarmOpenAiCompatible(modules, persistedModules["openai-compatible"]);
+    llmCatalog.prewarmAgy(modules);
     const cfg = engine.getLlmPublicConfig();
     const fbCfg = engine.getPersistedFallbackConfig();
     const enabledNames = modules
@@ -4479,7 +4480,7 @@ app.post("/api/config/llm", async (c) => {
   const effort = body.effort === null ? undefined : body.effort ?? legacy?.effort;
   const current = engine.getLlmPublicConfig();
   const modelForValidation = model ?? current.model;
-  if (body.effort != null && (!isThinkingEffort(effort)
+  if (effort != null && (!isThinkingEffort(effort)
     || !effortSupported(mode, modelForValidation, effort, mode === "openai-compatible" ? baseUrl : undefined))) {
     return c.json({ error: "Invalid effort" }, 400);
   }

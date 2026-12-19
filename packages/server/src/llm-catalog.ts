@@ -2,8 +2,11 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { THINKING_EFFORTS, isThinkingEffort, splitAgyModel, type ThinkingEffort } from "@chat-sop/sop-kernel";
-import type { ProviderModulePublicState } from "@chat-sop/provider-plugins";
-import { getDiscoveredAgyModels, listClaudeModels, listCodexModels, resolveExternalCliBinary } from "@chat-sop/harness-pi";
+import { AGY_PLUGIN_PRESET_MODELS, type ProviderModulePublicState } from "@chat-sop/provider-plugins";
+import {
+  canPrewarmAgyModels, discoverAgyModelsWithStatus, listClaudeModels, listCodexModels,
+  resolveExternalCliBinary, type AgyDiscoveredModel,
+} from "@chat-sop/harness-pi";
 
 export interface CatalogModel {
   id: string;
@@ -28,11 +31,23 @@ function plainModel(id: string): CatalogModel {
   return { id, displayName: id, supportsReasoning: false, effortLevels: [] };
 }
 
-export function normalizeAgyModels(ids: string[]): CatalogModel[] {
+const AGY_GEMINI_FAMILY = /^(?:gemini|orchestrator)(?:$|[\s_.:/(-])/i;
+
+export function normalizeAgyModels(models: ReadonlyArray<string | AgyDiscoveredModel>): CatalogModel[] {
   const result = new Map<string, CatalogModel>();
-  for (const id of ids) {
+  for (const item of models) {
+    const { id, displayName } = typeof item === "string" ? { id: item, displayName: undefined } : item;
     const { model, effort } = splitAgyModel(id);
-    const entry = result.get(model) ?? { ...plainModel(model), providerGroup: model.startsWith("gemini") ? "agy-gemini" : "agy-3p" };
+    const entry = result.get(model) ?? { ...plainModel(model), providerGroup: "agy-3p" };
+    const effortLabel = effort && `(${effort})`;
+    if (displayName && (entry.displayName === model || !effort)) {
+      entry.displayName = effortLabel && displayName.toLowerCase().endsWith(effortLabel)
+        ? displayName.slice(0, -effortLabel.length).trimEnd() || model
+        : displayName;
+    }
+    if (AGY_GEMINI_FAMILY.test(model) || (displayName && AGY_GEMINI_FAMILY.test(displayName))) {
+      entry.providerGroup = "agy-gemini";
+    }
     if (effort) {
       entry.effortModelMap ??= {};
       entry.effortModelMap[effort] = id;
@@ -85,8 +100,8 @@ const CODEX_EFFORTS: ThinkingEffort[] = ["low", "medium", "high", "xhigh"];
 const CLAUDE_EFFORTS: ThinkingEffort[] = ["low", "medium", "high", "max"];
 
 function presetModels(module: ProviderModulePublicState): CatalogModel[] {
+  if (module.id === "gemini-cli") return normalizeAgyModels(AGY_PLUGIN_PRESET_MODELS);
   const ids = [...new Set([...module.models, module.defaultModel].filter(Boolean))];
-  if (module.id === "gemini-cli") return normalizeAgyModels(ids);
   const effortLevels = module.id === "claude-cli" ? CLAUDE_EFFORTS : module.id === "codex-cli" ? CODEX_EFFORTS : [];
   return ids.map((id) => ({
     ...plainModel(id), effortLevels,
@@ -94,29 +109,51 @@ function presetModels(module: ProviderModulePublicState): CatalogModel[] {
   }));
 }
 
-type CatalogResult = { models: CatalogModel[]; source: "live" | "preset" };
+type CatalogResult = { models: CatalogModel[]; source: "live" | "preset"; stale?: boolean };
 type CatalogProviderConfig = { baseUrl?: string; apiKey?: string };
 
 export class LlmCatalog {
   private cache = new Map<string, { baseUrl: string; expiresAt: number; value: CatalogResult; liveIds: Set<string> }>();
-  private pending = new Map<string, { baseUrl: string; promise: Promise<CatalogResult> }>();
+  private pending = new Map<string, {
+    baseUrl: string;
+    promise: Promise<CatalogResult>;
+    agyDiscovery?: ReturnType<typeof discoverAgyModelsWithStatus>;
+    refresh: boolean;
+  }>();
 
   prewarmOpenAiCompatible(modules: ProviderModulePublicState[], config?: CatalogProviderConfig): void {
     const module = modules.find((m) => m.id === "openai-compatible" && m.enabled && m.available);
     if (module) void this.get(module, config).catch(() => {});
   }
 
+  prewarmAgy(modules: ProviderModulePublicState[]): void {
+    const module = modules.find((m) => m.id === "gemini-cli" && m.enabled && m.available);
+    if (module && canPrewarmAgyModels()) void this.get(module).catch(() => {});
+  }
+
   async get(module: ProviderModulePublicState, config?: CatalogProviderConfig, refresh = false) {
     const baseUrl = config?.baseUrl ?? module.baseUrl ?? "";
+    const isAgy = module.id === "gemini-cli";
+    const pending = this.pending.get(module.id);
+    if (isAgy && pending?.baseUrl === baseUrl && (!refresh || pending.refresh)) return pending.promise;
     const cached = this.cache.get(module.id);
     if (!refresh && cached?.baseUrl === baseUrl && cached.expiresAt > Date.now()) return cached.value;
-    const pending = this.pending.get(module.id);
-    if (pending?.baseUrl === baseUrl) return pending.promise;
+    const agyDiscovery = isAgy ? discoverAgyModelsWithStatus({ force: refresh }) : undefined;
+    // An ordinary request can be resolving from the harness cache. Only share it with a
+    // forced request when both are actually waiting for the same CLI call.
+    if (pending?.baseUrl === baseUrl && pending.agyDiscovery === agyDiscovery) return pending.promise;
+    const discovery = agyDiscovery
+      ? agyDiscovery.then(({ models, stale }) => ({ models: normalizeAgyModels(models), stale }))
+      : this.discover(module, baseUrl, config?.apiKey, refresh).then((models) => ({ models, stale: undefined }));
     let liveIds = new Set<string>();
-    const promise = this.discover(module, baseUrl, config?.apiKey, refresh)
-      .catch(() => [])
-      .then((models): CatalogResult => {
+    const promise = discovery
+      .catch(() => ({ models: [], stale: undefined }))
+      .then(({ models, stale }): CatalogResult => {
         if (!models.length) return { models: presetModels(module), source: "preset" };
+        if (isAgy) {
+          liveIds = new Set(models.map(({ id }) => id));
+          return { models, source: "live", stale };
+        }
         const live = new Map(models.map((model) => [model.id, model]));
         liveIds = new Set(live.keys());
         for (const preset of presetModels(module)) {
@@ -127,13 +164,13 @@ export class LlmCatalog {
       .then((value) => {
         if (this.pending.get(module.id)?.promise === promise) {
           this.cache.set(module.id, {
-            baseUrl, expiresAt: Date.now() + (value.source === "live" ? 300_000 : 30_000), value, liveIds,
+            baseUrl, expiresAt: Date.now() + (value.source === "live" && !value.stale ? 300_000 : 30_000), value, liveIds,
           });
           this.pending.delete(module.id);
         }
         return value;
       });
-    this.pending.set(module.id, { baseUrl, promise });
+    this.pending.set(module.id, { baseUrl, promise, agyDiscovery, refresh });
     return promise;
   }
 
@@ -146,7 +183,6 @@ export class LlmCatalog {
   }
 
   private async discover(module: ProviderModulePublicState, endpoint: string, key?: string, refresh = false) {
-    if (module.id === "gemini-cli") return normalizeAgyModels(getDiscoveredAgyModels());
     if (module.id === "codex-cli") {
       const root = process.env.CODEX_HOME?.trim() || join(homedir(), ".codex");
       const cached = await readFile(join(root, "models_cache.json"), "utf8")
