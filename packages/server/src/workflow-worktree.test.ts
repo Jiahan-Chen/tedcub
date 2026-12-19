@@ -5,7 +5,9 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import test, { type TestContext } from "node:test";
+import { Hono } from "hono";
 import { SopKernel, type WorkflowRunState } from "@chat-sop/sop-kernel";
+import { mountWorkflowWorktreeRoutes } from "./workflow-http.js";
 import { WorkflowRunner, type WorkflowRunnerDeps } from "./workflow-runner.js";
 import { WorkflowRunStore } from "./workflow-store.js";
 import { WorktreeRequestError } from "./workflow-worktree-git.js";
@@ -85,6 +87,16 @@ async function orphanConfirmation(cleaning: Promise<unknown>): Promise<string> {
   return confirmationId;
 }
 
+function duringIgnoredDirectoryScan(t: TestContext, directory: string, visit: number, change: () => void) {
+  const readdir = fs.promises.readdir;
+  let visits = 0;
+  t.mock.method(fs.promises, "readdir", async (...args: Parameters<typeof readdir>) => {
+    // The tracked modification sorts before the ignored directory in the safety scan.
+    if (args[0] === directory && ++visits === visit) change();
+    return Reflect.apply(readdir, fs.promises, args);
+  });
+}
+
 test("cleanup confirmations are independent, scope-bound, expiring and single-use", (t) => {
   const confirmations = new WorktreeCleanupConfirmations();
   const targetKey = JSON.stringify(["run", "/repo", "wf_A"]);
@@ -158,6 +170,125 @@ test("registered cleanup rejects tokenless force and an old window after a secon
   assert.ok(!fs.existsSync(backend) && !fs.existsSync(frontend));
 });
 
+test("run cleanup requires fresh confirmation after an equal-length rewrite of a modified file", async (t) => {
+  const { run, clean, git } = await finalReviewFixture(t);
+  const backend = run.worktrees.backend!.path;
+  const file = path.join(backend, "normal.txt");
+  fs.writeFileSync(file, "first!\n");
+  const first = await clean();
+  assert.ok(first.confirmationId);
+  const before = await git(backend, "status", "--porcelain");
+  fs.writeFileSync(file, "later!\n");
+  assert.equal(await git(backend, "status", "--porcelain"), before);
+
+  const stale = await clean(true, first.confirmationId);
+  assert.equal(stale.statusCode, 409);
+  assert.equal(stale.code, "CONFIRMATION_REQUIRED");
+  assert.ok(stale.confirmationId && stale.confirmationId !== first.confirmationId);
+  assert.equal(fs.readFileSync(file, "utf8"), "later!\n");
+  assert.equal((await clean(true, stale.confirmationId)).ok, true);
+});
+
+test("Git orphan cleanup requires fresh confirmation after an equal-length rewrite of an untracked file", async (t) => {
+  const f = await fixture(t);
+  const orphan = await f.create("wf_orphan_rewrite", "backend");
+  f.runs.push({ projectRoot: f.projectRoot, projectSlug: "project", status: "done", worktrees: {} } as WorkflowRunState);
+  const file = path.join(orphan.path, "notes.txt");
+  fs.writeFileSync(file, "first\n");
+  const clean = (confirmationId?: string) =>
+    f.health.cleanupOrphan(f.projectRoot, orphan.path, Boolean(confirmationId), confirmationId);
+  const first = await orphanConfirmation(clean());
+  const before = await f.git(orphan.path, "status", "--porcelain");
+  fs.writeFileSync(file, "later\n");
+  assert.equal(await f.git(orphan.path, "status", "--porcelain"), before);
+
+  const fresh = await orphanConfirmation(clean(first));
+  assert.notEqual(fresh, first);
+  assert.equal(fs.readFileSync(file, "utf8"), "later\n");
+  assert.equal((await clean(fresh)).ok, true);
+});
+
+test("run cleanup rejects changes to an already scanned file during the final scan", async (t) => {
+  const { run, clean, git, projectRoot } = await finalReviewFixture(t);
+  const backend = run.worktrees.backend!.path;
+  const file = path.join(backend, "normal.txt");
+  const ignored = path.join(backend, "local-cache");
+  fs.appendFileSync(path.join(projectRoot, ".git", "info", "exclude"), "\n/local-cache/\n");
+  fs.mkdirSync(ignored);
+  fs.writeFileSync(path.join(ignored, "output"), "ignored\n");
+  fs.writeFileSync(file, "first!\n");
+  const first = await clean();
+  assert.ok(first.confirmationId);
+
+  // The forced request scans once to consume the token and again before removal.
+  duringIgnoredDirectoryScan(t, ignored, 2, () => fs.writeFileSync(file, "later!\n"));
+  const result = await clean(true, first.confirmationId);
+  assert.equal(result.statusCode, 409);
+  assert.equal(result.code, "TARGET_CHANGED");
+  assert.equal(fs.readFileSync(file, "utf8"), "later!\n");
+  assert.ok((await git(projectRoot, "worktree", "list", "--porcelain")).includes(backend));
+});
+
+for (const change of ["rewrite", "new path"] as const) {
+  test(`Git orphan cleanup rejects a ${change} during the final scan`, async (t) => {
+    const f = await fixture(t);
+    const orphan = await f.create("wf_orphan_scan", "backend");
+    f.runs.push({ projectRoot: f.projectRoot, projectSlug: "project", status: "done", worktrees: {} } as WorkflowRunState);
+    const ignored = path.join(orphan.path, "local-cache");
+    const otherDir = path.join(orphan.path, "quiet", "nested");
+    const file = path.join(orphan.path, "normal.txt");
+    const changedFile = change === "rewrite" ? file : path.join(otherDir, "new.txt");
+    fs.appendFileSync(path.join(f.projectRoot, ".git", "info", "exclude"), "\n/local-cache/\n");
+    fs.mkdirSync(ignored);
+    fs.mkdirSync(otherDir, { recursive: true });
+    fs.writeFileSync(path.join(ignored, "output"), "ignored\n");
+    fs.writeFileSync(file, "first!\n");
+    const clean = (confirmationId?: string) =>
+      f.health.cleanupOrphan(f.projectRoot, orphan.path, Boolean(confirmationId), confirmationId);
+    const first = await orphanConfirmation(clean());
+
+    duringIgnoredDirectoryScan(t, ignored, 1, () => fs.writeFileSync(changedFile, "later!\n"));
+    await assert.rejects(clean(first), { status: 409, code: "TARGET_CHANGED" });
+    assert.equal(fs.readFileSync(changedFile, "utf8"), "later!\n");
+    assert.ok((await f.git(f.projectRoot, "worktree", "list", "--porcelain")).includes(orphan.path));
+    assert.notEqual(await orphanConfirmation(clean(first)), first);
+  });
+}
+
+test("Git orphan confirmation also tracks staged versions and files inside ignored directories", async (t) => {
+  const f = await fixture(t);
+  const orphan = await f.create("wf_orphan_versions", "backend");
+  f.runs.push({ projectRoot: f.projectRoot, projectSlug: "project", status: "done", worktrees: {} } as WorkflowRunState);
+  const source = path.join(f.root, "stage-source");
+  const stage = async (content: string) => {
+    fs.writeFileSync(source, content);
+    const blob = await f.git(orphan.path, "hash-object", "-w", source);
+    await f.git(orphan.path, "update-index", "--cacheinfo", "100644", blob, "normal.txt");
+  };
+  const clean = (confirmationId?: string) =>
+    f.health.cleanupOrphan(f.projectRoot, orphan.path, Boolean(confirmationId), confirmationId);
+  fs.appendFileSync(path.join(f.projectRoot, ".git", "info", "exclude"), "\n/local-cache/\n");
+  fs.mkdirSync(path.join(orphan.path, "local-cache"));
+  const ignored = path.join(orphan.path, "local-cache", "output");
+  fs.writeFileSync(ignored, "first\n");
+  await stage("stage A\n");
+  const first = await orphanConfirmation(clean());
+  const status = () => f.git(orphan.path, "status", "--porcelain", "--ignored=matching", "--untracked-files=all");
+  const before = await status();
+  assert.ok(before.includes("!! local-cache/"));
+
+  await stage("stage B\n");
+  assert.equal(await status(), before);
+  const afterStage = await orphanConfirmation(clean(first));
+  assert.notEqual(afterStage, first);
+  fs.writeFileSync(ignored, "later\n");
+  assert.equal(await status(), before);
+  const afterIgnored = await orphanConfirmation(clean(afterStage));
+  assert.notEqual(afterIgnored, afterStage);
+  assert.equal(fs.readFileSync(ignored, "utf8"), "later\n");
+  assert.equal((await clean(afterIgnored)).ok, true);
+});
+
 test("failed removal consumes its ID and partial cleanup confirms only the remaining role", async (t) => {
   const { run, clean, root, dataDir } = await finalReviewFixture(t);
   const backend = run.worktrees.backend!.path;
@@ -209,10 +340,13 @@ process.exit(result.status ?? 1);
   const store = new WorkflowRunStore(dataDir);
   const persisted = store.loadRun(run.projectSlug, run.runId);
   assert.equal(persisted?.worktrees.backend?.status, "cleaned");
+  assert.ok(persisted?.worktrees.backend?.cleanedAt);
+  assert.deepEqual(persisted.worktrees.backend.archiveSummary?.changedFilesSample, ["first.txt"]);
   assert.equal(persisted?.worktrees.frontend?.status, "active");
   assert.ok(!fs.readFileSync(store.getRunFilePath(run.projectSlug, run.runId), "utf8").includes(partial.confirmationId));
   assert.equal((await clean(true, retry.confirmationId)).code, "CONFIRMATION_REQUIRED");
   assert.equal((await clean(true, partial.confirmationId)).ok, true);
+  assert.equal(fs.existsSync(path.dirname(backend)), false);
   assert.ok(!fs.existsSync(frontend));
 });
 
@@ -385,8 +519,51 @@ test("done status requires verified merge ancestry and clean content", async (t)
   assert.equal((await item()).aheadCount, 1);
   assert.equal((await item()).behindMainCount, 1);
   await f.git(f.projectRoot, "worktree", "remove", "--", backend.path);
-  assert.equal((await item()).healthState, "missing_dir");
-  assert.equal((await item()).dirtyCount, null);
+  assert.deepEqual((await f.health.details(run.runId)).items, []);
+});
+
+test("worktree health distinguishes terminal double absence from real missing directories", async (t) => {
+  const f = await fixture(t);
+  const backend = await f.create("wf_absent", "backend");
+  const run = {
+    runId: "wf_absent", projectSlug: "project", projectRoomId: "room_absent", projectRoot: f.projectRoot,
+    task: "终态校准", status: "done", worktrees: { backend, frontend: null }, stages: {},
+    createdAt: "2026-12-01T00:00:00.000Z", updatedAt: "2026-12-19T00:00:00.000Z",
+    finalReview: { finalizedAt: "2026-12-18T00:00:00.000Z" },
+  } as WorkflowRunState;
+  f.runs.push(run);
+  const read = async () => (await f.health.details(run.runId)).items;
+  fs.renameSync(backend.path, path.join(f.root, "moved"));
+  const [registered] = await read();
+  assert.equal(registered.healthState, "missing_dir");
+  assert.equal(registered.registeredInGit, true);
+  assert.equal(registered.runCreatedAt, run.createdAt);
+  assert.equal(registered.runUpdatedAt, run.updatedAt);
+  assert.equal(registered.finalizedAt, run.finalReview.finalizedAt);
+  fs.renameSync(path.join(f.root, "moved"), backend.path);
+  await f.git(f.projectRoot, "worktree", "remove", "--", backend.path);
+  for (const status of ["done", "stopped", "failed"] as const) {
+    run.status = status;
+    assert.deepEqual(await read(), []);
+    assert.equal(backend.status, "active");
+  }
+  for (const status of ["pending", "running", "waiting_gate", "paused", "awaiting_final_review"] as const) {
+    run.status = status;
+    assert.equal((await read())[0].healthState, "missing_dir");
+  }
+  run.status = "done";
+  fs.writeFileSync(backend.path, "replacement");
+  assert.equal((await read())[0].healthState, "missing_dir");
+  fs.unlinkSync(backend.path);
+  fs.symlinkSync(path.join(f.root, "missing"), backend.path);
+  assert.equal((await read())[0].healthState, "missing_dir");
+  fs.unlinkSync(backend.path);
+  fs.renameSync(path.join(f.projectRoot, ".git"), path.join(f.root, "git-disabled"));
+  const failed = await f.health.details(run.runId);
+  assert.equal(failed.items[0].healthState, "missing_dir");
+  assert.ok(failed.warnings.length);
+  await f.health.reconcileTerminalWorktrees(() => assert.fail("registration read failed"));
+  assert.equal(backend.status, "active");
 });
 
 test("an unresolved configured default branch never falls back to a feature branch", async (t) => {
@@ -516,6 +693,227 @@ test("empty parents can be inventoried for terminal runs whose registered role i
   assert.deepEqual((await f.health.overview()).projects[0].orphans, []);
   release();
   assert.equal((await f.health.cleanupOrphan(f.projectRoot, parent)).ok, true);
+});
+
+test("bulk empty directory cleanup preserves registered, reserved, in-use and nonempty paths", async (t) => {
+  const f = await fixture(t);
+  const gitOrphan = await f.create("wf_git_orphan", "backend");
+  const missing = await f.create("wf_git_missing", "backend");
+  fs.renameSync(missing.path, path.join(f.root, "registered-moved"));
+  const managed = path.join(f.worktreeBaseDir, "project");
+  const empty = path.join(managed, "wf_empty");
+  const pair = path.join(managed, "wf_pair");
+  const reserved = path.join(managed, "wf_reserved");
+  const busy = path.join(managed, "wf_busy");
+  const nonempty = path.join(managed, "wf_nonempty");
+  const link = path.join(managed, "wf_link");
+  for (const target of [empty, path.join(pair, "backend"), path.join(pair, "frontend"), reserved, busy, nonempty]) {
+    fs.mkdirSync(target, { recursive: true });
+  }
+  fs.symlinkSync(busy, link);
+  fs.writeFileSync(path.join(nonempty, "keep"), "keep\n");
+  f.runs.push({ projectRoot: f.projectRoot, projectSlug: "project", status: "done", worktrees: {} } as WorkflowRunState);
+  const health = new WorkflowWorktreeHealth(() => f.runs, () => [], f.worktreeBaseDir, (targets) => targets.includes(busy));
+  const release = health.reserve([path.join(reserved, "backend")]);
+  t.after(release);
+  const cleaning = health.cleanupEmptyDirs(f.projectRoot);
+  await assert.rejects(health.cleanupEmptyDirs(f.projectRoot), { code: "WORKTREE_BUSY" });
+  const result = await cleaning;
+  assert.equal(result.removedCount, 4);
+  assert.equal(result.skippedCount, 1);
+  assert.deepEqual(new Set(result.removedPaths), new Set([empty, pair, path.join(pair, "backend"), path.join(pair, "frontend")]));
+  for (const target of [gitOrphan.path, path.dirname(missing.path), reserved, busy, nonempty, link]) assert.ok(fs.existsSync(target));
+  assert.equal((await health.cleanupEmptyDirs(f.projectRoot)).removedCount, 0);
+  const confirmation = await orphanConfirmation(health.cleanupOrphan(f.projectRoot, gitOrphan.path));
+  assert.ok(fs.existsSync(gitOrphan.path));
+  await health.cleanupOrphan(f.projectRoot, gitOrphan.path, true, confirmation);
+  assert.equal(fs.existsSync(path.dirname(gitOrphan.path)), false);
+
+  const other = path.join(f.root, "other-project");
+  f.runs.push({ projectRoot: other, projectSlug: "project", status: "done", worktrees: {} } as WorkflowRunState);
+  const shared = await health.cleanupEmptyDirs(f.projectRoot);
+  assert.equal(shared.removedCount, 0);
+  assert.ok(shared.warnings.length);
+});
+
+test("only missing historical projects without managed remnants are hidden from overview", async (t) => {
+  const f = await fixture(t);
+  const historical = {
+    projectRoot: path.join(f.root, "old-smoke"), projectSlug: "old-smoke", status: "done", worktrees: {},
+  } as WorkflowRunState;
+  f.runs.push(historical);
+  assert.deepEqual((await f.health.overview()).projects, []);
+  assert.ok((await f.health.overview(historical.projectRoot)).projects[0].warnings.length);
+  historical.status = "paused";
+  assert.equal((await f.health.overview()).projects.length, 1);
+  historical.status = "done";
+  fs.mkdirSync(path.join(f.worktreeBaseDir, historical.projectSlug, "wf_residual"), { recursive: true });
+  assert.equal((await f.health.overview()).projects.length, 1);
+});
+
+test("bulk cleanup leaves a directory replaced during Git revalidation intact", async (t) => {
+  const f = await fixture(t);
+  const empty = path.join(f.worktreeBaseDir, "project", "wf_replaced");
+  const saved = path.join(f.root, "original");
+  fs.mkdirSync(empty, { recursive: true });
+  f.runs.push({ projectRoot: f.projectRoot, projectSlug: "project", status: "done", worktrees: {} } as WorkflowRunState);
+  const bin = path.join(f.root, "bin");
+  const marker = path.join(f.root, "first-list");
+  fs.mkdirSync(bin);
+  const realGit = (await exec("which", ["git"])).stdout.trim();
+  fs.writeFileSync(path.join(bin, "git"), `#!${process.execPath}
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+if (args.includes("worktree") && args.includes("list")) {
+  if (fs.existsSync(${JSON.stringify(marker)})) {
+    fs.renameSync(${JSON.stringify(empty)}, ${JSON.stringify(saved)});
+    fs.mkdirSync(${JSON.stringify(empty)});
+  } else {
+    fs.writeFileSync(${JSON.stringify(marker)}, "");
+  }
+}
+const result = require("node:child_process").spawnSync(${JSON.stringify(realGit)}, args, { stdio: "inherit" });
+process.exit(result.status ?? 1);
+`, { mode: 0o755 });
+  const previous = process.env.PATH;
+  process.env.PATH = `${bin}:${previous}`;
+  t.after(() => { process.env.PATH = previous; });
+
+  assert.deepEqual(await f.health.cleanupEmptyDirs(f.projectRoot), {
+    ok: true, removedCount: 0, removedPaths: [], skippedCount: 1, warnings: [],
+  });
+  assert.ok(fs.existsSync(empty) && fs.existsSync(saved));
+});
+
+test("startup reconciliation respects the current role and cleanup reservation", async (t) => {
+  const f = await fixture(t);
+  const backend = await f.create("wf_race", "backend");
+  const frontend = await f.create("wf_race", "frontend");
+  const stale = {
+    runId: "wf_race", projectSlug: "project", projectRoot: f.projectRoot, status: "done",
+    worktrees: { backend, frontend },
+  } as WorkflowRunState;
+  await f.git(f.projectRoot, "worktree", "remove", "--", backend.path);
+  await f.git(f.projectRoot, "worktree", "remove", "--", frontend.path);
+  const latest = structuredClone(stale);
+  latest.worktrees.backend!.path = path.join(f.worktreeBaseDir, "project", "wf_new", "backend");
+  let current = stale;
+  const health = new WorkflowWorktreeHealth(() => [current], () => [], f.worktreeBaseDir);
+  const writes: string[] = [];
+  const reconciliation = health.reconcileTerminalWorktrees((run) => writes.push(run.runId));
+  const release = health.reserve([frontend.path]);
+  current = latest;
+  try {
+    await reconciliation;
+    assert.deepEqual(writes, []);
+    for (const run of [latest, stale]) {
+      assert.equal(run.worktrees.backend?.status, "active");
+      assert.equal(run.worktrees.frontend?.status, "active");
+    }
+  } finally {
+    release();
+  }
+});
+
+test("startup reconciles old run YAML once per project and GET stays read-only", { timeout: 10_000 }, async (t) => {
+  const f = await finalReviewFixture(t);
+  f.runner.dispose();
+  const store = new WorkflowRunStore(f.dataDir);
+  const old = store.loadRun(f.run.projectSlug, f.run.runId)!;
+  old.status = "done";
+  store.saveRun(old);
+  const sibling = { ...old, runId: "wf_old_sibling", status: "failed" as const };
+  store.saveRun(sibling);
+  for (const tree of Object.values(old.worktrees)) {
+    if (tree) await f.git(f.projectRoot, "worktree", "remove", "--", tree.path);
+  }
+  const file = store.getRunFilePath(old.projectSlug, old.runId);
+  const before = fs.readFileSync(file);
+  const log = path.join(f.root, "git-calls");
+  const bin = path.join(f.root, "bin");
+  fs.mkdirSync(bin);
+  const realGit = (await exec("which", ["git"])).stdout.trim();
+  fs.writeFileSync(path.join(bin, "git"), `#!${process.execPath}
+const args = process.argv.slice(2);
+require("node:fs").appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + "\\n");
+const result = require("node:child_process").spawnSync(${JSON.stringify(realGit)}, args, { stdio: "inherit" });
+process.exit(result.status ?? 1);
+`, { mode: 0o755 });
+  const priorPath = process.env.PATH;
+  process.env.PATH = `${bin}:${priorPath}`;
+  t.after(() => { process.env.PATH = priorPath; });
+
+  const health = new WorkflowWorktreeHealth(() => [old, sibling], () => [], f.worktreeBaseDir);
+  const app = new Hono();
+  mountWorkflowWorktreeRoutes(app, health);
+  const response = await app.request("/api/workflows/worktrees");
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).projects[0].items, []);
+  assert.deepEqual(fs.readFileSync(file), before);
+  const readCalls = () => fs.readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as string[]);
+  assert.ok(!readCalls().some((args) => args.includes("show") && args.includes(old.worktrees.backend!.baseCommit)));
+  fs.writeFileSync(log, "");
+
+  const kernel = new SopKernel({ dataDir: f.dataDir, rolloverSoftTokenLimit: 12_000, rolloverWindowTurns: 6 });
+  const runner = new WorkflowRunner({ kernel, dataDir: f.dataDir, hubLessonsDir: null, worktreeBaseDir: f.worktreeBaseDir });
+  t.after(() => { runner.dispose(); kernel.dispose(); });
+  const updated = new Set<string>();
+  await new Promise<void>((resolve) => {
+    const unsubscribe = runner.subscribe(({ event }) => {
+      if (event.type !== "workflow_run_updated") return;
+      updated.add(event.runId);
+      if (updated.size === 2) { unsubscribe(); resolve(); }
+    });
+  });
+  assert.deepEqual(updated, new Set([old.runId, sibling.runId]));
+  for (const original of [old, sibling]) {
+    const persisted = store.loadRun(original.projectSlug, original.runId)!;
+    assert.equal(persisted.schemaVersion, 1);
+    assert.equal(persisted.revision, original.revision + 1);
+    for (const tree of Object.values(persisted.worktrees)) {
+      assert.equal(tree?.status, "cleaned");
+      assert.equal(tree.cleanedAt, undefined);
+      assert.equal(tree.archiveSummary, undefined);
+    }
+  }
+  assert.equal(readCalls().filter((args) => args.includes("worktree") && args.includes("list")).length, 1);
+  const after = fs.readFileSync(file);
+  fs.writeFileSync(log, "");
+  await runner.worktreeHealth.reconcileTerminalWorktrees(() => assert.fail("no repeated writes"));
+  assert.deepEqual((await runner.worktreeHealth.details(old.runId)).items, []);
+  assert.deepEqual(readCalls(), []);
+  assert.deepEqual(fs.readFileSync(file), after);
+});
+
+test("cleanup archives a bounded, permission-filtered sample and survives partial snapshot failure", async (t) => {
+  const f = await fixture(t);
+  const backend = await f.create("wf_archive", "backend");
+  const frontend = await f.create("wf_archive", "frontend");
+  frontend.baseCommit = "f".repeat(40);
+  const run = {
+    runId: "wf_archive", projectRoot: f.projectRoot, projectSlug: "project", status: "done", worktrees: { backend, frontend },
+  } as WorkflowRunState;
+  for (let i = 0; i < 35; i += 1) fs.writeFileSync(path.join(backend.path, `file-${i}.txt`), "snapshot\n");
+  fs.writeFileSync(path.join(backend.path, "custom-denied.txt"), "excluded\n");
+  fs.writeFileSync(path.join(backend.path, ".env"), "excluded\n");
+  f.runs.push(run);
+  const health = new WorkflowWorktreeHealth(() => f.runs, () => [path.join(f.projectRoot, "custom-denied.txt")], f.worktreeBaseDir);
+  const options = { worktreeBaseDir: f.worktreeBaseDir, confirmations: health.confirmations };
+  const first = await cleanupWorktreesForRun(run, options);
+  assert.ok(first.failure?.confirmationId);
+  assert.equal(Object.hasOwn(backend, "archiveSummary"), false);
+  const cleaned = await cleanupWorktreesForRun(run, { ...options, force: true, confirmationId: first.failure.confirmationId });
+  assert.deepEqual(cleaned, { removedRoles: ["backend", "frontend"] });
+  assert.equal(backend.archiveSummary?.headCommit?.hash, f.baseCommit);
+  assert.equal(backend.archiveSummary?.aheadCount, 0);
+  assert.equal(backend.archiveSummary?.mergedIntoMain, true);
+  assert.equal(backend.archiveSummary?.changedFileCount, 35);
+  assert.equal(backend.archiveSummary?.changedFilesSample?.length, 30);
+  assert.ok(backend.archiveSummary?.changedFilesSample?.every((file) => file.startsWith("file-")));
+  assert.equal(frontend.archiveSummary?.aheadCount, null);
+  assert.equal(frontend.archiveSummary?.changedFileCount, undefined);
+  assert.ok(frontend.cleanedAt && backend.cleanedAt);
+  assert.equal(fs.existsSync(path.dirname(backend.path)), false);
 });
 
 test("a timed out Git probe returns 504 and releases the project for a fresh request", async (t) => {

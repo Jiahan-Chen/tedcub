@@ -8,7 +8,10 @@ import type {
 } from "@chat-sop/sop-kernel";
 import { repositoryRelativePath, safeWorktreePath, workflowPathAllowed } from "./workflow-contract.js";
 import { createWorkflowProposalResolver, toWorkflowRunView } from "./workflow-proposal-resolver.js";
-import { inspectWorktreeSafety, resolveDefaultWorktreeBaseDir, WorktreeCleanupConfirmations } from "./workflow-worktree.js";
+import {
+  inspectWorktreeSafety, managedRoleParent, removeEmptyWorktreeDir, resolveDefaultWorktreeBaseDir,
+  WorktreeCleanupConfirmations,
+} from "./workflow-worktree.js";
 import {
   boundedGitDiff, canonicalProjectPath, cleanupConfirmationRequired, cleanupTargetChanged,
   forbiddenWorktreePath, GIT_DIFF_FLAGS, gitCommit, gitCount,
@@ -19,6 +22,7 @@ import {
 
 const ROLES = ["backend", "frontend"] as const;
 const LIVE_STATUSES = new Set(["pending", "running", "waiting_gate", "paused", "awaiting_final_review"]);
+const TERMINAL_STATUSES = new Set(["done", "stopped", "failed"]);
 
 interface ProjectRuns {
   root: string;
@@ -30,6 +34,14 @@ interface ProjectRuns {
 interface WorktreeChanges {
   status: string[];
   files: ChangedFile[];
+}
+
+interface EmptyWorktreeCleanupResponse {
+  ok: true;
+  removedCount: number;
+  removedPaths: string[];
+  skippedCount: number;
+  warnings: string[];
 }
 
 function errorMessage(error: unknown): string {
@@ -49,6 +61,15 @@ function activePaths(runs: Iterable<WorkflowRunState>): Set<string> {
 
 function rootExists(directory: string): boolean {
   return fs.lstatSync(directory, { throwIfNoEntry: false })?.isDirectory() === true;
+}
+
+function isEmptyDirectory(directory: string): boolean {
+  try {
+    return rootExists(directory) && fs.readdirSync(directory).length === 0;
+  } catch (error) {
+    if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return false;
+    throw error;
+  }
 }
 
 function assertBaseCommit(hash: string) {
@@ -163,10 +184,10 @@ function collectOrphans(
       if (!run.isDirectory() || !run.name.startsWith("wf_")) continue;
       const runDir = path.join(managed, run.name);
       for (const candidate of [runDir, ...ROLES.map((role) => path.join(runDir, role))]) {
-        if (!registered.has(candidate) && !active.has(candidate) &&
-            ![...registered, ...live].some((entry) => isPathInside(candidate, entry)) &&
+        if (!active.has(candidate) &&
+            ![...registered, ...live].some((entry) => worktreePathsOverlap(candidate, entry)) &&
             managedWorktreePath(base, project.slug, project.root, candidate) &&
-            rootExists(candidate) && fs.readdirSync(candidate).length === 0) {
+            isEmptyDirectory(candidate)) {
           orphans.push({ kind: "empty_residual_dir", path: candidate, branch: null });
         }
       }
@@ -179,14 +200,18 @@ export class WorkflowWorktreeHealth {
   private readonly probing = new Map<string, Promise<WorktreeProjectSnapshot>>();
   private readonly cleaning = new Map<string, string[]>();
   private readonly pendingPaths = new Set<string>();
-  readonly confirmations = new WorktreeCleanupConfirmations();
+  readonly confirmations: WorktreeCleanupConfirmations;
 
   constructor(
     private readonly readRuns: () => Iterable<WorkflowRunState>,
     private readonly getDeniedPaths: () => string[] = () => [],
     private readonly base = resolveDefaultWorktreeBaseDir(),
     private readonly worktreesInUse: (targets: string[]) => boolean = () => false,
-  ) {}
+  ) {
+    this.confirmations = new WorktreeCleanupConfirmations(getDeniedPaths, (root, parent, registrations) => {
+      return this.emptyResidualPaths(root, registrations).has(parent) && !this.worktreesInUse([parent]);
+    });
+  }
 
   async withCleanup<T>(root: string, paths: string[], action: () => Promise<T>): Promise<T> {
     const key = canonicalProjectPath(root);
@@ -223,6 +248,12 @@ export class WorkflowWorktreeHealth {
     return collectOrphans(project, this.base, registrations, active, live);
   }
 
+  private emptyResidualPaths(root: string, registrations: GitWorktreeRegistration[]): Set<string> {
+    const project = this.projects().get(root);
+    const orphans = project ? this.orphans(project, registrations) : [];
+    return new Set(orphans.filter((entry) => entry.kind === "empty_residual_dir").map((entry) => entry.path));
+  }
+
   private projects(): Map<string, ProjectRuns> {
     const projects = new Map<string, ProjectRuns>();
     const slugCounts = new Map<string, number>();
@@ -254,9 +285,73 @@ export class WorkflowWorktreeHealth {
     throw new WorktreeRequestError(404, "RUN_NOT_FOUND", "工作流不存在。");
   }
 
+  private terminalPathAbsent(run: WorkflowRunState, target: string): boolean {
+    return TERMINAL_STATUSES.has(run.status) && !fs.lstatSync(target, { throwIfNoEntry: false }) &&
+      managedWorktreePath(this.base, run.projectSlug, canonicalProjectPath(run.projectRoot), target, true);
+  }
+
+  async reconcileTerminalWorktrees(persist: (run: WorkflowRunState) => void): Promise<void> {
+    for (const project of this.projects().values()) {
+      try {
+        const candidates = project.runs.flatMap((run) => {
+          const paths = ROLES.flatMap((role) => {
+            const tree = run.worktrees[role];
+            try {
+              return tree?.status === "active" && this.terminalPathAbsent(run, tree.path) ? [{ role, path: tree.path }] : [];
+            } catch { return []; }
+          });
+          return paths.length ? [{ runId: run.runId, paths }] : [];
+        });
+        if (!candidates.length || this.isCleaning(project.root)) continue;
+        await verifyWorktreeTopLevel(project.root);
+        const registered = new Set((await gitWorktreeRegistrations(project.root)).map((record) => record.path));
+        const latest = new Map([...this.readRuns()].map((run) => [run.runId, run]));
+        for (const { runId, paths } of candidates) {
+          const run = latest.get(runId);
+          if (!run || run.projectSlug !== project.slug || canonicalProjectPath(run.projectRoot) !== project.root) continue;
+          const cleaned = paths.flatMap(({ role, path: target }) => {
+            const tree = run.worktrees[role];
+            if (tree?.status !== "active" || tree.path !== target || registered.has(target) ||
+                this.isCleaning(project.root, [target]) || this.worktreesInUse([target]) ||
+                [...this.pendingPaths].some((pending) => worktreePathsOverlap(pending, target))) return [];
+            try { return this.terminalPathAbsent(run, target) ? [tree] : []; } catch { return []; }
+          });
+          if (!cleaned.length) continue;
+          const { revision, updatedAt } = run;
+          for (const tree of cleaned) tree.status = "cleaned";
+          try { persist(run); } catch {
+            run.revision = revision;
+            run.updatedAt = updatedAt;
+            for (const tree of cleaned) tree.status = "active";
+            console.warn(`[WorkflowWorktree] Could not persist startup reconciliation for ${runId}.`);
+          }
+        }
+      } catch (error) {
+        console.warn(`[WorkflowWorktree] Startup reconciliation skipped for ${project.slug}: ${errorMessage(error)}`);
+      }
+    }
+  }
+
+  private isMissingHistoricalProject(project: ProjectRuns): boolean {
+    try {
+      if (fs.lstatSync(project.root, { throwIfNoEntry: false }) ||
+          !project.runs.every((run) => TERMINAL_STATUSES.has(run.status))) return false;
+      const managed = path.join(this.base, project.slug);
+      if (!isPathInside(this.base, managed)) return false;
+      const stat = fs.lstatSync(managed, { throwIfNoEntry: false });
+      if (stat && (!stat.isDirectory() || fs.realpathSync(managed) !== managed || !isEmptyDirectory(managed))) return false;
+      return project.runs.every((run) => ROLES.every((role) => {
+        const tree = run.worktrees[role];
+        return tree?.status !== "active" || this.terminalPathAbsent(run, tree.path);
+      }));
+    } catch { return false; }
+  }
+
   async overview(projectRoot?: string): Promise<WorktreeOverviewResponse> {
     const known = this.projects();
-    const selected = projectRoot === undefined ? [...known.values()] : [this.findProject(known, projectRoot)];
+    const selected = projectRoot === undefined
+      ? [...known.values()].filter((project) => !this.isMissingHistoricalProject(project))
+      : [this.findProject(known, projectRoot)];
     const projects = await Promise.all(selected.map((project) => this.probe(project)));
     return { generatedAt: new Date().toISOString(), projects };
   }
@@ -320,7 +415,7 @@ export class WorkflowWorktreeHealth {
     }
 
     const resolveProposal = createWorkflowProposalResolver();
-    const records = new Map(registrations?.map((record) => [record.path, record]));
+    const records = registrations && new Map(registrations.map((record) => [record.path, record]));
     const main = snapshot.mainRepo.headCommit;
     const bases = new Map<string, Promise<TrunkCommit>>();
     const baseFor = (hash: string) => {
@@ -341,6 +436,7 @@ export class WorkflowWorktreeHealth {
     };
     // Keep the number of live Git processes bounded even for a long project history.
     for (const run of project.runs) {
+      if (ROLES.every((role) => run.worktrees[role]?.status !== "active")) continue;
       const view = toWorkflowRunView(run, resolveProposal);
       const pair = await Promise.all(ROLES.map((role) => this.item(view, role, main, records, baseFor, warn)));
       const frontendFiles = new Set(pair[1]?.changedFiles.map((file) => file.path));
@@ -393,22 +489,27 @@ export class WorkflowWorktreeHealth {
 
   private async item(
     run: WorkflowRunView, role: WorktreeRole, main: CommitInfo | null,
-    records: Map<string, GitWorktreeRegistration>, baseFor: (hash: string) => Promise<TrunkCommit>,
+    records: Map<string, GitWorktreeRegistration> | undefined, baseFor: (hash: string) => Promise<TrunkCommit>,
     warn: (error: unknown) => void,
   ): Promise<WorktreeItem | null> {
     const wt = run.worktrees[role];
     if (wt?.status !== "active") return null;
-    const record = records.get(wt.path);
+    const record = records?.get(wt.path);
+    let exists = false;
+    try {
+      exists = rootExists(wt.path);
+      if (!exists && records && !record && this.terminalPathAbsent(run, wt.path)) return null;
+    } catch (error) { warn(error); }
     const item: WorktreeItem = {
       runId: run.runId, displayTitle: run.displayTitle,
       ...(run.proposalTitle ? { proposalTitle: run.proposalTitle } : {}),
       ...(run.proposalId ? { proposalId: run.proposalId } : {}),
       projectRoomId: run.projectRoomId, runStatus: run.status, stageSubRoomId: run.stages[role]?.activeSubRoomId ?? null,
-      role, branch: record?.branch ?? wt.branch, path: wt.path, exists: false, registeredInGit: Boolean(record),
+      runCreatedAt: run.createdAt, runUpdatedAt: run.updatedAt, finalizedAt: run.finalReview?.finalizedAt ?? null,
+      role, branch: record?.branch ?? wt.branch, path: wt.path, exists, registeredInGit: Boolean(record),
       baseCommit: null, headCommit: null, aheadCount: null, behindMainCount: null, dirtyCount: null,
       changedFiles: [], overlappingFiles: [], healthState: "stale_dirty",
     };
-    try { item.exists = rootExists(wt.path); } catch (error) { warn(error); }
     if (!item.exists) item.healthState = "missing_dir";
     else if (run.status === "awaiting_final_review") item.healthState = "awaiting_merge";
     else if (["pending", "running", "waiting_gate", "paused"].includes(run.status)) item.healthState = "running";
@@ -497,6 +598,51 @@ export class WorkflowWorktreeHealth {
     }], file);
   }
 
+  async cleanupEmptyDirs(root: unknown): Promise<EmptyWorktreeCleanupResponse> {
+    const project = this.findProject(this.projects(), root);
+    return this.withCleanup(project.root, [], async () => {
+      const result: EmptyWorktreeCleanupResponse = { ok: true, removedCount: 0, removedPaths: [], skippedCount: 0, warnings: [] };
+      if (project.sharedManagedDirectory) {
+        result.warnings.push("多个项目共用受管目录名，已略过归属不明的空目录。");
+        return result;
+      }
+      await verifyWorktreeTopLevel(project.root);
+      const initial = this.orphans(project, await gitWorktreeRegistrations(project.root))
+        .filter((entry) => entry.kind === "empty_residual_dir");
+      if (!initial.length) return result;
+      const parents = new Map<string, fs.Stats>();
+      const candidates = initial.map(({ path: target }) => {
+        const parent = managedRoleParent(this.base, project.slug, target);
+        const stat = parent ? fs.lstatSync(parent, { throwIfNoEntry: false }) : undefined;
+        if (parent && stat?.isDirectory()) parents.set(parent, stat);
+        return { target, identity: fs.lstatSync(target, { throwIfNoEntry: false }) };
+      });
+      const registrations = await gitWorktreeRegistrations(project.root);
+      const removed = new Set<string>();
+      const remove = (target: string, identity: fs.Stats | undefined, allowed: Set<string>) => {
+        if (!identity?.isDirectory() || !allowed.has(target) || this.worktreesInUse([target])) return false;
+        try {
+          if (!removeEmptyWorktreeDir(this.base, project.slug, project.root, target, identity)) return false;
+          removed.add(target);
+          return true;
+        } catch {
+          throw new WorktreeRequestError(500, "CLEANUP_FAILED", "无法移除空目录，请刷新并核对剩余目录。");
+        }
+      };
+      const eligible = this.emptyResidualPaths(project.root, registrations);
+      for (const { target, identity } of candidates) {
+        if (!remove(target, identity, eligible)) result.skippedCount += 1;
+      }
+      if (parents.size) {
+        const emptyParents = this.emptyResidualPaths(project.root, registrations);
+        for (const [parent, identity] of parents) remove(parent, identity, emptyParents);
+      }
+      result.removedPaths = [...removed];
+      result.removedCount = removed.size;
+      return result;
+    });
+  }
+
   async cleanupOrphan(root: unknown, target: unknown, force?: boolean, confirmationId?: string): Promise<WorktreeCleanupResponse> {
     if (typeof target !== "string" || !path.isAbsolute(target) || target.includes("\0") || path.resolve(target) !== target) {
       throw invalidWorktreeArgument("targetPath 必须为规范化的绝对路径。");
@@ -508,42 +654,63 @@ export class WorkflowWorktreeHealth {
       const identity = fs.lstatSync(target, { throwIfNoEntry: false });
       if (!identity) throw cleanupTargetChanged();
       if (!managedWorktreePath(this.base, project.slug, project.root, target) || !identity.isDirectory()) throw forbiddenWorktreePath();
+      const parent = managedRoleParent(this.base, project.slug, target);
+      const parentIdentity = parent ? fs.lstatSync(parent, { throwIfNoEntry: false }) : undefined;
       await verifyWorktreeTopLevel(project.root);
       const registrations = await gitWorktreeRegistrations(project.root);
       const orphan = this.orphans(project, registrations)
         .find((entry) => entry.path === target);
       if (!orphan) throw cleanupTargetChanged();
+      const currentRegistrations = await gitWorktreeRegistrations(project.root);
       const warnings: string[] = [];
-      let safety: Awaited<ReturnType<typeof inspectWorktreeSafety>> | undefined;
-      if (orphan.kind === "untracked_git_worktree") {
-        safety = await inspectWorktreeSafety(project.root, "backend", {
+      const safety = orphan.kind === "untracked_git_worktree"
+        ? await inspectWorktreeSafety(project.root, "backend", {
           path: target, branch: orphan.branch ?? "", baseCommit: "", status: "active",
-        });
+        })
+        : undefined;
+      if (safety) {
+        warnings.push("该 Git 工作树没有关联的工作流，请确认后单独移除。");
         if (safety.hasUncommittedChanges) warnings.push("该工作树存在未提交改动或被忽略的本地文件。");
         if (safety.unmergedCommits) warnings.push(`该工作树存在 ${safety.unmergedCommits} 个尚未合入主干的提交。`);
       }
-      const currentRegistrations = await gitWorktreeRegistrations(project.root);
       const current = fs.lstatSync(target, { throwIfNoEntry: false });
       if (!current || current.dev !== identity.dev || current.ino !== identity.ino ||
+          (safety && (current.dev !== safety.directory?.dev || current.ino !== safety.directory.ino)) ||
           !managedWorktreePath(this.base, project.slug, project.root, target)) throw cleanupTargetChanged();
       const registeredHead = (entries: GitWorktreeRegistration[]) => entries.find((entry) => entry.path === target)?.head;
       if (registeredHead(registrations) !== registeredHead(currentRegistrations)) throw cleanupTargetChanged();
-      const nextProject = this.projects().get(project.root);
-      if (!nextProject || !this.orphans(nextProject, currentRegistrations)
-        .some((entry) => entry.path === target && entry.kind === orphan.kind && entry.branch === orphan.branch)) throw cleanupTargetChanged();
       const targetIdentity = JSON.stringify([identity.dev, identity.ino, orphan.kind, orphan.branch]);
       const authorization = this.confirmations.authorize({
         key: JSON.stringify(["orphan", project.root, target]),
         identity: targetIdentity,
         fingerprint: safety?.fingerprint ?? targetIdentity,
-      }, force === true, warnings.length > 0, confirmationId);
+      }, force === true, orphan.kind === "untracked_git_worktree", confirmationId);
       if (!authorization.authorized) throw cleanupConfirmationRequired(authorization.confirmationId, warnings);
+
+      const assertUnchanged = safety ? await safety.recheckForRemoval?.() : undefined;
+      const nextProject = this.projects().get(project.root);
+      if (!nextProject || !this.orphans(nextProject, currentRegistrations)
+        .some((entry) => entry.path === target && entry.kind === orphan.kind && entry.branch === orphan.branch)) throw cleanupTargetChanged();
+      if (safety) {
+        if (!assertUnchanged || !managedWorktreePath(this.base, project.slug, project.root, target)) throw cleanupTargetChanged();
+        await assertUnchanged();
+      }
       try {
         if (orphan.kind === "empty_residual_dir") fs.rmdirSync(target);
         else await probeWorktreeGit(project.root, "worktree", "remove", ...(safety?.hasUncommittedChanges ? ["--force"] : []), "--", target);
       } catch (error) {
         if (error instanceof WorktreeRequestError && error.status === 504) throw error;
         throw new WorktreeRequestError(500, "CLEANUP_FAILED", "无法定向移除工作树，请刷新并核对状态。");
+      }
+      if (parent && parentIdentity?.isDirectory()) {
+        try {
+          if (isEmptyDirectory(parent)) {
+            const registrations = await gitWorktreeRegistrations(project.root);
+            if (this.confirmations.canReclaimParent(project.root, parent, registrations)) {
+              removeEmptyWorktreeDir(this.base, project.slug, project.root, parent, parentIdentity);
+            }
+          }
+        } catch { warnings.push("工作树已移除，空父目录回收失败，请刷新后重试。"); }
       }
       return { ok: true, removedPath: target, kind: orphan.kind, warnings };
     });

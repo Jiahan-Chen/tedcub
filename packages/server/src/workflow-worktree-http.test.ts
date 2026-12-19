@@ -40,6 +40,29 @@ test("worktree HTTP routes validate requests and return structured errors", asyn
   assert.equal((await app.request(cleanup)).status, 404);
 });
 
+test("bulk empty-directory cleanup accepts only the project root and returns no-store", async (t) => {
+  const app = new Hono();
+  const health = new WorkflowWorktreeHealth(() => []);
+  mountWorkflowWorktreeRoutes(app, health);
+  const url = "/api/workflows/worktrees/cleanup-empty-dirs";
+  for (const body of [null, [], {}, { projectRoot: "relative" }, { projectRoot: "/known", force: false },
+    { projectRoot: "/known", targetPath: "/anything" }, { projectRoot: "/known", confirmationId: "extra" }]) {
+    const response = await app.request(url, post(body));
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).code, "INVALID_ARGUMENT");
+  }
+  assert.equal((await app.request(url, post({ projectRoot: "/unknown" }))).status, 403);
+  const result = { ok: true as const, removedCount: 0, removedPaths: [], skippedCount: 0, warnings: [] };
+  t.mock.method(health, "cleanupEmptyDirs", async (root: unknown) => {
+    assert.equal(root, "/known");
+    return result;
+  });
+  const response = await app.request(url, post({ projectRoot: "/known" }));
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("Cache-Control"), "no-store");
+  assert.deepEqual(await response.json(), result);
+});
+
 test("both cleanup routes return and accept confirmation IDs with strict JSON types", async (t) => {
   const app = new Hono();
   const health = new WorkflowWorktreeHealth(() => []);
