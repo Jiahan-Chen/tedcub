@@ -267,6 +267,19 @@ export interface WorktreeChangedFile {
   deletions: number | null;
 }
 
+export interface WorkflowWorktreeArchiveSummary {
+  headCommit?: WorktreeCommitInfo | null;
+  aheadCount?: number | null;
+  changedFileCount?: number;
+  changedFilesSample?: string[];
+  mergedIntoMain?: boolean;
+}
+
+export interface WorkflowWorktreeArchiveFields {
+  cleanedAt?: string;
+  archiveSummary?: WorkflowWorktreeArchiveSummary;
+}
+
 export interface WorktreeItem {
   runId: string;
   displayTitle: string;
@@ -290,6 +303,18 @@ export interface WorktreeItem {
   changedFiles: WorktreeChangedFile[];
   overlappingFiles: string[];
   healthState: WorktreeHealthState;
+
+  runCreatedAt: string;
+  runUpdatedAt: string;
+  finalizedAt?: string | null;
+}
+
+export interface WorktreeEmptyDirsCleanupResponse {
+  ok: true;
+  removedCount: number;
+  removedPaths: string[];
+  skippedCount: number;
+  warnings: string[];
 }
 
 export interface WorktreeOrphan {
@@ -3286,6 +3311,21 @@ export const api = {
         confirmationId: payload.confirmationId,
       }),
     }),
+
+  cleanupEmptyWorktreeDirs: (
+    payload: { projectRoot: string },
+    options?: { signal?: AbortSignal },
+  ) =>
+    jsonFetch<WorktreeEmptyDirsCleanupResponse>(
+      "/api/workflows/worktrees/cleanup-empty-dirs",
+      {
+        method: "POST",
+        signal: options?.signal,
+        body: JSON.stringify({
+          projectRoot: payload.projectRoot,
+        }),
+      },
+    ),
 
   subscribeWorkflowEvents: (
     handlers: {
