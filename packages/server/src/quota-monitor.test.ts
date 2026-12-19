@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { groupQuotaOverview, parseQuotaSnapshot } from "../../web-chat/src/utils/quota-view.js";
 import { parseMagpieQuotas, parseAgyQuotas, QuotaMonitor, QuotaResetError } from "./quota-monitor.js";
 
 const magpie = '12:00 [info] read quota\n[{"provider":"codex","windows":[{"name":"7 days","used":29,"remaining":71}],"apiKey":"SECRET"}]';
@@ -500,7 +501,7 @@ test("QuotaMonitor.useResetCard redeems a card, refreshes snapshot, and blocks c
     const res = await inflight;
     assert.equal(res.ok, true);
     assert.doesNotMatch(res.message, /owner@example\.com/);
-    assert.deepEqual(resetCalls[0], ["quota", "reset", "codex/owner@example.com", "--card", "2", "--yes"]);
+    assert.deepEqual(resetCalls, [["quota", "reset", "owner@example.com", "--card", "2", "--yes"]]);
     assert.equal(res.snapshot.entries[0].resets?.count, 1);
     assert.equal(res.snapshot.entries[0].windows[0].remainingPercent, 100);
 
@@ -521,9 +522,240 @@ test("QuotaMonitor.useResetCard redeems a card, refreshes snapshot, and blocks c
     try {
       const res2 = await cold.useResetCard({ targetKey: "codex/dc4d7b2a31d88942", cardIndex: 1 });
       assert.equal(res2.ok, true);
+      assert.deepEqual(resetCalls[1], ["quota", "reset", "owner@example.com", "--card", "1", "--yes"]);
       assert.equal(res2.snapshot.entries[0].resets, undefined);
       await assert.rejects(
         cold.useResetCard({ targetKey: "codex/dc4d7b2a31d88942" }),
+        (err: unknown) => err instanceof QuotaResetError && err.code === "no_reset_cards" && err.status === 400,
+      );
+    } finally {
+      cold.close();
+    }
+  } finally {
+    monitor.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+const resetArgCases = [
+  { name: "Codex account with no card index", provider: "codex", user: "owner@example.com",
+    expected: ["owner@example.com"] },
+  { name: "single Codex entry without an account", provider: "codex", cardIndex: 1,
+    expected: ["--card", "1"] },
+  { name: "single Codex entry with a flag-like account", provider: "codex", user: "  --help", cardIndex: 1,
+    expected: ["--card", "1"] },
+  { name: "plugin account with the first card", provider: "minimax-code", user: "alice@example.com", cardIndex: 1,
+    expected: ["minimax-code/alice@example.com"] },
+  { name: "plugin account with the second card", provider: "minimax-code", user: "alice@example.com", cardIndex: 2,
+    expected: ["minimax-code/alice@example.com", "--card", "2"] },
+  { name: "plugin without an account with the first card", provider: "minimax-code", cardIndex: 1,
+    expected: ["minimax-code"] },
+  { name: "plugin without an account with the second card", provider: "minimax-code", cardIndex: 2,
+    expected: ["minimax-code", "--card", "2"] },
+];
+
+for (const { name, provider, user, cardIndex, expected } of resetArgCases) {
+  test(`QuotaMonitor.useResetCard builds CLI arguments for ${name}`, async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "tedcub-quota-reset-"));
+    const collect = async () => JSON.stringify([{ provider, user, resets: { count: 2 } }]);
+    const runReset = t.mock.fn(async (_args: string[]) => "Reset spent");
+    const monitor = new QuotaMonitor(join(dir, "snapshot.json"), collect, runReset);
+    t.after(async () => {
+      monitor.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const result = await monitor.useResetCard({ targetKey: provider, cardIndex });
+    assert.equal(result.ok, true);
+    assert.deepEqual(runReset.mock.calls.map((call) => call.arguments[0]), [
+      ["quota", "reset", ...expected, "--yes"],
+    ]);
+  });
+}
+
+test("QuotaMonitor.useResetCard requires an unambiguous target for multiple Codex accounts", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "tedcub-quota-reset-"));
+  const collect = async () => JSON.stringify([
+    { provider: "codex", pin: "codex/first", user: "first@example.com", resets: { count: 1 } },
+    { provider: "codex", pin: "codex/missing", resets: { count: 1 } },
+    { provider: "codex", pin: "codex/flag", user: "-x", resets: { count: 1 } },
+    { provider: "codex", pin: "codex/other", user: "other@example.com", resets: { count: 1 } },
+  ]);
+  const runReset = t.mock.fn(async (_args: string[]) => "Reset spent");
+  const monitor = new QuotaMonitor(join(dir, "snapshot.json"), collect, runReset);
+  t.after(async () => {
+    monitor.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  for (const targetKey of ["codex", "codex/missing", "codex/flag"]) {
+    await assert.rejects(
+      monitor.useResetCard({ targetKey, cardIndex: 1 }),
+      (err: unknown) => err instanceof QuotaResetError && err.code === "missing_account" && err.status === 400,
+      targetKey,
+    );
+    assert.equal(runReset.mock.callCount(), 0);
+  }
+
+  await monitor.useResetCard({ targetKey: "codex/other", cardIndex: 1 });
+  assert.deepEqual(runReset.mock.calls.map((call) => call.arguments[0]), [
+    ["quota", "reset", "other@example.com", "--card", "1", "--yes"],
+  ]);
+});
+
+for (const [pin, coldStart] of [
+  ["codex/a", false],
+  ["codex/a", true],
+  [undefined, false],
+  [undefined, true],
+] as const) {
+  for (const readError of [undefined, "provider_error"]) {
+    for (const user of [undefined, "b@example.com"]) {
+      const mode = coldStart ? "cold start" : "warm refresh";
+      const quota = readError ? "failed quota" : "empty quota";
+      const account = user ? "with an account" : "without an account";
+      const targetKey = pin ?? "codex";
+      test(`QuotaMonitor.useResetCard rejects stale Codex target ${targetKey} after ${mode} with ${quota} ${account}`, async (t) => {
+        const dir = await mkdtemp(join(tmpdir(), "tedcub-quota-reset-"));
+        const file = join(dir, "snapshot.json");
+        const a = {
+          provider: "codex", pin, user: "a@example.com", resets: { count: 1 },
+          windows: [{ name: "7 days", remaining: 42 }],
+        };
+        const b = { provider: "codex", pin: "codex/b", user, readError };
+        const recovered = { ...a, pin: b.pin, user: "b@example.com" };
+        let payload: Array<typeof a | typeof b | typeof recovered> = [a];
+        const collect = t.mock.fn(async () => JSON.stringify(payload));
+        const runReset = t.mock.fn(async (_args: string[]) => "Reset spent");
+        let monitor = new QuotaMonitor(file, collect, runReset);
+        t.after(async () => {
+          monitor.close();
+          await rm(dir, { recursive: true, force: true });
+        });
+
+        const fresh = await monitor.refresh("magpie");
+        assert.deepEqual(
+          groupQuotaOverview(parseQuotaSnapshot(fresh).items).windows.flatMap((group) =>
+            group.resets.map((resets) => [resets.targetKey, resets.count])),
+          [[targetKey, 1]],
+        );
+        payload = [b];
+        if (coldStart) {
+          monitor.close();
+          monitor = new QuotaMonitor(file, collect, runReset);
+        } else {
+          await monitor.refresh("magpie");
+        }
+
+        const readsBeforeReset = collect.mock.callCount();
+        await assert.rejects(
+          monitor.useResetCard({ targetKey, cardIndex: 1 }),
+          (err: unknown) => err instanceof QuotaResetError && err.code === "not_found" && err.status === 404,
+        );
+        assert.equal(collect.mock.callCount(), readsBeforeReset + 1);
+        assert.equal(runReset.mock.callCount(), 0);
+        const snapshot = monitor.snapshot();
+        const [cached] = snapshot.entries;
+        assert.equal(cached.pin, a.pin);
+        assert.equal(cached.stale, true);
+        assert.equal(cached.windows[0].remainingPercent, 42);
+        assert.equal(cached.resets, undefined);
+        assert.deepEqual(groupQuotaOverview(parseQuotaSnapshot(snapshot).items).windows.flatMap((group) => group.resets), []);
+
+        const recoveredTarget = pin ? b.pin : targetKey;
+        payload = [{ ...recovered, resets: { count: 0 } }];
+        await monitor.refresh("magpie");
+        await assert.rejects(
+          monitor.useResetCard({ targetKey: recoveredTarget, cardIndex: 1 }),
+          (err: unknown) => err instanceof QuotaResetError && err.code === "no_reset_cards" && err.status === 400,
+        );
+        assert.equal(runReset.mock.callCount(), 0);
+
+        payload = [recovered];
+        await monitor.refresh("magpie");
+        const result = await monitor.useResetCard({ targetKey: recoveredTarget, cardIndex: 1 });
+        assert.equal(result.ok, true);
+        assert.deepEqual(runReset.mock.calls.map((call) => call.arguments[0]), [
+          ["quota", "reset", "b@example.com", "--card", "1", "--yes"],
+        ]);
+      });
+    }
+  }
+}
+
+test("missing old windows do not degrade entry and preserve reset cards in snapshot", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tedcub-quota-missing-win-"));
+  const file = join(dir, "snapshot.json");
+  let step = 0;
+  const monitor = new QuotaMonitor(file, async (source) => {
+    if (source === "agy") return '{"command":{"data":{"groups":[]}}}';
+    step += 1;
+    if (step === 1) {
+      return JSON.stringify([
+        {
+          provider: "codex", pin: "codex/abc", user: "owner@example.com",
+          windows: [
+            { name: "5 hours", used: 88, remaining: 12 },
+            { name: "7 days", used: 20, remaining: 80 },
+          ],
+          resets: { count: 1, until: "2026-12-26T06:28:40Z", each: [{ until: "2026-12-26T06:28:40Z" }] },
+        },
+      ]);
+    }
+    return JSON.stringify([
+      {
+        provider: "codex", pin: "codex/abc", user: "owner@example.com",
+        windows: [{ name: "7 days", used: 25, remaining: 75 }],
+        resets: { count: 2, until: "2026-12-26T06:28:40Z", each: [{ until: "2026-12-26T06:28:40Z" }, {}] },
+      },
+    ]);
+  });
+  try {
+    const initial = await monitor.refresh("magpie");
+    assert.equal(initial.entries[0].stale, false);
+    assert.equal(initial.entries[0].resets?.count, 1);
+
+    const updated = await monitor.refresh("magpie");
+    const codex = updated.entries.find((e) => e.id === "codex")!;
+    assert.equal(codex.stale, false, "entry should not degrade when old windows are merely absent");
+    assert.equal(codex.readError, null);
+    assert.equal(codex.resets?.count, 2, "reset cards must survive partial window loss");
+    assert.equal(codex.windows.find((w) => w.windowKey === "weekly")?.remainingPercent, 75);
+    assert.ok(!codex.windows.find((w) => w.windowKey === "weekly")?.stale);
+    const snap = monitor.snapshot();
+    assert.equal(snap.entries[0].resets?.count, 2, "snapshot must show reset cards");
+  } finally {
+    monitor.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("explicit zero reset cards without quota payload returns 400 not 404", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tedcub-quota-zero-cards-"));
+  const file = join(dir, "snapshot.json");
+  const collect = async (source: "magpie" | "agy") => {
+    if (source === "agy") return '{"command":{"data":{"groups":[]}}}';
+    return JSON.stringify([
+      { provider: "codex", user: "owner@example.com", resets: { count: 0 } },
+    ]);
+  };
+  const runReset = async () => "Reset spent";
+  const monitor = new QuotaMonitor(file, collect, runReset);
+  try {
+    await monitor.refresh("magpie");
+    const entry = monitor.snapshot().entries.find((e) => e.id === "codex")!;
+    assert.equal(entry.stale, false, "zero-card entry should be valid");
+    assert.equal(entry.readError, null);
+
+    await assert.rejects(
+      monitor.useResetCard({ targetKey: "codex", cardIndex: 1 }),
+      (err: unknown) => err instanceof QuotaResetError && err.code === "no_reset_cards" && err.status === 400,
+    );
+
+    const cold = new QuotaMonitor(file, collect, runReset);
+    try {
+      await assert.rejects(
+        cold.useResetCard({ targetKey: "codex", cardIndex: 1 }),
         (err: unknown) => err instanceof QuotaResetError && err.code === "no_reset_cards" && err.status === 400,
       );
     } finally {
