@@ -25,7 +25,7 @@ import {
 import { useAppPreferences } from "../preferences";
 import { shellBridge } from "../shell-bridge";
 import { loadLlmCatalog, useLlmCatalog } from "../utils/llm-catalog-store";
-import type { CatalogModel } from "../utils/llm-effort";
+import { splitLegacyEffortModel, type CatalogModel } from "../utils/llm-effort";
 import { AutoBootstrapPanel } from "./AutoBootstrapPanel";
 import {
   extractLlmSettingsFormSnapshot,
@@ -754,7 +754,12 @@ export function LlmSettingsDialog({
     const modelOptions = buildSettingsDefaultModelOptions(catalogModels, fallbackModels);
     const currentDefaultModel = mod?.defaultModel?.trim() || "";
     const isHistoricalDefault = Boolean(
-      currentDefaultModel && !modelOptions.some((opt) => opt.value === currentDefaultModel),
+      currentDefaultModel && !modelOptions.some((opt) => {
+        if (opt.value === currentDefaultModel) return true;
+        // Engine may store base ID (e.g. gemini-helium) while options use effort-suffixed IDs (gemini-helium-high)
+        const { base } = splitLegacyEffortModel(opt.value);
+        return base === currentDefaultModel;
+      }),
     );
     const selectedModelOption = modelOptions.find((opt) => opt.value === currentDefaultModel);
     const noticeForThis = moduleNotice?.id === id ? moduleNotice : null;
