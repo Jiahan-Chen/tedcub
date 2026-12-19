@@ -325,3 +325,91 @@ test("resolveStoredComposerEffort aligns legacy room fallback with backend match
   });
   assert.equal(legacyAgy, "low");
 });
+
+test("parseLlmCatalog preserves official displayName, stale flag, and extended effortModelMap for arbitrary AGY models", () => {
+  const catalog = parseLlmCatalog({
+    modules: [
+      {
+        mode: "gemini-cli",
+        defaultModel: "gemini-helium",
+        source: "live",
+        stale: true,
+        models: [
+          {
+            id: "gemini-helium",
+            displayName: "Gemini Helium",
+            rawModelId: "gemini-helium-medium",
+            supportsReasoning: true,
+            effortLevels: ["low", "medium", "high", "xhigh"],
+            defaultEffort: "medium",
+            effortModelMap: {
+              low: "gemini-helium-low",
+              medium: "gemini-helium-medium",
+              high: "gemini-helium-high",
+              xhigh: "gemini-helium-xhigh",
+            },
+            providerGroup: "agy-gemini",
+          },
+          {
+            id: "gemini-pro-orchestrator-neon",
+            displayName: "Orchestrator (Neon)",
+            rawModelId: "gemini-pro-orchestrator-neon",
+            supportsReasoning: false,
+            effortLevels: [],
+            providerGroup: "agy-gemini",
+          },
+          {
+            id: "deepseek-r2",
+            displayName: "DeepSeek R2",
+            rawModelId: "deepseek-r2-high",
+            supportsReasoning: true,
+            effortLevels: ["high"],
+            defaultEffort: "high",
+            effortModelMap: {
+              high: "deepseek-r2-high",
+            },
+            providerGroup: "agy-3p",
+          },
+          {
+            id: "new-model",
+            displayName: "New Model",
+            rawModelId: "new-model-ultra",
+            supportsReasoning: true,
+            effortLevels: ["ultra"],
+            defaultEffort: "ultra",
+            effortModelMap: {
+              ultra: "new-model-ultra",
+            },
+            providerGroup: "agy-3p",
+          },
+        ],
+      },
+    ],
+  });
+
+  const agy = catalog.providers.find((p) => p.mode === "gemini-cli")!;
+  assert.equal(agy.source, "live");
+  assert.equal(agy.stale, true);
+
+  const helium = agy.models.find((m) => m.id === "gemini-helium")!;
+  assert.equal(helium.label, "Gemini Helium");
+  assert.deepEqual(helium.efforts, ["low", "medium", "high", "xhigh"]);
+  assert.equal(helium.effortModelMap?.xhigh, "gemini-helium-xhigh");
+
+  const orchestrator = agy.models.find((m) => m.id === "gemini-pro-orchestrator-neon")!;
+  assert.equal(orchestrator.label, "Orchestrator (Neon)");
+  assert.deepEqual(orchestrator.efforts, []);
+
+  // Arbitrary vendor / codename + extended effort resolves cleanly via effortModelMap
+  const ultraSel = resolveComposerSelection(agy.models, "new-model-ultra", undefined);
+  assert.equal(ultraSel.entry?.id, "new-model");
+  assert.equal(ultraSel.entry?.label, "New Model");
+  assert.equal(ultraSel.effort, "ultra");
+  assert.equal(buildSubmitModelId(ultraSel.entry!, "ultra"), "new-model");
+
+  // Historical removed model is NOT matched in live catalog and keeps its raw ID echo
+  const historicalSel = resolveComposerSelection(agy.models, "gemini-pro-orchestrator-argon", undefined);
+  assert.equal(historicalSel.entry, null);
+  assert.equal(historicalSel.displayModel, "gemini-pro-orchestrator-argon");
+  assert.equal(historicalSel.effort, null);
+});

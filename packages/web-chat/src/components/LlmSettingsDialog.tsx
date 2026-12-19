@@ -24,11 +24,89 @@ import {
 } from "../api";
 import { useAppPreferences } from "../preferences";
 import { shellBridge } from "../shell-bridge";
+import { loadLlmCatalog, useLlmCatalog } from "../utils/llm-catalog-store";
+import type { CatalogModel } from "../utils/llm-effort";
 import { AutoBootstrapPanel } from "./AutoBootstrapPanel";
 import {
   extractLlmSettingsFormSnapshot,
   shouldSeedLlmSettingsForm,
 } from "./llmSettingsFormSync";
+
+export interface SettingsDefaultModelOption {
+  value: string;
+  label: string;
+  title: string;
+}
+
+const SETTINGS_EFFORT_TAG_LABELS: Record<string, string> = {
+  none: "None",
+  minimal: "Minimal",
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "XHigh",
+  max: "Max",
+  ultra: "Ultra",
+  persistent: "Persistent",
+};
+
+function formatSettingsEffortTag(effort: string): string {
+  const key = effort.trim().toLowerCase();
+  if (SETTINGS_EFFORT_TAG_LABELS[key]) return SETTINGS_EFFORT_TAG_LABELS[key];
+  return key ? key.charAt(0).toUpperCase() + key.slice(1) : effort;
+}
+
+/**
+ * Expand normalized catalog models into `<select>` options for module default model configuration.
+ * Preserves raw effort-bearing model IDs via `effortModelMap` so saving module defaults keeps the
+ * selected effort suffix (e.g. `gemini-helium-high` displayed as `Gemini Helium (High)`).
+ */
+export function buildSettingsDefaultModelOptions(
+  catalogModels: readonly CatalogModel[] | undefined,
+  fallbackModels: readonly string[],
+): SettingsDefaultModelOption[] {
+  const seen = new Set<string>();
+  const out: SettingsDefaultModelOption[] = [];
+
+  if (catalogModels && catalogModels.length > 0) {
+    for (const entry of catalogModels) {
+      const baseLabel = entry.label?.trim() || entry.id;
+      const hasDistinctLabel = baseLabel !== entry.id;
+      const effortMap = entry.effortModelMap;
+      if (effortMap && Object.keys(effortMap).length > 0) {
+        const orderedEfforts = Array.from(
+          new Set([...entry.efforts, ...Object.keys(effortMap)]),
+        );
+        for (const effort of orderedEfforts) {
+          const rawId = effortMap[effort];
+          if (!rawId || seen.has(rawId)) continue;
+          seen.add(rawId);
+          const tag = formatSettingsEffortTag(effort);
+          const label = hasDistinctLabel ? `${baseLabel} (${tag})` : rawId;
+          const title = hasDistinctLabel ? `${baseLabel} (${tag}) · ${rawId}` : rawId;
+          out.push({ value: rawId, label, title });
+        }
+        continue;
+      }
+      if (seen.has(entry.id)) continue;
+      seen.add(entry.id);
+      out.push({
+        value: entry.id,
+        label: baseLabel,
+        title: hasDistinctLabel ? `${baseLabel} (${entry.id})` : entry.id,
+      });
+    }
+    if (out.length > 0) return out;
+  }
+
+  for (const raw of fallbackModels) {
+    const id = (raw || "").trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push({ value: id, label: id, title: id });
+  }
+  return out;
+}
 
 const MODULE_GROUPS: Array<{
   key: string;
@@ -224,6 +302,11 @@ export function LlmSettingsDialog({
 }) {
   const { language } = useAppPreferences();
   const isZh = language === "zh-CN";
+  const {
+    catalog: llmCatalog,
+    loading: llmCatalogLoading,
+    error: llmCatalogError,
+  } = useLlmCatalog(open);
 
   const [showAutoBootstrap, setShowAutoBootstrap] = useState(false);
   const [showAdvancedContext, setShowAdvancedContext] = useState(false);
@@ -661,12 +744,19 @@ export function LlmSettingsDialog({
       : mod?.setupHint || meta?.setupHint;
     const installCommand = mod?.installCommand || meta?.installCommand;
     const loginCommand = mod?.loginCommand || meta?.loginCommand;
-    const models =
+    const fallbackModels =
       id === "ollama"
         ? mod?.models || []
         : mod?.models?.length
           ? mod.models
           : meta?.presetModels || [];
+    const catalogModels = llmCatalog?.providers.find((p) => p.mode === id)?.models;
+    const modelOptions = buildSettingsDefaultModelOptions(catalogModels, fallbackModels);
+    const currentDefaultModel = mod?.defaultModel?.trim() || "";
+    const isHistoricalDefault = Boolean(
+      currentDefaultModel && !modelOptions.some((opt) => opt.value === currentDefaultModel),
+    );
+    const selectedModelOption = modelOptions.find((opt) => opt.value === currentDefaultModel);
     const noticeForThis = moduleNotice?.id === id ? moduleNotice : null;
     const canShowSwitch = available || enabled;
     const setupButtonLabel =
@@ -1045,29 +1135,57 @@ export function LlmSettingsDialog({
                     <span className="shrink-0 text-[11px] text-slate-500">
                       {isZh ? "默认模型" : "Default model"}
                     </span>
-                    {models.length > 0 ? (
+                    {modelOptions.length > 0 ? (
                       <select
-                        value={mod?.defaultModel || models[0]}
+                        aria-label={isZh ? `${title} 默认模型` : `${title} default model`}
+                        title={selectedModelOption?.title || currentDefaultModel || undefined}
+                        value={currentDefaultModel || modelOptions[0].value}
                         disabled={isBusy}
                         onChange={(e) => void handleChangeModuleDefaultModel(id, e.target.value)}
-                        className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-2 py-1 font-mono text-[11px] outline-none focus:border-blue-500"
+                        className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] outline-none focus:border-blue-500"
                       >
-                        {mod?.defaultModel && !models.includes(mod.defaultModel) && (
-                          <option value={mod.defaultModel}>{mod.defaultModel}</option>
+                        {isHistoricalDefault && (
+                          <option value={currentDefaultModel} title={currentDefaultModel}>
+                            {isZh
+                              ? `${currentDefaultModel}（历史配置）`
+                              : `${currentDefaultModel} (Saved)`}
+                          </option>
                         )}
-                        {models.map((m) => (
-                          <option key={m} value={m}>
-                            {m}
+                        {modelOptions.map((opt) => (
+                          <option key={opt.value} value={opt.value} title={opt.title}>
+                            {opt.label}
                           </option>
                         ))}
                       </select>
                     ) : (
                       <span className="font-mono text-[11px] text-slate-500">
-                        {mod?.defaultModel ||
+                        {currentDefaultModel ||
                           meta?.defaultModel ||
                           (isZh ? "暂无已拉取模型" : "No models yet")}
                       </span>
                     )}
+                    <button
+                      type="button"
+                      disabled={llmCatalogLoading || isBusy}
+                      onClick={() => void loadLlmCatalog(true)}
+                      aria-label={isZh ? "刷新模型列表" : "Refresh models"}
+                      aria-busy={llmCatalogLoading || undefined}
+                      title={
+                        llmCatalogLoading
+                          ? isZh
+                            ? "正在刷新模型列表…"
+                            : "Refreshing models…"
+                          : isZh
+                            ? "刷新实时模型列表"
+                            : "Refresh live model catalog"
+                      }
+                      className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900/15 disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={`h-3 w-3 ${llmCatalogLoading ? "animate-spin" : ""}`}
+                      />
+                      <span>{isZh ? "刷新模型" : "Refresh"}</span>
+                    </button>
                   </div>
 
                   <div className="flex shrink-0 items-center gap-1.5">
@@ -1103,6 +1221,27 @@ export function LlmSettingsDialog({
                     )}
                   </div>
                 </div>
+
+                {llmCatalogError && (
+                  <div
+                    role="alert"
+                    className="flex items-center justify-between gap-2 rounded-lg border border-rose-200/80 bg-rose-50/80 px-2.5 py-1.5 text-[11px] text-rose-700"
+                  >
+                    <span>
+                      {isZh
+                        ? "刷新模型列表失败，已保留当前列表。"
+                        : "Failed to refresh models; keeping previous list."}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={llmCatalogLoading}
+                      onClick={() => void loadLlmCatalog(true)}
+                      className="shrink-0 rounded-md border border-rose-200 bg-white px-2 py-0.5 text-[10.5px] font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50"
+                    >
+                      {isZh ? "重试" : "Retry"}
+                    </button>
+                  </div>
+                )}
 
                 {/* Ollama Thin Bridge: Single-Row Native Pull */}
                 {id === "ollama" && (

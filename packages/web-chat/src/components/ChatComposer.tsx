@@ -11,6 +11,7 @@ import {
   Image as ImageIcon,
   Loader2,
   Plus,
+  RefreshCw,
   Settings2,
   Shield,
   ShieldAlert,
@@ -41,11 +42,10 @@ import { useAppPreferences } from "../preferences";
 import { shellBridge, type NativePickedLocalPathItem } from "../shell-bridge";
 import { computeScrollIntoContainerTop } from "../utils/room-status";
 import type { ContextTelemetryView } from "../utils/context-telemetry";
-import { useLlmCatalog } from "../utils/llm-catalog-store";
+import { loadLlmCatalog, useLlmCatalog } from "../utils/llm-catalog-store";
 import {
   buildSubmitModelId,
   deriveFallbackModels,
-  findCatalogModel,
   pickFallbackEffort,
   resolveComposerSelection,
   resolveStoredComposerEffort,
@@ -102,7 +102,6 @@ function getProviderShortLabelForMode(
 function getAvailableModelsForMode(
   mode: LlmProviderMode,
   health: HealthInfo | null | undefined,
-  activeModelForMode?: string,
 ): string[] {
   if (!health) return [];
   const mod = health.modules?.find((m) => m.id === mode);
@@ -110,7 +109,12 @@ function getAvailableModelsForMode(
   if (mod && mod.models.length > 0) {
     list = mod.models;
   } else if (mode === "gemini-cli") {
+    // Cold-start offline fallback only; live `agy models` catalog is the source of truth.
     list = health.llm.geminiCliModels || [
+      "gemini-helium-xhigh",
+      "gemini-helium-high",
+      "gemini-helium-medium",
+      "gemini-helium-low",
       "gemini-4-hydrogen-xhigh",
       "gemini-4-hydrogen-high",
       "gemini-4-hydrogen-medium",
@@ -124,7 +128,6 @@ function getAvailableModelsForMode(
       "gemini-4-carbon-low",
       "gemini-pro-orchestrator",
       "gemini-pro-orchestrator-neon",
-      "gemini-pro-orchestrator-argon",
       "claude-opus-5-5-high",
       "claude-opus-5-5-medium",
       "claude-opus-5-5-low",
@@ -154,28 +157,25 @@ function getAvailableModelsForMode(
   } else {
     list = ["demo-local"];
   }
-  const unique = new Set<string>(list.filter(Boolean));
-  if (activeModelForMode) unique.add(activeModelForMode);
-  return Array.from(unique);
+  return Array.from(new Set<string>(list.filter(Boolean)));
 }
 
 /**
- * Model entries (with effort levels) for a mode: the backend catalog when it lists models for the
- * mode, otherwise the health lists with agy `-low/-high` variants merged locally. The active model
- * is always resolvable so an unknown stored value still renders.
+ * Live/available model entries (with effort levels) for a mode: the backend catalog when it lists
+ * models for the mode, otherwise the health lists with agy `-low/-high` variants merged locally.
+ * Historical active models that are no longer in the catalog are echoed separately without
+ * polluting the live selectable catalog.
  */
 function getCatalogModelsForMode(
   mode: LlmProviderMode,
   health: HealthInfo | null | undefined,
   catalog: LlmCatalog | null,
-  activeModelForMode?: string,
 ): CatalogModel[] {
   const fromCatalog = catalog?.providers.find((p) => p.mode === mode)?.models || [];
   if (fromCatalog.length > 0) {
-    if (!activeModelForMode || findCatalogModel(fromCatalog, activeModelForMode).entry) return fromCatalog;
-    return [...fromCatalog, ...deriveFallbackModels(mode, [activeModelForMode])];
+    return fromCatalog;
   }
-  return deriveFallbackModels(mode, getAvailableModelsForMode(mode, health, activeModelForMode));
+  return deriveFallbackModels(mode, getAvailableModelsForMode(mode, health));
 }
 
 const AUTH_PRESET_OPTIONS: Array<{
@@ -441,7 +441,11 @@ export function ChatComposer({
     }
   }, [modelPickerOpen, effectiveMode, enabledModules]);
 
-  const { catalog } = useLlmCatalog(Boolean(health));
+  const {
+    catalog,
+    loading: catalogLoading,
+    error: catalogError,
+  } = useLlmCatalog(Boolean(health));
 
   const storedEffort = useMemo<string | null>(
     () =>
@@ -455,14 +459,16 @@ export function ChatComposer({
   );
 
   const effectiveModels = useMemo(
-    () => getCatalogModelsForMode(effectiveMode, health, catalog, activeModelId),
-    [effectiveMode, health, catalog, activeModelId],
+    () => getCatalogModelsForMode(effectiveMode, health, catalog),
+    [effectiveMode, health, catalog],
   );
   const selection = useMemo(
     () => resolveComposerSelection(effectiveModels, activeModelId, storedEffort),
     [effectiveModels, activeModelId, storedEffort],
   );
   const displayModelId = selection.displayModel || activeModelId;
+  const displayModelLabel = selection.entry?.label || displayModelId;
+  const isHistoricalActiveModel = Boolean(activeModelId && !selection.entry);
 
   const viewingModuleId: LlmProviderMode = pickerModuleId || effectiveMode;
   const viewingModuleModels = useMemo(
@@ -1273,8 +1279,16 @@ export function ChatComposer({
                     disabled={switchingModel}
                     title={
                       isZh
-                        ? `当前模块：${providerShortLabel} · 模型：${displayModelId} · 点击随时切换`
-                        : `Module: ${providerShortLabel} · Model: ${displayModelId} · Click to switch`
+                        ? `当前模块：${providerShortLabel} · 模型：${
+                            displayModelLabel !== displayModelId
+                              ? `${displayModelLabel} (${displayModelId})`
+                              : displayModelId
+                          }${isHistoricalActiveModel ? "（历史配置）" : ""} · 点击随时切换`
+                        : `Module: ${providerShortLabel} · Model: ${
+                            displayModelLabel !== displayModelId
+                              ? `${displayModelLabel} (${displayModelId})`
+                              : displayModelId
+                          }${isHistoricalActiveModel ? " (Saved)" : ""} · Click to switch`
                     }
                     className="inline-flex h-8 min-w-0 max-w-[260px] items-center gap-1.5 rounded-full px-2 text-[12px] font-medium text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
                   >
@@ -1292,7 +1306,7 @@ export function ChatComposer({
                         />
                       </span>
                     )}
-                    <span className="truncate">{displayModelId}</span>
+                    <span className="truncate">{displayModelLabel}</span>
                     <ChevronDown className="h-3 w-3 shrink-0 opacity-65" />
                   </button>
                 </Popover.Trigger>
@@ -1361,10 +1375,33 @@ export function ChatComposer({
                                     ? `${viewingModuleShortLabel} · 外接 CLI`
                                     : `${viewingModuleShortLabel} · External CLI`}
                           </span>
-                          <span>
-                            {isZh
-                              ? `${viewingModuleModels.length} 个可用`
-                              : `${viewingModuleModels.length} available`}
+                          <span className="inline-flex items-center gap-1">
+                            <span>
+                              {isZh
+                                ? `${viewingModuleModels.length} 个可用`
+                                : `${viewingModuleModels.length} available`}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={catalogLoading}
+                              onClick={() => void loadLlmCatalog(true)}
+                              aria-label={isZh ? "刷新模型列表" : "Refresh models"}
+                              aria-busy={catalogLoading || undefined}
+                              title={
+                                catalogLoading
+                                  ? isZh
+                                    ? "正在刷新模型列表…"
+                                    : "Refreshing models…"
+                                  : isZh
+                                    ? "刷新模型列表"
+                                    : "Refresh models"
+                              }
+                              className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900/20 disabled:cursor-not-allowed disabled:opacity-50"
+                            >
+                              <RefreshCw
+                                className={`h-3 w-3 ${catalogLoading ? "animate-spin" : ""}`}
+                              />
+                            </button>
                           </span>
                         </div>
                       </div>
@@ -1373,15 +1410,58 @@ export function ChatComposer({
                         <span className="font-medium text-slate-500">
                           {viewingModuleShortLabel}
                         </span>
-                        <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500">
-                          {isZh
-                            ? `${viewingModuleModels.length} 个可用`
-                            : `${viewingModuleModels.length} available`}
+                        <span className="inline-flex items-center gap-1">
+                          <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500">
+                            {isZh
+                              ? `${viewingModuleModels.length} 个可用`
+                              : `${viewingModuleModels.length} available`}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={catalogLoading}
+                            onClick={() => void loadLlmCatalog(true)}
+                            aria-label={isZh ? "刷新模型列表" : "Refresh models"}
+                            aria-busy={catalogLoading || undefined}
+                            title={
+                              catalogLoading
+                                ? isZh
+                                  ? "正在刷新模型列表…"
+                                  : "Refreshing models…"
+                                : isZh
+                                  ? "刷新模型列表"
+                                  : "Refresh models"
+                            }
+                            className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900/20 disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            <RefreshCw
+                              className={`h-3 w-3 ${catalogLoading ? "animate-spin" : ""}`}
+                            />
+                          </button>
                         </span>
                       </div>
                     )}
 
                     {/* Bottom: Model List for Selected Module */}
+                    {catalogError && (
+                      <div
+                        role="alert"
+                        className="mb-1.5 flex items-center justify-between gap-2 rounded-xl border border-rose-200/80 bg-rose-50/80 px-2.5 py-1.5 text-[10.5px] leading-snug text-rose-700"
+                      >
+                        <span className="min-w-0 flex-1">
+                          {isZh
+                            ? "刷新模型失败，已保留当前列表"
+                            : "Refresh failed; keeping previous list"}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={catalogLoading}
+                          onClick={() => void loadLlmCatalog(true)}
+                          className="shrink-0 rounded-md border border-rose-200 bg-white px-1.5 py-0.5 text-[10px] font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50"
+                        >
+                          {isZh ? "重试" : "Retry"}
+                        </button>
+                      </div>
+                    )}
                     {viewingModuleState && !viewingModuleState.available && (
                       <div className="mb-1.5 rounded-xl bg-amber-50 px-2.5 py-1.5 text-[10.5px] leading-snug text-amber-800">
                         {isZh
@@ -1452,22 +1532,48 @@ export function ChatComposer({
                       </div>
                     )}
                     <div className="max-h-60 space-y-0.5 overflow-y-auto">
+                      {viewingModuleId === effectiveMode && isHistoricalActiveModel && (
+                        <div
+                          data-historical-model="true"
+                          title={
+                            isZh
+                              ? `当前房间保留的历史模型配置：${displayModelId}（不在当前实时目录中）`
+                              : `Saved historical model for this room: ${displayModelId} (not in current live catalog)`
+                          }
+                          className="mb-1 flex w-full items-center justify-between gap-2 rounded-xl border border-amber-200/70 bg-amber-50/60 px-2.5 py-1.5 text-left text-slate-700"
+                        >
+                          <span className="min-w-0 flex-1 truncate font-mono text-[11px]">
+                            {displayModelId}
+                          </span>
+                          <span className="flex shrink-0 items-center gap-1">
+                            <span className="rounded bg-amber-100/90 px-1.5 py-0.5 text-[9.5px] font-medium text-amber-800">
+                              {isZh ? "历史配置" : "Saved"}
+                            </span>
+                            <Check className="h-3.5 w-3.5 shrink-0 text-amber-800" />
+                          </span>
+                        </div>
+                      )}
                       {viewingModuleModels.map((entry) => {
                         const m = entry.id;
+                        const label = entry.label || m;
+                        const hasDistinctLabel = label !== m;
                         const selected = viewingModuleId === effectiveMode && m === displayModelId;
                         const isOllamaCloud =
                           viewingModuleId === "ollama" && m.toLowerCase().endsWith(":cloud");
+                        const titleParts = [hasDistinctLabel ? `${label} (${m})` : m];
+                        if (entry.efforts.length > 0) {
+                          titleParts.push(
+                            isZh
+                              ? `可选思考强度：${entry.efforts.join(" / ")}`
+                              : `Effort levels: ${entry.efforts.join(" / ")}`,
+                          );
+                        }
                         return (
                           <button
                             key={`${viewingModuleId}:${m}`}
                             type="button"
-                            title={
-                              entry.efforts.length > 0
-                                ? isZh
-                                  ? `可选思考强度：${entry.efforts.join(" / ")}`
-                                  : `Effort levels: ${entry.efforts.join(" / ")}`
-                                : undefined
-                            }
+                            data-model-id={m}
+                            title={titleParts.join(" · ")}
                             onClick={() => void handlePickModel(entry, viewingModuleId)}
                             className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left transition ${
                               selected
@@ -1475,8 +1581,19 @@ export function ChatComposer({
                                 : "text-slate-600 hover:bg-slate-50 hover:text-slate-900"
                             }`}
                           >
-                            <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]">
-                              {m}
+                            <span className="min-w-0 flex-1">
+                              <span
+                                className={`block truncate text-[11.5px] ${
+                                  hasDistinctLabel ? "font-medium" : "font-mono"
+                                }`}
+                              >
+                                {label}
+                              </span>
+                              {hasDistinctLabel && (
+                                <span className="block truncate font-mono text-[10px] font-normal text-slate-400">
+                                  {m}
+                                </span>
+                              )}
                             </span>
                             <span className="flex shrink-0 items-center gap-1">
                               {viewingModuleId === "ollama" && (
@@ -1501,6 +1618,18 @@ export function ChatComposer({
                           </button>
                         );
                       })}
+
+                      {viewingModuleModels.length === 0 && viewingModuleId !== "ollama" && (
+                        <div className="px-2.5 py-2 text-[11px] text-slate-400">
+                          {catalogLoading
+                            ? isZh
+                              ? "正在加载可用模型…"
+                              : "Loading models…"
+                            : isZh
+                              ? "暂无可用模型，可点击右上角刷新重试。"
+                              : "No available models. Click refresh to retry."}
+                        </div>
+                      )}
 
                       {/* Ollama Thin Bridge: empty hint + single-row native `ollama pull` */}
                       {viewingModuleId === "ollama" && (
@@ -1580,7 +1709,7 @@ export function ChatComposer({
                 defaultEffort={selection.entry?.defaultEffort ?? null}
                 fallbackApplied={selection.effortFallback}
                 switching={switchingEffort || switchingModel}
-                modelLabel={displayModelId}
+                modelLabel={displayModelLabel}
                 isZh={isZh}
                 onPick={handlePickEffort}
               />
