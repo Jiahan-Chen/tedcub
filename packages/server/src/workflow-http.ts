@@ -110,13 +110,43 @@ export function mountWorkflowFinalizeRoute(
   kernel: Pick<SopKernel, "listRooms">,
 ): void {
   app.post("/api/workflows/runs/:runId/finalize", async (c) => {
+    const invalid = (message: string) =>
+      c.json({ ok: false, statusCode: 400, code: "INVALID_ARGUMENT", message }, 400);
     const body: unknown = await c.req.json().catch(() => undefined);
     if (!body || typeof body !== "object" || Array.isArray(body)) {
-      return c.json({ ok: false, error: "Expected a JSON object" }, 400);
+      return invalid("总审请求必须为 JSON 对象。");
     }
-    const { action, instruction, force, confirmationId } = body as Record<string, unknown>;
+    const fields = body as Record<string, unknown>;
+    const { action, instruction, force, confirmationId } = fields;
+    const runId = c.req.param("runId");
+    const respond = async (input: Parameters<WorkflowRunner["finalizeRun"]>[0]) => {
+      const res = await runner.finalizeRun(input);
+      return c.json({ ...res, rooms: kernel.listRooms() }, res.statusCode as 200);
+    };
+    if (action === "approve_and_merge" || action === "retry_merge" ||
+        action === "mark_merged" || action === "mark_discarded") {
+      const allowed: readonly string[] = {
+        approve_and_merge: ["policy", "mergeInstruction"],
+        retry_merge: ["mergeInstruction"],
+        mark_merged: ["mergedCommits", "targetBranch", "summary"],
+        mark_discarded: [],
+      }[action];
+      if (Object.keys(fields).some((key) => key !== "action" && !allowed.includes(key))) {
+        return invalid("请求包含此总审动作不接受的字段。");
+      }
+      const { policy, mergeInstruction, mergedCommits, targetBranch, summary } = fields;
+      const validText = (value: unknown, limit: number) =>
+        value === undefined || (typeof value === "string" && value.length <= limit && !value.includes("\0"));
+      if ((policy !== undefined && policy !== "auto_p2_then_merge" && policy !== "merge_only") ||
+          !validText(mergeInstruction, 4000) || !validText(summary, 4000) || !validText(targetBranch, 255) ||
+          (mergedCommits !== undefined && (!Array.isArray(mergedCommits) || mergedCommits.length > 16 ||
+            !mergedCommits.every((hash) => typeof hash === "string" && /^[0-9a-f]{4,64}$/i.test(hash))))) {
+        return invalid("交付请求包含无效的策略、文本或提交哈希。");
+      }
+      return respond({ ...fields, runId, action });
+    }
     if (action !== "mark_done" && action !== "request_changes" && action !== "cleanup_worktrees") {
-      return c.json({ ok: false, error: "action must be mark_done, request_changes, or cleanup_worktrees" }, 400);
+      return invalid("总审动作无效。");
     }
     const cleanup = action === "cleanup_worktrees";
     if (cleanup) c.header("Cache-Control", "no-store");
@@ -127,13 +157,12 @@ export function mountWorkflowFinalizeRoute(
     if (cleanup && confirmationId !== undefined && typeof confirmationId !== "string") {
       return worktreeError(c, invalidWorktreeArgument("confirmationId 必须为字符串。"));
     }
-    const res = await runner.finalizeRun({
-      runId: c.req.param("runId"), action,
+    return respond({
+      runId, action,
       instruction: typeof instruction === "string" ? instruction : undefined,
       force,
       ...(cleanup && typeof confirmationId === "string" ? { confirmationId } : {}),
     });
-    return c.json({ ...res, rooms: kernel.listRooms() }, res.statusCode as 200);
   });
 }
 

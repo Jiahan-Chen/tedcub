@@ -71,6 +71,7 @@ import { createWorkspaceHost } from "./workspace-host.js";
 import { SchedulerRunner } from "./scheduler-runner.js";
 import { SleepGuard, type GlobalSleepGuardMode } from "./sleep-guard.js";
 import { SquadPipelineRunner } from "./squad-runner.js";
+import { WorkflowDeliveryWakeQueue } from "./workflow-delivery-wake.js";
 import { deliverGateDecision, WorkflowGateWakeQueue } from "./workflow-gate-wake.js";
 import { WorkflowRunner } from "./workflow-runner.js";
 import { mountWorkflowFinalizeRoute, mountWorkflowLongTaskRoutes, mountWorkflowStartRoute, mountWorkflowWorktreeRoutes } from "./workflow-http.js";
@@ -442,6 +443,50 @@ function emitRoomMessagesUpdated(roomId: string, room?: VirtualRoom): void {
   emitListenerSet(roomMessagesUpdateListeners, { roomId, room: room ? publicRoom(room) : undefined });
 }
 
+const quietWorkflowGateSettlements = new Map<string, Promise<void>>();
+async function trackQuietWorkflowGate(projectRoomId: string, deliver: () => Promise<void>): Promise<void> {
+  const turn = deliver();
+  // Quiet gate turns do not create an ActiveTurnHub turn. Delivery must still wait for them.
+  quietWorkflowGateSettlements.set(projectRoomId, turn.then(() => {}, () => {}));
+  try {
+    await turn;
+  } finally {
+    quietWorkflowGateSettlements.delete(projectRoomId);
+  }
+}
+
+const workflowDeliveryWakes = new WorkflowDeliveryWakeQueue({
+  getSettlement: (roomId) => activeTurnHub.getUnsettledRoomTurn(roomId) ?? quietWorkflowGateSettlements.get(roomId),
+  isActive: (item) => workflowRunner.canDispatchDelivery(item),
+  deliver: async (item) => {
+    const { projectRoomId, prompt } = item;
+    const room = kernel.getRoom(projectRoomId)!;
+    const turn = activeTurnHub.createRun(projectRoomId, prompt, undefined, engine.getActiveModelInfo().model, {
+      source: "schedule",
+    });
+    try {
+      const res = await engine.sendMessage(projectRoomId, prompt, (event) => activeTurnHub.pushEvent(turn, event), {
+        personaId: room.primaryPersonaId || room.personas[0]?.id, signal: turn.abortController.signal,
+      });
+      emitRoomMessagesUpdated(projectRoomId, res.room);
+      workflowRunner.recordDeliveryWakeFailure(item, "项目 Bot 已结束本次处理，交付回执仍未收到。请先核对本地 Git，再登记结果或重试。");
+    } catch (error) {
+      activeTurnHub.failRun(turn, error instanceof Error ? error.message : String(error));
+      throw error;
+    } finally {
+      activeTurnHub.markRunSettled(turn);
+    }
+  },
+  onFailure: (item, error) => {
+    console.warn("[WorkflowRunner] Unable to dispatch delivery wake", item.runId, error);
+    try {
+      workflowRunner.recordDeliveryWakeFailure(item, "项目 Bot 唤醒失败或执行中断。请先核对本地 Git，再登记结果或重试。");
+    } catch (persistError) {
+      console.warn("[WorkflowRunner] Unable to persist delivery wake failure", item.runId, persistError);
+    }
+  },
+});
+
 const workflowGateWakes: WorkflowGateWakeQueue = new WorkflowGateWakeQueue({
   getSettlement: (roomId) => activeTurnHub.getUnsettledRoomTurn(roomId),
   isActive: ({ runId, projectRoomId, gate }) => {
@@ -453,7 +498,7 @@ const workflowGateWakes: WorkflowGateWakeQueue = new WorkflowGateWakeQueue({
   deliver: async ({ projectRoomId, runId, gate, prompt, quiet }) => {
     const room = kernel.getRoom(projectRoomId);
     if (!room || room.archived) return;
-    if (quiet || gate.gateKind === "bot_intervention") {
+    if (quiet || gate.gateKind === "bot_intervention") return trackQuietWorkflowGate(projectRoomId, async () => {
       const inspection = await workflowRunner.inspectRun(runId, projectRoomId);
       if (!inspection.ok || !inspection.data) throw new Error("工作流诊断快照不可用。");
       const { data } = inspection;
@@ -488,8 +533,7 @@ const workflowGateWakes: WorkflowGateWakeQueue = new WorkflowGateWakeQueue({
         const active = currentGate();
         return active && (active.authority?.allowedBotChoices ?? active.allowedChoices);
       }, () => workflowRunner.recordGateWakeFailure(runId, gate.gateId));
-      return;
-    }
+    });
 
     const turn = activeTurnHub.createRun(projectRoomId, prompt, undefined, engine.getActiveModelInfo().model, {
       source: "schedule",
@@ -537,6 +581,7 @@ const workflowRunner = new WorkflowRunner({
   },
   wakeProjectBotForGate: (item) => workflowGateWakes.enqueue(item),
 });
+workflowRunner.deliveryWake = workflowDeliveryWakes;
 const workflowHost = workflowRunner.createToolHost();
 engine.setWorkflowHost(workflowHost);
 workflowRunner.subscribe(({ event }) => {
@@ -544,6 +589,7 @@ workflowRunner.subscribe(({ event }) => {
   if (event.type === "workflow_terminal") workflowGateWakes.forget(event.runId);
 });
 workflowRunner.recoverGateWakes();
+workflowRunner.notifyInterruptedDeliveries();
 
 const lanAccess = new LanAccessManager(defaultDataDir);
 const lanLoginLimiter = new LanLoginRateLimiter();
